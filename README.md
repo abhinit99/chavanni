@@ -33,9 +33,9 @@
 
 ## Quickstart
 
-**Option 1 — Desktop app (macOS Apple silicon & Linux x86_64):**
+**Option 1 — Desktop app (macOS Apple silicon & Linux x86_64; Windows 11 x64 as an unsigned preview):**
 
-Download the latest signed macOS DMG (`Chavanni-<version>-macos-arm64.dmg`) or Linux package (`.deb` / portable `.tar.gz`) from [GitHub Releases](https://github.com/shantanugoel/chavanni/releases) — no Python, Node, or terminal setup needed. Open **Chavanni** to launch your browser already signed in with a menu bar / system tray icon; see [Getting Started](docs/getting-started.md#desktop-app-mac--linux) for details.
+Download the latest signed macOS DMG (`Chavanni-<version>-macos-arm64.dmg`) or Linux package (`.deb` / portable `.tar.gz`) from [GitHub Releases](https://github.com/shantanugoel/chavanni/releases) — no Python, Node, or terminal setup needed. Open **Chavanni** to launch your browser already signed in with a menu bar / system tray icon; see [Getting Started](docs/getting-started.md#desktop-app-mac-linux--windows) for details. On Windows 11, an unsigned ZIP is built by CI but not yet published on Releases; see [Windows 11](docs/getting-started.md#windows-11-x64-unsigned-preview).
 
 **Option 2 — Direct source install (`uv` + `pnpm`, macOS & Linux):**
 

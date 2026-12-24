@@ -258,9 +258,8 @@ jobs:
             docker compose run --rm -T --no-deps web chavanni restore "/second-backup/daily/$COPY"
           docker compose run --rm -T --no-deps web chavanni pans | grep "Restored from the folder"
 
-  # Windows 11 x64. While the Windows work is split into stacked changes this runs only the tests
-  # that already pass with the changes made so far, listed in .github/windows-tests.txt. The speed
-  # tests and the Asia/Kolkata run stay on Ubuntu.
+  # Windows 11 x64. The tests run natively, apart from the package, so a slow suite doesn't hold up
+  # the ZIP. The speed tests and the Asia/Kolkata run stay on Ubuntu.
   windows-tests:
     name: Windows tests
     needs: changes
@@ -272,13 +271,64 @@ jobs:
       - uses: ./.github/actions/setup
       - name: Python tests
         shell: bash
-        run: uv run pytest -n auto --dist loadfile -m "not speed" $(grep -v '^#' .github/windows-tests.txt | tr -d '\r')
+        run: uv run pytest -n auto --dist loadfile -m "not speed"
+
+  # Builds the unsigned ZIP the way a person gets it, unpacks it somewhere else and runs only the
+  # bundled Python. Only the ZIP and its checksum are uploaded; nothing is published.
+  windows-package:
+    name: Windows package
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          frontend: "true"
+
+      - name: Install managed Python 3.12
+        run: uv python install 3.12
+
+      # Renders the icon from the SVG. The download is checked against the published SHA-256.
+      - name: Install ImageMagick
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $asset = 'ImageMagick-7.1.2-38-portable-Q16-x64.7z'
+          $folder = Join-Path $env:RUNNER_TEMP 'imagemagick'
+          New-Item -ItemType Directory -Path $folder | Out-Null
+          Invoke-WebRequest "https://github.com/ImageMagick/ImageMagick/releases/download/7.1.2-38/$asset" -OutFile "$folder\$asset"
+          $expected = '19fa9c5a02bbcb3f980f47b27d2fc3170dc94839dcd412661526676fd92b37a7'
+          if ((Get-FileHash "$folder\$asset" -Algorithm SHA256).Hash -ne $expected) {
+            throw 'ImageMagick does not match its published checksum.'
+          }
+          tar.exe -xf "$folder\$asset" -C $folder
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $folder
+
+      - name: Build the Windows ZIP
+        shell: pwsh
+        run: ./desktop/windows/build_windows.ps1
+
+      - name: Check the extracted ZIP
+        shell: bash
+        run: uv run python scripts/check_windows_package.py dist/windows/Chavanni-*-windows-x64.zip
+
+      - name: Upload the ZIP and its checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows-x64
+          path: |
+            dist/windows/Chavanni-*-windows-x64.zip
+            dist/windows/Chavanni-*-windows-x64.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
 
   # The only check `main` requires. It always runs, because GitHub counts a skipped check as passed.
   ci-passed:
     name: CI passed
     if: always()
-    needs: [changes, docs, static, python, browser, fresh-install, windows-tests]
+    needs: [changes, docs, static, python, browser, fresh-install, windows-tests, windows-package]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

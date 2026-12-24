@@ -2,7 +2,7 @@
 
 > New here? Start with the [Documentation index](README.md) and the [User guide](user-guide.md).
 
-Chavanni is a local-first portfolio and Indian tax workbench for a multi-PAN household on macOS and Linux. Thin Python processes share one pure-Python domain library (`chavanni.core`) over a single SQLite WAL database. Keeping business logic in `core` means financial calculations are tested once, and stdio MCP and background jobs work even when the web server is stopped.
+Chavanni is a local-first portfolio and Indian tax workbench for a multi-PAN household on macOS, Linux and Windows 11. Thin Python processes share one pure-Python domain library (`chavanni.core`) over a single SQLite WAL database. Keeping business logic in `core` means financial calculations are tested once, and stdio MCP and background jobs work even when the web server is stopped.
 
 ## Processes and layout
 

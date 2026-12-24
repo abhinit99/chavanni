@@ -83,7 +83,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs the parts of `scripts/check.sh`
 
 A pull request that changes only `docs/`, top-level `.md` files or the issue and PR templates runs just the `docs` part. `main` requires a single check, **CI passed**, which fails unless every job that should have run passed.
 
-The `windows-tests` job runs on `windows-latest` whenever the full checks run. It runs the Python tests natively (without the `speed` tests, and in the runner's UTC zone only). While the Windows support is added in stacked changes it runs only the test files listed in `.github/windows-tests.txt`, which already pass with the changes made so far; the list grows with each change.
+The `windows` job runs on `windows-latest` whenever the full checks run. It runs the Python tests natively (without the `speed` tests, and in the runner's UTC zone only), builds the unsigned Windows ZIP with `desktop/windows/build_windows.ps1`, runs `scripts/check_windows_package.py` on it, and uploads only the ZIP and its `.sha256` file as the `desktop-windows-x64` artifact. It publishes nothing, and `release.yml` doesn't use it yet.
 
 `scripts/pytest.sh` runs the suite in parallel and then tests marked `speed` alone, because alongside other tests they measure machine load rather than the code.
 
@@ -112,12 +112,34 @@ Windows launchers run `python -I -B -X utf8 -m chavanni start --desktop-pipe` wi
 
 Keep stdin open while the server is running. Send `stop` followed by a newline, or close stdin, to stop an owned server. During startup it checks for a stop before and after database work and before opening a browser. Wait for the process to exit so Uvicorn can finish requests, stop the scheduler and release the locks. A `reopened` process exits by itself; never stop the server it found. Use `--no-browser` for silent startup and `--reopen-only` to open a running instance without starting another.
 
+### Windows tray launcher
+
+On Windows 11 x64, build with the .NET SDK and the .NET Framework 4.8 targeting pack. From the repository root:
+
+```powershell
+dotnet msbuild .\desktop\windows\Chavanni.csproj -p:Configuration=Release
+uv run pytest tests\platform\test_windows_launcher.py
+```
+
+The build produces `dist\windows\launcher\Chavanni.exe`, not a complete bundle. It expects `python\python.exe` alongside it with Chavanni and the built frontend installed. It never searches `PATH` for Python. The tests stage a temporary interpreter and ledger, drive the WinForms menu, and substitute a browser and frontend. They do not enable login startup.
+
+The launcher uses `desktop-helper paths` to locate the data folder and `logs\desktop.log`. A second launch asks the existing tray to open Chavanni; a second `--no-browser` launch does nothing. **Start at login** is off by default. Enabling it registers the quoted executable path and `--no-browser` under the current user's `Run` key. Turn it off before moving the folder. Quit closes the server's input pipe and allows 20 seconds for shutdown. If the launcher crashes or that deadline expires, a Windows Job Object ends the child, not a browser or a server started elsewhere.
+
 ### Desktop packaging
 
 Packaging scripts build self-contained desktop bundles with a standalone `uv`-managed Python 3.12 runtime and the compiled frontend:
 
 - **macOS (arm64):** `desktop/macos/build_macos.sh` builds `dist/macos/Chavanni.app` and `dist/macos/Chavanni-<version>-macos-arm64.dmg`. Pass `--adhoc` for local unsigned testing, or `--sign-identity "<identity>" --notarize` for Developer ID signing and Apple notarization.
 - **Linux (x86_64):** `desktop/linux/build_linux.sh` builds `dist/linux/Chavanni-<version>-linux-x86_64.tar.gz` and `dist/linux/Chavanni-<version>-linux-x86_64.deb` (pass `--tar-only` to skip `.deb`).
+- **Windows 11 (x64):** use PowerShell 7.4 or newer, the launcher build tools above, ImageMagick 7 (`magick`), `uv`, Node.js and the pinned pnpm version from the setup workflow. Build from the repository root:
+
+  ```powershell
+  uv python install 3.12
+  pnpm --dir frontend install --frozen-lockfile
+  .\desktop\windows\build_windows.ps1
+  ```
+
+  This creates an unsigned `dist\windows\Chavanni-<version>-windows-x64.zip` and its `.zip.sha256` file. Use `-SkipFrontend` only with the production assets already built from this checkout in `src\chavanni\web\static`. Check the result with `uv run python scripts\check_windows_package.py dist\windows\Chavanni-<version>-windows-x64.zip`. It extracts the ZIP to a throwaway folder with spaces and non-ASCII letters, runs only the bundled interpreter against throwaway data and configuration folders, and drives the tray launcher; it doesn't touch your ledger. Extract the entire archive before launching it yourself. For local development, set both throwaway folder overrides from [Run it on throwaway data](#run-it-on-throwaway-data) before starting the executable. If an existing Windows checkout fails the valuation table check, use a fresh checkout with the repository's LF rule; don't change the pinned digest.
 
 Signed and notarized macOS releases in `.github/workflows/release.yml` require these GitHub Actions repository secrets:
 

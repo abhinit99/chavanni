@@ -1,10 +1,10 @@
 # Getting started
 
-Chavanni runs on macOS and Linux. For most people on a personal computer, the **Desktop app** (signed DMG on Mac, `.deb` or `.tar.gz` on Linux) is the easiest way to start — no terminal or developer tools required. Developers and server operators can also use a direct source install (`uv` + `pnpm`) or Docker Compose (`web` + `scheduler`). No paid APIs or external accounts are needed.
+Chavanni runs on macOS, Linux and Windows 11. For most people on a personal computer, the **Desktop app** (signed DMG on Mac, `.deb` or `.tar.gz` on Linux, an unsigned ZIP on Windows 11) is the easiest way to start — no terminal or developer tools required. Developers and server operators can also use a direct source install (`uv` + `pnpm`) or Docker Compose (`web` + `scheduler`). No paid APIs or external accounts are needed.
 
-## Desktop app (Mac & Linux)
+## Desktop app (Mac, Linux & Windows)
 
-Download the latest release from [GitHub Releases](https://github.com/shantanugoel/chavanni/releases) (checksums are published in `SHA256SUMS.txt`).
+Download the latest release from [GitHub Releases](https://github.com/shantanugoel/chavanni/releases) (checksums are published in `SHA256SUMS.txt`). Windows builds aren't attached to releases yet; see [Windows 11](#windows-11-x64-unsigned-preview).
 
 ### macOS (Apple silicon, macOS 13+)
 
@@ -26,6 +26,21 @@ Open **Chavanni** from your applications menu. It opens your browser already sig
 
 - **Uninstalling:** remove the `chavanni` package (or run `~/.local/opt/chavanni/uninstall.sh` for the portable install). Uninstalling leaves `~/.local/share/chavanni` and `~/.config/chavanni` untouched and reminds you where they are.
 
+### Windows 11 (x64, unsigned preview)
+
+Windows builds aren't published on GitHub Releases yet and aren't code-signed. Each full CI run builds `Chavanni-<version>-windows-x64.zip` and its `.sha256` file and attaches them to the run as the **desktop-windows-x64** artifact (GitHub Actions → the run → **Artifacts**, which needs a GitHub sign-in). You can also [build it yourself](development.md#desktop-packaging).
+
+1. Check the download: `Get-FileHash .\Chavanni-<version>-windows-x64.zip -Algorithm SHA256` must print the hash in the `.sha256` file. Then right-click the ZIP, open **Properties** and tick **Unblock** if it appears.
+2. Right-click the ZIP and choose **Extract All** into a folder you can write to, such as `%LOCALAPPDATA%\Programs\Chavanni`. Don't run `Chavanni.exe` from inside the ZIP.
+3. Open `Chavanni.exe` in the extracted `Chavanni-<version>-windows-x64` folder. Because the build is unsigned, Windows SmartScreen may say it protected your PC. Choose **More info → Run anyway** only if the checksum matched. No Python, Node or .NET download is needed.
+
+Chavanni opens your default browser already signed in. A notification-area icon (it may be under the **^** overflow) offers **Open Chavanni**, **Restart server**, **Back up now**, **Start at login**, **Check for updates**, the data and log folders, and **Quit**. Opening `Chavanni.exe` again while it is running opens the browser again.
+
+- **Your data** is in `%LOCALAPPDATA%\Chavanni\data` and `%LOCALAPPDATA%\Chavanni\config`, outside the program folder and kept private to your Windows account. Upgrading or deleting the program folder never touches it.
+- **Start at login** is off by default. Turning it on adds a startup entry for your Windows account only; no administrator rights are needed. It starts Chavanni in the background without opening the browser. Turn it off before moving or deleting the program folder. If another copy of Chavanni owns the entry, the menu tells you to turn it off there first. You can also remove it under **Task Manager → Startup apps**.
+- **Uninstalling:** quit Chavanni, turn off **Start at login**, and delete the program folder.
+- **Not supported yet:** Windows on Arm, an installer, signed builds and updating from the tray. The tray's **Check for updates** only tells you a new version exists.
+
 ### Good to know (desktop limits)
 
 - **Background jobs need the app running:** price updates, alerts, and email imports only run while your computer is on and Chavanni is open; missed jobs catch up once on the next start.
@@ -34,7 +49,7 @@ Open **Chavanni** from your applications menu. It opens your browser already sig
 
 ### Upgrading the desktop app
 
-Quit Chavanni from the menu bar or system tray icon first, then install the new version over the old one (drag the new `Chavanni.app` to Applications, install the new `.deb`, or re-run `./install.sh`) and open it. Quitting first ensures the new version starts cleanly and runs its pre-upgrade backup and any database migrations. Chavanni keeps all your data and writes a checked backup under `~/.local/share/chavanni/backups/pre-upgrade/` (or `pre-migration/` if the database schema upgraded) before starting.
+Quit Chavanni from the menu bar or system tray icon first, then install the new version over the old one (drag the new `Chavanni.app` to Applications, install the new `.deb`, re-run `./install.sh`, or for Windows quit Chavanni, delete the old program folder and extract the new ZIP) and open it. Quitting first ensures the new version starts cleanly and runs its pre-upgrade backup and any database migrations. Chavanni keeps all your data and writes a checked backup under `~/.local/share/chavanni/backups/pre-upgrade/` (on Windows `%LOCALAPPDATA%\Chavanni\data\backups\pre-upgrade\`, or `pre-migration/` if the database schema upgraded) before starting.
 
 ## Requirements (source & Docker installs)
 
@@ -182,7 +197,7 @@ systemctl --user daemon-reload
 
 Only `chavanni migrate` and long-running services (`start`, `web`, `scheduler`, `mcp`, `mcp --http`) may upgrade the schema. Other commands refuse an out-of-date database and leave it untouched.
 
-- **Desktop app:** quit Chavanni from the menu bar or tray icon first, then install the new DMG, `.deb`, or `.tar.gz` over the existing version and launch it. Chavanni keeps all your data and writes a checked backup under `backups/pre-upgrade/` (or `backups/pre-migration/` when the schema upgrades) before starting.
+- **Desktop app:** quit Chavanni from the menu bar or tray icon first, then install the new DMG, `.deb`, or `.tar.gz` over the existing version (on Windows, delete the old program folder and extract the new ZIP) and launch it. Chavanni keeps all your data and writes a checked backup under `backups/pre-upgrade/` (or `backups/pre-migration/` when the schema upgrades) before starting.
 - **Direct:** stop services, `git pull --ff-only`, `uv sync --python 3.12`, rebuild the frontend (`pnpm --dir frontend install --frozen-lockfile && pnpm --dir frontend build`), then start again. Services back up and migrate on start; or run `uv run chavanni migrate` first.
 - **Docker:** `git pull --ff-only` (or pull a new image), then `docker compose up -d --build` (or `up -d`). Services upgrade on start after backing up. Explicit upgrade: `docker compose run --rm web chavanni migrate --yes`.
 - **systemd:** pull and rebuild as for a direct install, then `systemctl --user restart chavanni-web chavanni-scheduler`.
