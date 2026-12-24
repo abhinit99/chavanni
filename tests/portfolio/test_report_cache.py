@@ -396,7 +396,7 @@ def test_data_health_candidate_rows_and_second_backup_changes_affect_cache(
         conn = connect_rw(cfg.db_path)
         try:
             before = data_health_mod.backup_state_stamp(conn, cfg)
-            monkeypatch.setattr(data_health_mod.os, "access", lambda _path, _mode: False)
+            monkeypatch.setattr(data_health_mod, "folder_is_writable", lambda _path: False)
             assert data_health_mod.backup_state_stamp(conn, cfg) != before
         finally:
             conn.close()

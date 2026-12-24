@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from chavanni.core.backup_folders import list_backup_files
-from chavanni.core.config import Config
+from chavanni.core.config import Config, ConfigError
 from chavanni.core.db import atomic_restore
 from chavanni.core.db.atomic_restore import recover_restore_journal
 from chavanni.core.db.connect import connect_rw
@@ -255,13 +255,18 @@ def test_a_linked_file_is_refused_before_anything_changes(
     assert not (cfg.backups_dir / "pre-restore").exists()
 
 
-def test_a_linked_data_folder_still_restores(tmp_path: Path) -> None:
+def test_linked_data_folder_restore(tmp_path: Path) -> None:
     new, backup = _backup_new(tmp_path)
     old = _old_cfg(tmp_path)
     link = tmp_path / "linked-data"
     link.symlink_to(old.data_dir, target_is_directory=True)
-    cfg = Config.load(data_dir=link, config_dir=old.config_dir)
     expected = _state(old)
+    if os.name == "nt":
+        with pytest.raises(ConfigError, match="real Windows folder"):
+            Config.load(data_dir=link, config_dir=old.config_dir)
+        assert _state(old) == expected
+        return
+    cfg = Config.load(data_dir=link, config_dir=old.config_dir)
     saved = restore_full_backup(cfg, backup, PASS, allow_overwrite=True).saved_current
     assert _state(old) == _state(new)
     assert saved is not None
@@ -277,6 +282,11 @@ def test_statements_the_saved_copy_could_not_hold_are_refused_first(tmp_path: Pa
     with pytest.raises(RestoreError, match="link.pdf.*Nothing was changed"):
         restore_full_backup(cfg, backup, PASS, allow_overwrite=True)
     bad.unlink()
+    if os.name == "nt":
+        # Backslashes are separators on Windows, not a possible filename character.
+        with pytest.raises(RestoreError, match="backslash"):
+            atomic_restore.safe_import_relpath("a\\b.pdf")
+        return
     bad = cfg.imports_dir / "a\\b.pdf"
     bad.write_bytes(b"x")
     with pytest.raises(RestoreError, match="Rename it"):
@@ -287,6 +297,46 @@ def test_statements_the_saved_copy_could_not_hold_are_refused_first(tmp_path: Pa
             create_full_backup_bytes(cfg, conn, PASS)
     finally:
         conn.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows directory junctions")
+def test_junction_in_statements_is_not_copied_or_replaced(tmp_path: Path) -> None:
+    import _winapi
+
+    _new, backup = _backup_new(tmp_path)
+    cfg = _old_cfg(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "unrelated.pdf").write_bytes(b"untouched")
+    link = cfg.imports_dir / "redirect"
+    _winapi.CreateJunction(str(outside), str(link))
+    conn = connect_rw(cfg.db_path)
+    try:
+        with pytest.raises(BackupError, match="redirect"):
+            create_full_backup_bytes(cfg, conn, PASS)
+    finally:
+        conn.close()
+    with pytest.raises(RestoreError, match="redirect.*Nothing was changed"):
+        restore_full_backup(cfg, backup, PASS, allow_overwrite=True)
+    assert link.is_junction() and (outside / "unrelated.pdf").read_bytes() == b"untouched"
+    assert _clean(cfg)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows refuses to rename an open database")
+def test_full_restore_with_an_open_database_rolls_back_then_retries(tmp_path: Path) -> None:
+    new, backup = _backup_new(tmp_path)
+    cfg = _old_cfg(tmp_path)
+    expected = _state(cfg)
+    conn = connect_rw(cfg.db_path)
+    try:
+        with pytest.raises(RestoreError, match="Nothing was changed"):
+            restore_full_backup(cfg, backup, PASS, allow_overwrite=True)
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        conn.close()
+    assert _clean(cfg) and _state(cfg) == expected
+    restore_full_backup(cfg, backup, PASS, allow_overwrite=True)
+    assert _state(cfg) == _state(new)
 
 
 def test_backups_on_another_drive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

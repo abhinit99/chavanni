@@ -57,7 +57,7 @@ from chavanni.core.backup_folders import (
     write_second_copy_metadata,
 )
 from chavanni.core.installation import installation_id
-from chavanni.core.permissions import PRIVATE_FILE_MODE
+from chavanni.core.permissions import secure_open_file
 from chavanni.core.secrets import (
     SecretKeyError,
     delete_secret,
@@ -220,10 +220,10 @@ def _copy_file(source: Path, destination: Path, sha256: str) -> None:
     tmp = Path(name)
     try:
         with os.fdopen(fd, "wb") as out, source.open("rb") as src:
+            secure_open_file(fd, tmp)
             shutil.copyfileobj(src, out, 1 << 20)
             out.flush()
             os.fsync(out.fileno())
-        os.chmod(tmp, PRIVATE_FILE_MODE)
         if file_sha256(tmp) != sha256:
             raise SecondBackupError(f"{destination.name} was not copied correctly.")
         os.replace(tmp, destination)

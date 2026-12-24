@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import multiprocessing
 import os
 import sqlite3
@@ -10,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from chavanni.core import file_lock
 from chavanni.core.backup_folders import (
     list_backup_files,
     resolve_backup_entry,
@@ -19,6 +19,7 @@ from chavanni.core.db.atomic_restore import (
     StateToInstall,
     install_state_atomically,
     restore_bundle_atomically,
+    safe_import_relpath,
 )
 from chavanni.core.db.backup import write_checked_backup
 from chavanni.core.db.connect import connect_rw, write_tx
@@ -59,19 +60,19 @@ def _seed_pan(db_path: Path, pan: str, label: str) -> None:
         conn.close()
 
 
-def _hold_lock_child(lock_path_str: str, mode: int, ready_q: multiprocessing.Queue, release_ev) -> None:
+def _hold_lock_child(lock_path_str: str, exclusive: bool, ready_q: multiprocessing.Queue, release_ev) -> None:
     with open(lock_path_str, "a") as fh:
-        fcntl.flock(fh.fileno(), mode | fcntl.LOCK_NB)
+        file_lock.acquire(fh.fileno(), exclusive=exclusive)
         ready_q.put("locked")
         release_ev.wait(timeout=10.0)
-        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        file_lock.release(fh.fileno())
 
 
 def _try_exclusive_child(lock_path_str: str, result_q: multiprocessing.Queue) -> None:
     with open(lock_path_str, "a") as fh:
         try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            file_lock.acquire(fh.fileno())
+            file_lock.release(fh.fileno())
             result_q.put("acquired")
         except BlockingIOError:
             result_q.put("blocked")
@@ -104,7 +105,7 @@ def test_database_access_lock_upgrade_downgrade_and_contention(tmp_path: Path) -
         release_ev = ctx.Event()
         holder = ctx.Process(
             target=_hold_lock_child,
-            args=(str(cfg.locks_dir / LOCK_FILENAME), fcntl.LOCK_SH, ready_q, release_ev),
+            args=(str(cfg.locks_dir / LOCK_FILENAME), False, ready_q, release_ev),
         )
         holder.start()
         try:
@@ -134,7 +135,7 @@ def test_restore_mutex_blocks_concurrent_cli_and_web_restores(tmp_path: Path) ->
     # Hold restore.lock from another process (simulating simultaneous CLI restore)
     holder = ctx.Process(
         target=_hold_lock_child,
-        args=(str(mutex_path), fcntl.LOCK_EX, ready_q, release_ev),
+        args=(str(mutex_path), True, ready_q, release_ev),
     )
     holder.start()
     try:
@@ -242,6 +243,22 @@ def test_finalize_staged_database_hook_across_db_bundle_and_full_backup(tmp_path
         assert [r[0] for r in c.execute("SELECT token_hash FROM sessions").fetchall()] == ["freshhash"]
     finally:
         c.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows device names, streams and case-insensitive paths")
+def test_windows_statement_names_are_checked_before_the_swap(tmp_path: Path) -> None:
+    for name in ("C:statement", "a/b:stream", "a/CON.pdf", "lpt1", "x.", "x /y", "a/b?.pdf"):
+        with pytest.raises(RestoreError, match="Windows"):
+            safe_import_relpath(name)
+
+    cfg = _make_cfg(tmp_path)
+    original = cfg.db_path.read_bytes()
+    state = StateToInstall(db_bytes=original, imports={"A/File.pdf": b"one", "a/file.PDF": b"two"})
+    with pytest.raises(RestoreError, match="same file name"):
+        install_state_atomically(cfg, state, source="case collision", allow_overwrite=True)
+    assert cfg.db_path.read_bytes() == original
+    assert not list(cfg.data_dir.glob(".restore-*"))
+    assert not any(cfg.imports_dir.iterdir())
 
 
 def test_invalid_config_toml_refused_before_swap(tmp_path: Path) -> None:

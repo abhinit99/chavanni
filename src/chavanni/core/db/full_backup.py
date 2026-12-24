@@ -46,7 +46,7 @@ from chavanni.core.db.atomic_restore import (
 from chavanni.core.db.backup import BackupError, fsync_dir, integrity_problems, run_backup
 from chavanni.core.db.restore import DatabaseAccessLock, RestoreError
 from chavanni.core.installation import installation_id
-from chavanni.core.permissions import PRIVATE_FILE_MODE
+from chavanni.core.permissions import LINK_KIND, PRIVATE_FILE_MODE, is_link, secure_open_file
 from chavanni.core.secrets import SecretKeyError, load_master_key, master_key_path
 
 FULL_BACKUP_MAGIC = b"CHAVANNI-ENC-V1\n"
@@ -340,7 +340,7 @@ def _list_imports(config: Config) -> list[tuple[str, Path]]:
     root = config.imports_dir
     if not root.exists():
         return []
-    if root.is_symlink() or not root.is_dir():
+    if is_link(root) or not root.is_dir():
         raise BackupError(f"{root} is not a regular folder; cannot back up the raw statements.")
     found: list[tuple[str, Path]] = []
     total = 0
@@ -348,9 +348,9 @@ def _list_imports(config: Config) -> list[tuple[str, Path]]:
         base = Path(dirpath)
         for dname in list(dirnames):
             p = base / dname
-            if p.is_symlink():
+            if is_link(p):
                 raise BackupError(
-                    f"Cannot back up {p.relative_to(root)}: it is a symbolic link. Remove the "
+                    f"Cannot back up {p.relative_to(root)}: it is a {LINK_KIND}. Remove the "
                     "link (or move it outside imports/) and try again."
                 )
         for fname in filenames:
@@ -391,7 +391,12 @@ def _list_imports(config: Config) -> list[tuple[str, Path]]:
 
 def _add_import(tf: tarfile.TarFile, rel: str, path: Path) -> None:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        if os.name == "nt":
+            from chavanni.core.windows_files import open_regular_file
+
+            fd = open_regular_file(path)
+        else:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except OSError as exc:
         raise BackupError(f"Cannot read {rel} ({exc}). Nothing was written.") from exc
     with os.fdopen(fd, "rb") as fh:
@@ -517,10 +522,10 @@ def create_full_backup_file(
     tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as fh:
+            secure_open_file(fd, tmp)
             _write_full_backup(config, conn, passphrase, fh)
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp, PRIVATE_FILE_MODE)
         with tmp.open("rb") as fh:
             _verify_new_backup(fh, passphrase)
         size = tmp.stat().st_size

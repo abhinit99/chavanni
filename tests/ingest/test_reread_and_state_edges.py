@@ -538,7 +538,8 @@ def test_invalid_config_after_restore_is_a_plain_message(tmp_path: Path, config_
     from chavanni.core.config import Config, ConfigError
     from chavanni.core.db.full_backup import create_full_backup_file, restore_full_backup
 
-    src = ig.setup(tmp_path / "src")[0]
+    src, src_conn = ig.setup(tmp_path / "src")
+    src_conn.close()
     conn = ig.setup.__globals__["connect_rw"](src.db_path)
     try:
         cfg_file = src.config_dir / "config.toml"
@@ -547,7 +548,8 @@ def test_invalid_config_after_restore_is_a_plain_message(tmp_path: Path, config_
         create_full_backup_file(src, conn, "a long test passphrase 138", backup)
     finally:
         conn.close()
-    dst = ig.setup(tmp_path / "dst")[0]
+    dst, dst_conn = ig.setup(tmp_path / "dst")
+    dst_conn.close()
     # Restore completes, then reading the restored config fails with ConfigError, not a traceback.
     restore_full_backup(dst, backup, "a long test passphrase 138", allow_overwrite=True)
     with pytest.raises(ConfigError) as exc:

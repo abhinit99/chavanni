@@ -3,13 +3,13 @@
 "In use" detection
 ------------------
 Every `chavanni` command that opens the database (`web`, `scheduler`, `mcp`, `run`, `import`,
-`migrate`, `seed-demo`, `secret`, `auth`, `mcp-token`) holds a *shared* `flock` on
+`migrate`, `seed-demo`, `secret`, `auth`, `mcp-token`) holds a *shared* file lock on
 `locks/database.lock` for as long as it runs. `chavanni restore` takes the same lock *exclusively*
 and without waiting, so it refuses to run while any of those processes is alive, and they refuse to
 start while a restore is running. This covers processes started through the `chavanni` CLI on the
 same machine (including Docker containers sharing the data volume). It does not cover other
 programs that open the file directly (the `sqlite3` shell, a Python session, a server started
-without the CLI) or file systems where `flock` is not shared between hosts (for example some NFS
+without the CLI) or file systems where locks are not shared between hosts (for example some NFS
 setups). Even then the swap below goes through SQLite's own locking, so such a reader sees either
 the old or the new database, never a mix.
 
@@ -37,7 +37,6 @@ Restore steps
 
 from __future__ import annotations
 
-import fcntl
 import os
 import shutil
 import sqlite3
@@ -50,6 +49,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO
 
+from chavanni.core import file_lock
 from chavanni.core.clock import now_ist
 from chavanni.core.config import Config
 from chavanni.core.db.backup import (
@@ -100,13 +100,13 @@ def _restore_mutex(config: Config) -> Iterator[None]:
     Every restore path (CLI restore, web restore via `DatabaseAccessLock.exclusive()`, and
     `recover_restore_journal()`) acquires this mutex BEFORE acquiring or converting
     `locks/database.lock` and holds it until after conversion/downgrade completes. This closes the
-    Linux/macOS non-atomic `flock` upgrade/downgrade gap.
+    gap while a process changes lock modes, which is not atomic on either Windows or Unix.
     """
     ensure_private_dir(config.locks_dir)
     mutex_fh = open_private_lock_file(config.locks_dir / RESTORE_MUTEX_FILENAME, "a")
     try:
         try:
-            fcntl.flock(mutex_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            file_lock.acquire(mutex_fh.fileno())
         except BlockingIOError as exc:
             raise DatabaseInUseError(
                 "Another backup restore is already in progress. Wait for it to finish, then try "
@@ -115,7 +115,7 @@ def _restore_mutex(config: Config) -> Iterator[None]:
         try:
             yield
         finally:
-            fcntl.flock(mutex_fh.fileno(), fcntl.LOCK_UN)
+            file_lock.release(mutex_fh.fileno())
     finally:
         mutex_fh.close()
 
@@ -158,12 +158,8 @@ class DatabaseAccessLock:
                     )
                 fd = self._fh.fileno()
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    file_lock.convert(fd, exclusive=True)
                 except BlockingIOError as exc:
-                    # On Linux/macOS a failed LOCK_SH -> LOCK_EX conversion can drop the shared
-                    # lock; re-acquire LOCK_SH while still holding restore.lock so no other
-                    # restore can slip in.
-                    fcntl.flock(fd, fcntl.LOCK_SH)
                     raise DatabaseInUseError(
                         "The database is in use by another Chavanni process (web server, "
                         "scheduler, MCP server, or a running command such as `run`, `import` or "
@@ -174,7 +170,7 @@ class DatabaseAccessLock:
                     yield
                 finally:
                     try:
-                        fcntl.flock(fd, fcntl.LOCK_SH)
+                        file_lock.convert(fd, exclusive=False)
                     finally:
                         self._exclusive = False
 
@@ -196,7 +192,7 @@ def database_access_lock(
         fh = open_private_lock_file(config.locks_dir / LOCK_FILENAME, "a")
         stack.callback(fh.close)
         try:
-            fcntl.flock(fh.fileno(), (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+            file_lock.acquire(fh.fileno(), exclusive=exclusive)
         except BlockingIOError as exc:
             if exclusive:
                 raise DatabaseInUseError(
@@ -216,7 +212,7 @@ def database_access_lock(
                 )
             yield DatabaseAccessLock(config, fh, exclusive=exclusive)
         finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            file_lock.release(fh.fileno())
 
 
 def _sidecar(path: Path, suffix: str) -> Path:

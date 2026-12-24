@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import io
-import stat
 import struct
 import sys
 from pathlib import Path
@@ -29,6 +28,7 @@ from chavanni.core.secrets import get_secret, master_key_path, set_secret
 from chavanni.core.seed_demo import seed_demo_data
 from chavanni.web.app import create_app
 from chavanni.web.auth import create_session, session_cookie_name
+from tests.support.permissions import assert_private
 
 PASS = "a long test passphrase 33"
 
@@ -62,7 +62,7 @@ def _made_backup(tmp_path: Path) -> tuple[Config, Path]:
             )
     finally:
         conn.close()
-    statement = b"%PDF-1.4 made-up raw statement bytes for issue 33"
+    statement = b"%PDF-1.4 made-up raw statement bytes for issue 33\n" + bytes(range(256))
     (cfg.imports_dir / ("a" * 64)).write_bytes(statement)
     (cfg.imports_dir / ("a" * 64)).chmod(0o600)
     (cfg.config_dir / "config.toml").write_text(
@@ -83,7 +83,7 @@ def test_full_backup_contains_no_plaintext_and_restores_everything_on_empty_fold
     cfg, backup = _made_backup(tmp_path)
     assert is_encrypted_full_backup_file(backup)
     assert backup.read_bytes().startswith(FULL_BACKUP_MAGIC)
-    assert stat.S_IMODE(backup.stat().st_mode) == 0o600
+    assert_private(backup)
     raw = backup.read_bytes()
     assert b"SQLite format 3" not in raw
     assert b"made-up raw statement bytes" not in raw
@@ -107,13 +107,13 @@ def test_full_backup_contains_no_plaintext_and_restores_everything_on_empty_fold
         assert get_secret(conn, fresh, "cas_password_primary") == "made-up-cas-password-123"
     finally:
         conn.close()
-    assert (fresh.imports_dir / ("a" * 64)).read_bytes() == b"%PDF-1.4 made-up raw statement bytes for issue 33"
+    assert (fresh.imports_dir / ("a" * 64)).read_bytes() == (cfg.imports_dir / ("a" * 64)).read_bytes()
     assert (fresh.config_dir / "config.toml").read_text() == '[web]\nhostname = "chavanni.test"\n'
     assert master_key_path(fresh).read_bytes() == key_bytes
-    assert stat.S_IMODE(fresh.db_path.stat().st_mode) == 0o600
-    assert stat.S_IMODE(master_key_path(fresh).stat().st_mode) == 0o600
-    assert stat.S_IMODE(fresh.imports_dir.stat().st_mode) == 0o700
-    assert stat.S_IMODE((fresh.imports_dir / ("a" * 64)).stat().st_mode) == 0o600
+    assert_private(fresh.db_path)
+    assert_private(master_key_path(fresh))
+    assert_private(fresh.imports_dir)
+    assert_private(fresh.imports_dir / ("a" * 64))
 
     # Existing data is refused unless told to overwrite, and then the old data is saved first.
     before = _snapshot(fresh.db_path)

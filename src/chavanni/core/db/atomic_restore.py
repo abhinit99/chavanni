@@ -45,9 +45,12 @@ from chavanni.core.db.restore import (
     finalize_staged_database,
 )
 from chavanni.core.permissions import (
+    LINK_KIND,
     PRIVATE_DIR_MODE,
     PRIVATE_FILE_MODE,
     ensure_private_dir,
+    is_link,
+    is_windows_link,
 )
 
 JOURNAL_FORMAT = 1
@@ -93,6 +96,16 @@ def safe_import_relpath(name: str) -> str:
             raise RestoreError(
                 "The backup contains a dangerous statement path ('.' or '..') and was refused."
             )
+        if os.name == "nt" and (
+            part.endswith((" ", "."))
+            or re.search(r'[\x00-\x1f<>:"|?*]', part)
+            or re.fullmatch(
+                r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9\xb9\xb2\xb3]",
+                part.partition(".")[0].rstrip(),
+                re.IGNORECASE,
+            )
+        ):
+            raise RestoreError("The backup contains a statement name Windows cannot store.")
     return "/".join(parts)
 
 
@@ -177,7 +190,8 @@ def _free_bytes(path: Path) -> int:
 
 
 def _write_private_file(path: Path, data: bytes) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, PRIVATE_FILE_MODE)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags, PRIVATE_FILE_MODE)
     try:
         view = memoryview(data)
         while view:
@@ -239,11 +253,16 @@ def _refuse_links(config: Config) -> None:
     paths.append(config.imports_dir)
     paths += [config.config_dir / name for name in MANAGED_CONFIG_FILES]
     for path in paths:
-        if path.is_symlink():
+        if is_link(path):
+            advice = (
+                "Put the file or folder itself there, then run the restore again."
+                if os.name == "nt"
+                else "Put the file or folder itself there, or link the whole data or config folder "
+                "instead, then run the restore again."
+            )
             raise RestoreError(
-                f"{path} is a symbolic link, and a restore can only replace real files and folders. "
-                "Put the file or folder itself there, or link the whole data or config folder "
-                "instead, then run the restore again. Nothing was changed."
+                f"{path} is a {LINK_KIND}, and a restore can only replace real files and folders. "
+                f"{advice} Nothing was changed."
             )
 
 
@@ -264,7 +283,7 @@ def _current_statements(config: Config) -> list[tuple[str, Path]]:
     for dirpath, dirnames, filenames in os.walk(root, onerror=unreadable, followlinks=False):
         for name in (*dirnames, *filenames):
             path = Path(dirpath) / name
-            if path.is_symlink() or not (path.is_dir() or path.is_file()):
+            if is_link(path) or not (path.is_dir() or path.is_file()):
                 raise RestoreError(
                     f"{path} is a link or special file, so it can't be saved before the restore. "
                     "Move it out of the statements folder and try again. Nothing was changed."
@@ -298,7 +317,7 @@ def _create_bundle(
     on another drive.
     """
     temp_dir.mkdir(mode=PRIVATE_DIR_MODE, parents=False, exist_ok=False)
-    os.chmod(temp_dir, PRIVATE_DIR_MODE)
+    ensure_private_dir(temp_dir)
     verified = True
     live = config.db_path
     if live.exists():
@@ -440,7 +459,7 @@ def _cleanup_committed(config: Config, journal: dict[str, Any]) -> None:
 def _read_journal(config: Config) -> dict[str, Any] | None:
     """The journal on disk, or None when there is none."""
     path = config.data_dir / RESTORE_JOURNAL_FILENAME
-    if path.is_symlink():
+    if is_link(path):
         raise RestoreError(
             f"An interrupted restore journal at {path} is a symbolic link and will not be followed. "
             "Nothing was opened."
@@ -477,6 +496,8 @@ def _refuse_recovery_links(config: Config, journal: dict[str, Any]) -> None:
     stage = config.data_dir / str(journal["stage_dir"])
     old_dir = stage / "old"
     paths = [stage, old_dir, stage / "new", old_dir / "imports"]
+    if os.name == "nt":
+        paths.append(config.backups_dir / "pre-restore")
     for kind in ("old", "new"):
         for name in MANAGED_CONFIG_FILES:
             paths.append(config.config_dir / f".restore-{rid}.{kind}.{name}")
@@ -486,21 +507,22 @@ def _refuse_recovery_links(config: Config, journal: dict[str, Any]) -> None:
         name = journal.get(key)
         if name:
             paths.append(config.backups_dir / "pre-restore" / str(name))
-    old_imports = old_dir / "imports"
-    if old_imports.is_dir() and not old_imports.is_symlink():
-        for dirpath, dirnames, filenames in os.walk(old_imports, followlinks=False):
-            base = Path(dirpath)
-            for name in (*dirnames, *filenames):
-                candidate = base / name
-                if candidate.is_symlink():
-                    paths.append(candidate)
-    for path in paths:
-        if path.is_symlink():
+
+    def refuse_link(path: Path) -> None:
+        if is_link(path):
             raise RestoreError(
-                f"{path} is a symbolic link, and an interrupted restore recovery will not follow "
+                f"{path} is a {LINK_KIND}, and an interrupted restore recovery will not follow "
                 "or replace linked files. Put the real file or folder there, then try again. "
                 "Nothing was opened."
             )
+
+    for path in paths:
+        refuse_link(path)
+    old_imports = old_dir / "imports"
+    if old_imports.is_dir():
+        for dirpath, dirnames, filenames in os.walk(old_imports, followlinks=False):
+            for name in (*dirnames, *filenames):
+                refuse_link(Path(dirpath) / name)
 
 
 def recover_restore_journal(config: Config) -> bool:
@@ -642,9 +664,12 @@ def install_state_atomically(
             )
         except ConfigError as exc:
             raise RestoreError(f"{exc} Nothing was changed.") from exc
-    imports: dict[str, bytes] = {}
+    # Path keys compare case-insensitively on Windows, unlike the archive's string names.
+    imports: dict[Path, bytes] = {}
     for rel, content in state.imports.items():
-        safe_rel = safe_import_relpath(rel)
+        safe_rel = Path(safe_import_relpath(rel))
+        if safe_rel in imports:
+            raise RestoreError("Two statements would have the same file name. Nothing was changed.")
         imports[safe_rel] = content
     source_version, secret_count = validate_db_bytes(state.db_bytes, label)
     if secret_count and state.config_files.get("master.key") is None:
@@ -749,8 +774,7 @@ def install_state_atomically(
             staged_imports = new_dir / "imports"
             ensure_private_dir(staged_imports)
             for rel, content in imports.items():
-                rel_path = Path(*rel.split("/"))
-                dest = staged_imports / rel_path
+                dest = staged_imports / rel
                 ensure_private_dir(dest.parent)
                 _write_private_file(dest, content)
             _fsync_folders(stage)
@@ -894,7 +918,7 @@ def install_state_atomically(
 
 def read_bundle_state(bundle_dir: Path, label: str) -> StateToInstall:
     """Read a pre-restore bundle folder (database, key, config and statements) into memory."""
-    if not bundle_dir.is_dir():
+    if is_windows_link(bundle_dir) or not bundle_dir.is_dir():
         raise RestoreError(f"Restore bundle {bundle_dir} is not a folder. Nothing was changed.")
     db_file = bundle_dir / "chavanni.db"
     if not db_file.is_file() or db_file.is_symlink():
@@ -921,14 +945,14 @@ def read_bundle_state(bundle_dir: Path, label: str) -> StateToInstall:
     imports: dict[str, bytes] = {}
     imports_dir = bundle_dir / "imports"
     if imports_dir.exists():
-        if imports_dir.is_symlink() or not imports_dir.is_dir():
+        if is_link(imports_dir) or not imports_dir.is_dir():
             raise RestoreError(
                 f"Restore bundle {bundle_dir} has an invalid imports entry. Nothing was changed."
             )
         for dirpath, dirnames, filenames in os.walk(imports_dir, followlinks=False):
             base = Path(dirpath)
             for dname in list(dirnames):
-                if (base / dname).is_symlink():
+                if is_link(base / dname):
                     raise RestoreError(
                         "The restore bundle contains a symbolic link in imports; refused. "
                         "Nothing was changed."

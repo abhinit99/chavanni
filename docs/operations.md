@@ -193,7 +193,7 @@ Under **Original statements** in Settings you can turn off **Keep original state
 - the master key
 - `config.toml`
 - the installation id
-- every raw statement under `imports/` (subfolders included; symlinks refused)
+- every raw statement under `imports/` (subfolders included; symbolic links and junctions refused)
 
 It refuses an existing destination unless `--overwrite` is given. The CLI never takes the passphrase as an argument: it prompts twice or reads one line from stdin, requires at least 12 UTF-8 characters, and never logs or stores it. The file uses authenticated AES-GCM chunks with a scrypt-derived key; wrong passphrase, modified byte, reordered chunk, or truncation is refused without changing anything. Plaintext archives and master-key copies are never written to disk during backup; the finished file is read back and verified. Uncompressed size is capped at 2 GiB.
 
@@ -212,6 +212,8 @@ docker compose up -d
 ```
 
 Everything is decrypted and checked (database integrity/schema, manifest, master key, statement names, size) before touching live data. Existing data is refused unless `--yes` is given; with `--yes`, current state is saved to `backups/pre-restore/` first. Raw statements restore with private modes. Restoring the master key makes saved CAS passwords work again.
+
+On Windows, close any other program that has the database open before restoring. If a backup from another system contains statement names Windows cannot store, including two names that differ only by case, Chavanni refuses the restore rather than overwriting a statement. Rename those files on the original system and make a new backup.
 
 Passkeys depend on the WebAuthn relying party (`localhost` or the configured hostname). Restored at the same address they work as before; after a hostname change use the recovery key under **Settings → Security & Secrets**, or `chavanni auth create-session` to register a new passkey.
 

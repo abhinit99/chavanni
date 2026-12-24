@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import logging
 import os
 import shutil
-import stat
 import subprocess
 import sys
 import time
@@ -18,7 +16,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from chavanni.core import backup_encryption, backup_folders, jobs
+from chavanni.core import backup_encryption, backup_folders, file_lock, jobs
 from chavanni.core.analytics.data_health import build_data_health
 from chavanni.core.clock import today_ist
 from chavanni.core.config import Config
@@ -33,6 +31,7 @@ from chavanni.core.secrets import get_secret, set_secret
 from chavanni.core.seed_demo import seed_demo_data
 from chavanni.web.app import create_app
 from chavanni.web.auth import create_session, session_cookie_name
+from tests.support.permissions import assert_private
 
 PASS = "correct horse battery staple"
 NEW_PASS = "a different long passphrase"
@@ -136,7 +135,7 @@ def test_lost_computer_is_restored_from_the_folder_with_only_the_passphrase(
     assert {n.split("/")[0] for n in names} == {"daily", "monthly"}
     for name in names:
         content = (folder / name).read_bytes()
-        assert stat.S_IMODE((folder / name).stat().st_mode) == 0o600
+        assert_private(folder / name)
         for readable in (b"SQLite format 3", statement, *(p.encode() for p in pans)):
             assert readable not in content
     status = home.status()
@@ -377,7 +376,7 @@ def test_deleting_readable_copies_needs_a_good_encrypted_one_and_spares_other_fi
 
 def test_changes_wait_for_a_running_backup(home: Install, folder: Path) -> None:
     lock = (home.cfg.locks_dir / "backup.lock").open("w")
-    fcntl.flock(lock, fcntl.LOCK_EX)
+    file_lock.acquire(lock.fileno(), blocking=True)
     try:
         for res in (
             home.client.put(ENCRYPTION, json={"passphrase": PASS}),
@@ -692,13 +691,18 @@ def test_a_badly_copied_monthly_file_is_reported_and_not_kept(
 
 
 _RUN_AS_SCHEDULER = """
-import json, resource, sys
-from chavanni.core.clock import today_ist
+import json, sys
 from chavanni.core.config import Config
 from chavanni.core.jobs import run_job
 second = run_job(Config.load(), "backup").summary["second_backup"]
-peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-print(json.dumps({"second": second, "peak_mb": peak / (1 << 20 if sys.platform == "darwin" else 1 << 10)}))
+if sys.platform == "win32":
+    import win32api, win32process
+    peak_mb = win32process.GetProcessMemoryInfo(win32api.GetCurrentProcess())["PeakWorkingSetSize"] / (1 << 20)
+else:
+    import resource
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    peak_mb = peak / (1 << 20 if sys.platform == "darwin" else 1 << 10)
+print(json.dumps({"second": second, "peak_mb": peak_mb}))
 """
 
 

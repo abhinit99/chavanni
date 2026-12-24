@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import hashlib
 import json
 import logging
@@ -15,6 +14,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
+from chavanni.core import file_lock
 from chavanni.core.alerts import AlertInput, ingest_alerts
 from chavanni.core.clock import today_ist
 from chavanni.core.config import Config
@@ -267,13 +267,13 @@ def list_plugins_with_state(conn: sqlite3.Connection) -> dict[str, Any]:
 
 @contextlib.contextmanager
 def _acquire_plugin_lock(config: Config) -> Iterator[None]:
-    """Acquire shared non-blocking flock (`locks/run-plugins.lock`) visible across web & scheduler."""
+    """Take the exclusive `locks/run-plugins.lock` without waiting, across web and scheduler."""
     ensure_private_dir(config.locks_dir)
     lock_path = config.locks_dir / PLUGIN_LOCK_FILENAME
     fh = open_private_lock_file(lock_path, "w")
     try:
         try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            file_lock.acquire(fh.fileno())
         except BlockingIOError as exc:
             raise PluginError(
                 "Another plugin run is already in progress. Try again in a moment.",
@@ -282,7 +282,7 @@ def _acquire_plugin_lock(config: Config) -> Iterator[None]:
         try:
             yield
         finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            file_lock.release(fh.fileno())
     finally:
         fh.close()
 

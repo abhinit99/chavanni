@@ -13,7 +13,6 @@ Delivery guarantees:
 from __future__ import annotations
 
 import base64
-import fcntl
 import json
 import logging
 import re
@@ -28,6 +27,7 @@ from urllib.parse import unquote, urlsplit
 
 from cryptography.exceptions import InvalidTag
 
+from chavanni.core import file_lock
 from chavanni.core.config import Config
 from chavanni.core.data_mode import read_active_mode
 from chavanni.core.db.connect import connect_rw, write_tx
@@ -2106,7 +2106,7 @@ def deliver_due_alerts(
         ensure_private_dir(config.locks_dir)
         lock_fh = open_private_lock_file(config.locks_dir / "deliver-alerts.lock", "w")
         try:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            file_lock.acquire(lock_fh.fileno())
         except BlockingIOError:
             lock_fh.close()
             return summary
@@ -2243,7 +2243,7 @@ def deliver_due_alerts(
     finally:
         if lock_fh is not None:
             try:
-                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                file_lock.release(lock_fh.fileno())
             finally:
                 lock_fh.close()
 

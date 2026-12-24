@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import shlex
-import stat
 import sys
 from pathlib import Path
 
@@ -21,6 +20,7 @@ from chavanni.core.ledger.engine import load_ledger
 from chavanni.core.seed_demo import seed_demo_data
 from chavanni.web.app import create_app
 from chavanni.web.auth import create_session, session_cookie_name
+from tests.support.permissions import assert_private, read_only_folder
 
 
 def _cfg(tmp_path: Path, name: str = "a") -> Config:
@@ -83,8 +83,8 @@ def test_second_folder_gets_copy_and_last_good_copy_shows_in_health_and_settings
     assert local_daily.is_file()
     second_daily = second / "daily" / local_daily.name
     assert second_daily.is_file()
-    assert stat.S_IMODE(second_daily.stat().st_mode) == 0o600
-    assert stat.S_IMODE((second / "daily").stat().st_mode) == 0o700
+    assert_private(second_daily)
+    assert_private(second / "daily")
     assert list((second / "monthly").glob("chavanni-*.db"))
 
     health = _health(cfg)
@@ -153,8 +153,7 @@ def test_unavailable_readonly_and_full_second_folder_warn_while_local_succeeds(
         ).status_code
         == 200
     )
-    ro.chmod(0o500)
-    try:
+    with read_only_folder(ro):
         res2 = run_job(cfg, "backup")
         assert res2.status == "ok"
         assert Path(str(res2.summary["backup_path"])).is_file()
@@ -162,8 +161,6 @@ def test_unavailable_readonly_and_full_second_folder_warn_while_local_succeeds(
         assert res2.summary["second_backup"]["error"]
         health2 = _health(cfg)
         assert "backup_second_failed" in {i["code"] for i in health2["items"]}
-    finally:
-        ro.chmod(0o700)
 
     # Full disk during the second copy: monkeypatch the second write to fail with ENOSPC.
     full = tmp_path / "full-disk"
@@ -317,7 +314,7 @@ def test_settings_mcp_command_names_the_project_folder(tmp_path: Path) -> None:
     command = _client(_cfg(tmp_path)).get("/api/settings/summary").json()["mcp_stdio_command"]
     project = Path(__file__).resolve().parents[2]
     assert (project / "pyproject.toml").is_file()
-    assert command == f"uv run --directory {project} chavanni mcp"
+    assert command == f"uv run --directory {shlex.quote(str(project))} chavanni mcp"
 
 
 @pytest.mark.parametrize(

@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import sqlite3
 import stat
@@ -84,6 +83,7 @@ from chavanni.core.ledger.quality import (
 )
 from chavanni.core.ledger.settlement import find_possible_double_counts
 from chavanni.core.log_redaction import redact_text
+from chavanni.core.permissions import folder_is_writable
 from chavanni.core.secrets import mask_pan, master_key_path
 from chavanni.core.settings import (
     effective_staleness_days,
@@ -630,7 +630,7 @@ def backup_state_stamp(conn: sqlite3.Connection, cfg: Config) -> bytes:
     if second_text:
         second = Path(second_text)
         _stamp_path(h, second)
-        h.update(b"writable\x00" if os.access(second, os.W_OK) else b"readonly\x00")
+        h.update(b"writable\x00" if folder_is_writable(second) else b"readonly\x00")
         _stamp_path(h, second / ".chavanni-backup-folder", content=True)
         folders.extend((second / "daily", second / "monthly"))
         secret = conn.execute(
@@ -847,7 +847,7 @@ def second_backup_status(
         out["status"] = "old"
     else:
         out["status"] = "ok"
-    if not os.access(folder, os.W_OK) and out["status"] in ("ok", "old", "missing"):
+    if not folder_is_writable(folder) and out["status"] in ("ok", "old", "missing"):
         out["status"] = "unavailable"
         out["error"] = f"The second backup folder {folder} is read-only."
     return out

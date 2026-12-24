@@ -10,7 +10,6 @@ of the other installation are left untouched.
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import logging
@@ -23,9 +22,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from chavanni.core import file_lock
 from chavanni.core.install_kind import restore_command
 from chavanni.core.installation import installation_id
-from chavanni.core.permissions import PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, open_private_lock_file
+from chavanni.core.permissions import (
+    PRIVATE_DIR_MODE,
+    PRIVATE_FILE_MODE,
+    is_link,
+    is_windows_link,
+    open_private_lock_file,
+    secure_open_file,
+)
 
 if TYPE_CHECKING:
     from chavanni.core.config import Config
@@ -72,7 +79,7 @@ def no_backup_running(config: Config) -> Iterator[None]:
     fh = open_private_lock_file(config.locks_dir / "backup.lock", "w")
     try:
         try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            file_lock.acquire(fh.fileno())
         except BlockingIOError as exc:
             raise BackupBusyError("A backup is running. Try again when it has finished.") from exc
         yield
@@ -127,6 +134,7 @@ def write_marker(folder: Path, install_id: str, *, encryption_id: str | None = N
     tmp = folder / f".{MARKER_FILENAME}.{os.getpid()}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE_FILE_MODE)
     try:
+        secure_open_file(fd, tmp)
         os.write(fd, (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
         os.fsync(fd)
     finally:
@@ -272,17 +280,22 @@ def ensure_second_subdir(folder: Path, name: str, config: Config) -> Path:
     ensure_second_folder_ready(folder, config)
     dest = folder / name
     if dest.exists():
-        if not dest.is_dir() or dest.is_symlink():
+        if not dest.is_dir() or is_link(dest):
             raise SecondBackupError(f"{dest} is not a folder.")
         return dest
     try:
         dest.mkdir(mode=PRIVATE_DIR_MODE)
     except FileExistsError:
         pass
-    try:
-        os.chmod(dest, PRIVATE_DIR_MODE)
-    except OSError:
-        pass
+    if os.name == "nt":
+        from chavanni.core.windows_files import tighten
+
+        tighten(dest)
+    else:
+        try:
+            os.chmod(dest, PRIVATE_DIR_MODE)
+        except OSError:
+            pass
     ensure_second_folder_ready(folder, config)
     return dest
 
@@ -340,6 +353,7 @@ def write_second_copy_metadata(
     tmp = meta.with_name(f".{meta.name}.{os.getpid()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE_FILE_MODE)
     try:
+        secure_open_file(fd, tmp)
         os.write(fd, (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
         os.fsync(fd)
     finally:
@@ -516,38 +530,31 @@ def list_backup_files(config: Config) -> list[dict[str, object]]:
             }
         )
 
-    for kind in ("daily", "monthly"):
+    for kind in ("daily", "monthly", "pre-migration", "pre-upgrade"):
         folder = backups_dir / kind
+        if is_windows_link(folder):
+            continue
+        pattern = "chavanni-*.db" if kind in ("daily", "monthly") else "*.db"
         try:
-            paths = sorted(folder.glob("chavanni-*.db"), reverse=True)
+            paths = sorted(folder.glob(pattern), reverse=True)
         except OSError:
             paths = []
         for path in paths:
             if path.is_file() and not path.is_symlink():
                 add(path, kind)
-    pre_migration = backups_dir / "pre-migration"
-    try:
-        for path in sorted(pre_migration.glob("*.db"), reverse=True):
-            if path.is_file() and not path.is_symlink():
-                add(path, "pre-migration")
-    except OSError:
-        pass
-    pre_upgrade = backups_dir / "pre-upgrade"
-    try:
-        for path in sorted(pre_upgrade.glob("*.db"), reverse=True):
-            if path.is_file() and not path.is_symlink():
-                add(path, "pre-upgrade")
-    except OSError:
-        pass
     pre_restore = backups_dir / "pre-restore"
     try:
-        items = sorted(pre_restore.iterdir(), key=lambda p: p.name, reverse=True)
+        items = (
+            []
+            if is_windows_link(pre_restore)
+            else sorted(pre_restore.iterdir(), key=lambda p: p.name, reverse=True)
+        )
     except OSError:
         items = []
     for item in items:
-        if item.name.startswith("."):
+        if item.name.startswith(".") or is_windows_link(item):
             continue
-        if item.is_dir() and not item.is_symlink():
+        if item.is_dir() and not is_link(item):
             db_file = item / "chavanni.db"
             # Without a database there is nothing to restore, but the old key or statements saved
             # here still have to be findable.
@@ -569,7 +576,9 @@ def list_backup_files(config: Config) -> list[dict[str, object]]:
                 and "-unverified" not in item.name
             )
             total = 0
-            for dirpath, _dirs, files in os.walk(item):
+            for dirpath, dirs, files in os.walk(item):
+                if os.name == "nt":
+                    dirs[:] = [d for d in dirs if not (Path(dirpath) / d).is_junction()]
                 for fname in files:
                     try:
                         p = Path(dirpath) / fname
@@ -618,10 +627,10 @@ def resolve_backup_entry(config: Config, kind: str, name: str) -> tuple[Path, bo
         raise RestoreError("Invalid backup file name. Nothing was changed.")
     backups_dir = Path(config.backups_dir)
     kind_dir = backups_dir / kind
-    if kind_dir.is_symlink() or not kind_dir.is_dir():
+    if is_link(kind_dir) or not kind_dir.is_dir():
         raise RestoreError(f"Backup '{name}' was not found. Nothing was changed.")
     candidate = kind_dir / name
-    if candidate.is_symlink():
+    if is_link(candidate):
         raise RestoreError(
             f"Backup '{name}' is a symbolic link and cannot be restored. Nothing was changed."
         )

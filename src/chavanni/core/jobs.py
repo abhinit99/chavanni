@@ -1,16 +1,17 @@
-"""Background job registry, flock locking, job_runs tracking, and SQLite backups."""
+"""Background job registry, file locking, job_runs tracking, and SQLite backups."""
 
 from __future__ import annotations
 
-import fcntl
 import json
 import logging
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 
+from chavanni.core import file_lock
 from chavanni.core.backup_encryption import encryption_state, write_encrypted_copies
 from chavanni.core.backup_folders import (
     SECOND_DAILY_RE,
@@ -716,7 +717,7 @@ def latest_feed_data_date(conn: sqlite3.Connection, job_name: str) -> date | Non
 
 
 def running_jobs(config: Config) -> list[str]:
-    """Return sorted names of jobs whose flock is currently held by any process."""
+    """Return sorted names of jobs whose lock is currently held by any process."""
     if not config.locks_dir.is_dir():
         return []
     active: list[str] = []
@@ -730,11 +731,11 @@ def running_jobs(config: Config) -> list[str]:
             continue
         try:
             try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                file_lock.acquire(fh.fileno())
             except BlockingIOError:
                 active.append(job_name)
                 continue
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            file_lock.release(fh.fileno())
         finally:
             fh.close()
     return active
@@ -756,7 +757,7 @@ def clear_interrupted_job_runs(conn: sqlite3.Connection, config: Config) -> int:
         fh = open_private_lock_file(config.locks_dir / f"{job_name}.lock", "w")
         try:
             try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                file_lock.acquire(fh.fileno())
             except BlockingIOError:
                 continue
             try:
@@ -773,14 +774,28 @@ def clear_interrupted_job_runs(conn: sqlite3.Connection, config: Config) -> int:
                     )
                     cleared += cur.rowcount
             finally:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                file_lock.release(fh.fileno())
         finally:
             fh.close()
     return cleared
 
 
+@contextmanager
+def _job_lock(config: Config, job_name: str) -> Iterator[None]:
+    config.ensure_dirs()
+    with open_private_lock_file(config.locks_dir / f"{job_name}.lock", "w") as fh:
+        try:
+            file_lock.acquire(fh.fileno())
+        except BlockingIOError as exc:
+            raise RuntimeError(f"Job '{job_name}' is already running.") from exc
+        try:
+            yield
+        finally:
+            file_lock.release(fh.fileno())
+
+
 def run_job(config: Config, job_name: str) -> JobResult:
-    """Execute a registered job under non-blocking flock and record job_runs row."""
+    """Execute a registered job under a non-blocking lock and record its job_runs row."""
     if job_name not in JOBS:
         raise KeyError(f"Unknown job '{job_name}'. Available: {', '.join(sorted(JOBS))}")
     if config.sample_mode and job_name not in ("backup", "run-plugins"):
@@ -788,15 +803,7 @@ def run_job(config: Config, job_name: str) -> JobResult:
             "Feeds and sync jobs do not run for sample data; sample mode makes no network requests."
         )
 
-    config.ensure_dirs()
-    lock_path: Path = config.locks_dir / f"{job_name}.lock"
-    lock_fh = open_private_lock_file(lock_path, "w")
-    try:
-        try:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise RuntimeError(f"Job '{job_name}' is already running.") from exc
-
+    with _job_lock(config, job_name):
         conn = connect_rw(config.db_path)
         started_at = datetime.now(UTC).isoformat()
         try:
@@ -858,9 +865,6 @@ def run_job(config: Config, job_name: str) -> JobResult:
                 raise
         finally:
             conn.close()
-    finally:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
-        lock_fh.close()
 
 
 def run_corporate_actions_backfill_job(
@@ -879,15 +883,7 @@ def run_corporate_actions_backfill_job(
     from chavanni.core.feeds.corporate_actions_sync import run_corporate_actions_backfill
 
     job_name = "sync-corporate-actions"
-    config.ensure_dirs()
-    lock_path: Path = config.locks_dir / f"{job_name}.lock"
-    lock_fh = open_private_lock_file(lock_path, "w")
-    try:
-        try:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise RuntimeError(f"Job '{job_name}' is already running.") from exc
-
+    with _job_lock(config, job_name):
         conn = connect_rw(config.db_path)
         started_at = datetime.now(UTC).isoformat()
         try:
@@ -945,6 +941,3 @@ def run_corporate_actions_backfill_job(
                 raise
         finally:
             conn.close()
-    finally:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
-        lock_fh.close()

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import json
 import logging
 import multiprocessing
@@ -15,7 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from chavanni.cli.start import start_mode_config
-from chavanni.core import install_kind
+from chavanni.core import file_lock, install_kind
 from chavanni.core.config import Config
 from chavanni.core.db.backup import write_checked_backup
 from chavanni.core.db.connect import SCHEMA_VERSION, connect_rw, write_tx
@@ -67,10 +66,10 @@ def _authed_headers(client: TestClient, cfg: Config, *, origin: str = "http://te
 
 def _hold_shared_db_lock(lock_path_str: str, ready_q: multiprocessing.Queue, release_ev) -> None:
     with open(lock_path_str, "a") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+        file_lock.acquire(fh.fileno(), exclusive=False)
         ready_q.put("locked")
         release_ev.wait(timeout=10.0)
-        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        file_lock.release(fh.fileno())
 
 
 def test_local_db_and_prerestore_bundle_restore_clears_cache_and_scrubs_sessions(
@@ -287,7 +286,7 @@ def test_restore_safety_refusals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
             )
             holder.start()
             try:
-                assert ready_q.get(timeout=5) == "locked"
+                assert ready_q.get(timeout=30) == "locked"  # a spawned child starts slowly on Windows
                 r_ext = client.post(
                     "/api/backup/restore",
                     json={"kind": "daily", "name": backup_path.name, "confirm": True},
