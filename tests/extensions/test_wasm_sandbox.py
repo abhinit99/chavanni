@@ -190,9 +190,10 @@ def test_hostile_memory_bomb_production_limit() -> None:
     assert exc_info.value.error_kind in ("memory_limit", "runtime_error")
 
 
-def test_hostile_stdout_bomb_production_limit() -> None:
-    """Hostile stdout bomb writing >4 MiB is stopped cleanly by RLIMIT_FSIZE / 2 MiB output cap."""
-    wat = """
+@pytest.mark.parametrize("fd", [1, 2], ids=["stdout", "stderr"])
+def test_hostile_output_bomb_production_limit(fd: int) -> None:
+    """Limit each output file even if the plugin ignores failed writes."""
+    wat = f"""
     (module
       (import "wasi_snapshot_preview1" "fd_write"
         (func $fd_write (param i32 i32 i32 i32) (result i32)))
@@ -206,7 +207,7 @@ def test_hostile_stdout_bomb_production_limit() -> None:
         ;; Attempt to write 128 * 64 KiB = 8 MiB
         (local.set $i (i32.const 0))
         (loop $L
-          (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+          (drop (call $fd_write (i32.const {fd}) (i32.const 0) (i32.const 1) (i32.const 8)))
           (local.set $i (i32.add (local.get $i) (i32.const 1)))
           (br_if $L (i32.lt_u (local.get $i) (i32.const 128)))
         )
@@ -216,12 +217,16 @@ def test_hostile_stdout_bomb_production_limit() -> None:
     wasm = _wat_to_wasm_in_subprocess(wat)
     with pytest.raises(WasmSandboxError) as exc_info:
         run_wasm_plugin(
-            plugin_id="stdout_bomb",
+            plugin_id="output_bomb",
             wasm_bytes=wasm,
             input_payload={"schema_version": 1, "run_date": "2026-06-15", "settings": {}, "views": {}},
             fsize_bytes=DEFAULT_RLIMIT_FSIZE_BYTES,
         )
-    assert exc_info.value.error_kind in ("output_limit", "runtime_error", "invalid_output")
+    if os.name == "nt":
+        assert exc_info.value.error_kind == "output_limit"
+        assert exc_info.value.stdout_bytes <= DEFAULT_RLIMIT_FSIZE_BYTES
+    else:
+        assert exc_info.value.error_kind in ("output_limit", "runtime_error", "invalid_output")
 
 
 def test_decimal_string_precision_round_trip() -> None:

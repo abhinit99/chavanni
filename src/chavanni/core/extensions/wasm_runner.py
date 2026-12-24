@@ -16,11 +16,14 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from chavanni.core.log_redaction import redact_text
+from chavanni.core.permissions import ensure_private_dir
+from chavanni.core.worker_process import WorkerLimitError, start_worker, windows_process_usage
 
 WASM_MAGIC = b"\x00asm"
 MAX_WASM_BYTES = 2 * 1024 * 1024
@@ -102,7 +105,7 @@ def _check_json_depth(value: Any, *, max_depth: int = MAX_JSON_DEPTH, _depth: in
             _check_json_depth(item, max_depth=max_depth, _depth=_depth + 1)
 
 
-def _read_process_rss_bytes(pid: int) -> int | None:
+def _unix_rss_bytes(pid: int) -> int | None:
     if sys.platform.startswith("linux"):
         try:
             with open(f"/proc/{pid}/status", encoding="utf-8") as fh:
@@ -175,9 +178,14 @@ def run_wasm_plugin(
 
     started = time.monotonic()
     with _WASM_CHILD_LOCK:
-        with tempfile.TemporaryDirectory(prefix="chavanni-wasm-") as tmpdir:
-            os.chmod(tmpdir, 0o700)
+        with tempfile.TemporaryDirectory(prefix="chavanni-wasm-") as tmpdir, ExitStack() as stack:
             tmp_path = Path(tmpdir)
+            try:
+                ensure_private_dir(tmp_path)
+            except OSError as exc:
+                raise WasmSandboxError(
+                    "Could not make the plugin's temporary folder private.", error_kind="sandbox_limit_error"
+                ) from exc
             in_path = tmp_path / "in.json"
             out_path = tmp_path / "out.json"
             err_path = tmp_path / "err.log"
@@ -186,12 +194,13 @@ def run_wasm_plugin(
             with os.fdopen(fd, "wb") as fh:
                 fh.write(encoded_input)
 
+            memory_limit = _adaptive_rlimit_as_bytes(int(memory_bytes))
             header = {
                 "plugin_id": plugin_id,
                 "in_path": str(in_path),
                 "out_path": str(out_path),
                 "err_path": str(err_path),
-                "memory_bytes": int(_adaptive_rlimit_as_bytes(int(memory_bytes))),
+                "memory_bytes": memory_limit,
                 "cpu_seconds": cpu_seconds,
                 "fsize_bytes": int(fsize_bytes),
                 "linear_memory_bytes": int(linear_memory_bytes),
@@ -212,17 +221,21 @@ def run_wasm_plugin(
                 "TOKIO_WORKER_THREADS": "1",
                 "RAYON_NUM_THREADS": "1",
             }
-            cmd = [sys.executable, "-I", "-B", "-m", "chavanni.core.extensions._wasm_child"]
-
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=child_env,
-                close_fds=True,
-                start_new_session=True,
-            )
+            try:
+                proc = stack.enter_context(
+                    start_worker(
+                        ["-I", "-B", "-m", "chavanni.core.extensions._wasm_child"],
+                        stderr=subprocess.PIPE,
+                        env=child_env,
+                        memory_bytes=memory_limit,
+                        cpu_seconds=cpu_seconds,
+                        start_new_session=True,
+                    )
+                )
+            except WorkerLimitError as exc:
+                raise WasmSandboxError(str(exc), error_kind="sandbox_limit_error") from exc
+            except (OSError, ValueError) as exc:
+                raise WasmSandboxError("Could not start the plugin worker.", error_kind="crash") from exc
 
             killed_reason: list[str] = []
             stop_watchdog = threading.Event()
@@ -237,7 +250,14 @@ def run_wasm_plugin(
                         killed_reason.append("timeout")
                         _kill_process(proc)
                         return
-                    rss = _read_process_rss_bytes(proc.pid)
+                    if os.name == "nt":
+                        rss, used_cpu = windows_process_usage(proc.pid)
+                        if used_cpu is not None and used_cpu >= cpu_seconds:
+                            killed_reason.append("cpu_limit")
+                            _kill_process(proc)
+                            return
+                    else:
+                        rss = _unix_rss_bytes(proc.pid)
                     if rss is not None:
                         if rss > peak_rss_observed[0]:
                             peak_rss_observed[0] = rss
@@ -291,14 +311,14 @@ def run_wasm_plugin(
                     duration_ms=elapsed_ms,
                     peak_rss_bytes=peak_rss_observed[0],
                 )
-            if proc.returncode == -signal.SIGXFSZ:
+            if os.name != "nt" and proc.returncode == -signal.SIGXFSZ:
                 raise WasmSandboxError(
                     "Plugin exceeded output file size limit.",
                     error_kind="output_limit",
                     duration_ms=elapsed_ms,
                     peak_rss_bytes=peak_rss_observed[0],
                 )
-            if proc.returncode == -signal.SIGXCPU:
+            if "cpu_limit" in killed_reason or (os.name != "nt" and proc.returncode == -signal.SIGXCPU):
                 raise WasmSandboxError(
                     "Plugin exceeded CPU time limit.",
                     error_kind="timeout",
@@ -323,7 +343,7 @@ def run_wasm_plugin(
 
             if envelope is None:
                 err_hint = redact_text(raw_stderr.decode("utf-8", errors="replace").strip())[:300]
-                if proc.returncode is not None and proc.returncode < 0:
+                if os.name != "nt" and proc.returncode is not None and proc.returncode < 0:
                     msg = f"Plugin sandbox terminated by signal {-proc.returncode}."
                 else:
                     msg = f"Plugin sandbox exited unexpectedly (code {proc.returncode})."

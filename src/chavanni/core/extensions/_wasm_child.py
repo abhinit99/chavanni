@@ -8,13 +8,18 @@ with a minimal environment and strict OS resource limits applied BEFORE importin
 
 from __future__ import annotations
 
+import errno
 import json
 import os
-import resource
 import struct
 import sys
 import time
-from typing import Any
+from collections.abc import Callable
+from contextlib import ExitStack
+from typing import Any, BinaryIO
+
+if os.name != "nt":
+    import resource
 
 _MAX_HEADER_BYTES = 64 * 1024
 _MAX_WASM_BYTES = 2 * 1024 * 1024
@@ -57,6 +62,11 @@ def _apply_os_limits(
     cpu_seconds: int,
     fsize_bytes: int,
 ) -> None:
+    if os.name == "nt":
+        from chavanni.core.worker_process import verify_windows_limits
+
+        verify_windows_limits(memory_bytes, cpu_seconds)
+        return
     is_linux = sys.platform.startswith("linux")
     # Fail closed on Linux if mandatory RLIMIT_AS, RLIMIT_CPU, or RLIMIT_FSIZE cannot be set.
     if is_linux and hasattr(resource, "RLIMIT_AS"):
@@ -68,6 +78,11 @@ def _apply_os_limits(
 
 
 def _peak_rss_bytes() -> int:
+    if os.name == "nt":
+        import win32api
+        import win32process
+
+        return win32process.GetProcessMemoryInfo(win32api.GetCurrentProcess())["PeakWorkingSetSize"]
     usage = resource.getrusage(resource.RUSAGE_SELF)
     # macOS reports ru_maxrss in bytes; Linux reports KiB.
     if sys.platform == "darwin":
@@ -162,6 +177,27 @@ def main() -> int:
 
     import wasmtime  # noqa: PLC0415 — strictly isolated to this child process
 
+    # Windows jobs have no RLIMIT_FSIZE. Refuse writes before they reach disk, and
+    # remember overflow even when the guest ignores the WASI write error.
+    streams = ExitStack()
+    output_error = 0
+
+    def bounded_output(stream: BinaryIO) -> Callable[[bytes], int]:
+        def write(data: bytes) -> int:
+            nonlocal output_error
+            if output_error:
+                return -output_error
+            try:
+                if stream.tell() + len(data) <= fsize_bytes:
+                    return stream.write(data)
+                output_error = errno.EFBIG
+            except OSError as exc:
+                # Never raise through Wasmtime's callback: it logs errors to control stdout.
+                output_error = exc.errno or errno.EIO
+            return -output_error
+
+        return write
+
     store: Any = None
     try:
         config = wasmtime.Config()
@@ -192,8 +228,12 @@ def main() -> int:
         wasi_cfg.argv = [plugin_id]
         wasi_cfg.env = []
         wasi_cfg.stdin_file = in_path
-        wasi_cfg.stdout_file = out_path
-        wasi_cfg.stderr_file = err_path
+        if os.name == "nt":
+            wasi_cfg.stdout_custom = bounded_output(streams.enter_context(open(out_path, "wb", buffering=0)))
+            wasi_cfg.stderr_custom = bounded_output(streams.enter_context(open(err_path, "wb", buffering=0)))
+        else:
+            wasi_cfg.stdout_file = out_path
+            wasi_cfg.stderr_file = err_path
         store.set_wasi(wasi_cfg)
 
         linker = wasmtime.Linker(engine)
@@ -211,6 +251,8 @@ def main() -> int:
             if exit_trap.code != 0:
                 raise RuntimeError(f"Plugin exited with status {exit_trap.code}.") from exit_trap
 
+        if output_error:
+            raise OSError(output_error, "Could not write plugin output.")
         remaining_fuel = store.get_fuel()
         fuel_consumed = max(0, fuel_limit - remaining_fuel)
         stdout_bytes = os.path.getsize(out_path) if os.path.exists(out_path) else 0
@@ -236,6 +278,8 @@ def main() -> int:
                 remaining_fuel = None
         fuel_consumed = max(0, fuel_limit - remaining_fuel) if remaining_fuel is not None else 0
         error_kind, error_msg = _classify_error(exc, fuel_limit, remaining_fuel)
+        if output_error == errno.EFBIG:
+            error_kind, error_msg = "output_limit", "Plugin exceeded output file size limit."
         stdout_bytes = os.path.getsize(out_path) if os.path.exists(out_path) else 0
         _emit_envelope(
             {
@@ -250,6 +294,10 @@ def main() -> int:
             }
         )
         return 1
+    finally:
+        if store is not None:
+            store.close()
+        streams.close()
 
 
 if __name__ == "__main__":

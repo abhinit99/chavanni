@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 import zipfile
@@ -465,10 +466,14 @@ def test_cli_ext_test_without_existing_db(tmp_path: Path) -> None:
     """`chavanni ext test <dir>` works with zero existing portfolio DB or config dir."""
     repo_root = Path(__file__).resolve().parents[2]
     env = {
-        "PATH": "/usr/bin:/bin",
+        "PATH": "" if os.name == "nt" else "/usr/bin:/bin",
         "CHAVANNI_DATA_DIR": str(tmp_path / "nonexistent-data"),
         "CHAVANNI_CONFIG_DIR": str(tmp_path / "nonexistent-config"),
+        "CHAVANNI_NO_UPDATE_CHECK": "1",
     }
+    if os.name == "nt":
+        # Windows needs SystemRoot to initialize asyncio's Winsock provider.
+        env.update(SystemRoot=os.environ["SystemRoot"], TEMP=str(tmp_path))
     for rel in ("plugins/asset-drift", "plugins/goal-projection"):
         proc = subprocess.run(
             [sys.executable, "-m", "chavanni", "ext", "test", str(repo_root / rel), "--json"],

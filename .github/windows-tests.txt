@@ -2,6 +2,7 @@
 tests/core/test_diagnostics.py
 tests/core/test_egress.py
 tests/core/test_file_lock.py
+tests/core/test_worker_process.py
 tests/feeds/test_corporate_actions_nse.py
 tests/frontend/test_event_edit_helpers.py
 tests/frontend/test_first_page_size.py

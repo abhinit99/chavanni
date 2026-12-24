@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import subprocess
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -125,6 +126,43 @@ def test_child_stdout_limit_refuses_with_plain_message(monkeypatch: pytest.Monke
     monkeypatch.setattr(limited_child, "MAX_CHILD_STDOUT_BYTES", 120)
     with pytest.raises(IngestionError, match="refused"):
         parse_cas_pdf(b"%PDF-1.4\nnot-valid")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects")
+def test_denied_job_refuses_both_workers_before_input_and_reaps_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    import pywintypes
+    import win32job
+
+    from chavanni.core.extensions.wasm_runner import WasmSandboxError, run_wasm_plugin
+    from chavanni.core.ingest.file_guidance import inspect_file
+
+    children: list[subprocess.Popen[bytes]] = []
+    writes: list[bytes] = []
+    popen = subprocess.Popen
+
+    def spawn(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        assert kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW
+        proc = popen(*args, **kwargs)
+        children.append(proc)
+        assert proc.stdin is not None
+        monkeypatch.setattr(proc.stdin, "write", writes.append)
+        return proc
+
+    def deny(*args: object) -> None:
+        raise pywintypes.error(5, "AssignProcessToJobObject", "denied")
+
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    monkeypatch.setattr(win32job, "AssignProcessToJobObject", deny)
+    with pytest.raises(IngestionError, match="memory and CPU limits"):
+        inspect_file(b"%PDF-1.4", "example.pdf")
+    with pytest.raises(WasmSandboxError, match="memory and CPU limits") as error:
+        run_wasm_plugin(plugin_id="probe", wasm_bytes=b"\0asm\1\0\0\0", input_payload={})
+    assert error.value.error_kind == "sandbox_limit_error"
+    assert not writes
+    assert len(children) == 2
+    for proc in children:
+        assert proc.returncode is not None
+        assert all(pipe is None or pipe.closed for pipe in (proc.stdin, proc.stdout, proc.stderr))
 
 
 def test_shared_workbook_text_is_not_duplicated_into_server_memory(tmp_path: Path) -> None:

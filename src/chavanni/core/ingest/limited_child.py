@@ -3,7 +3,7 @@
 Every PDF (with or without a password) and every Excel workbook is read in a separate Python
 process. The child receives its job, password and file bytes on stdin as plain data; it never gets
 a password through an argument or the environment. Results come back as plain JSON, never pickle.
-The operating system limits the child's address space and CPU time; the parent also watches its
+The operating system limits the child's memory and CPU time; the parent also watches its
 RSS (needed where RLIMIT_AS is unavailable, such as macOS) and kills/reaps it on timeout or memory
 use. One child runs at a time; other callers wait. A killed, timed-out, out-of-memory or
 unstartable child becomes one plain `IngestionError`, and the server carries on.
@@ -22,9 +22,11 @@ from typing import Any
 from chavanni.core.ingest.models import (
     ChildBusyError,
     ChildTimeoutError,
+    ChildWorkerError,
     IngestionError,
     PasswordRequiredError,
 )
+from chavanni.core.worker_process import WorkerLimitError, start_worker, windows_process_usage
 
 PDF_REFUSAL = (
     "This PDF is too large or too complex to open safely and was refused. If it is a valid "
@@ -62,6 +64,7 @@ def _child_turn():
 
 _CHILD_CODE = r"""
 import json, sys
+from chavanni.core.worker_process import WorkerLimitError, verify_windows_limits
 
 try:
     raw_len = sys.stdin.buffer.read(4)
@@ -72,27 +75,32 @@ try:
     data = sys.stdin.buffer.read()
     memory = int(header.get("memory_bytes") or 0)
     cpu = int(header.get("cpu_seconds") or 0)
-    try:
-        import resource
+    if sys.platform == "win32":
+        verify_windows_limits(memory, cpu)
+    else:
+        try:
+            import resource
 
-        if memory > 0:
-            try:
-                _soft, hard = resource.getrlimit(resource.RLIMIT_AS)
-                high = memory if hard == resource.RLIM_INFINITY else min(memory, int(hard))
-                if high > 0:
-                    resource.setrlimit(resource.RLIMIT_AS, (min(memory, high), high))
-            except (OSError, ValueError):
-                pass
-        if cpu > 0:
-            try:
-                resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
-            except (OSError, ValueError):
-                pass
-    except Exception:
-        pass
+            if memory > 0:
+                try:
+                    _soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+                    high = memory if hard == resource.RLIM_INFINITY else min(memory, int(hard))
+                    if high > 0:
+                        resource.setrlimit(resource.RLIMIT_AS, (min(memory, high), high))
+                except (OSError, ValueError):
+                    pass
+            if cpu > 0:
+                try:
+                    resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
+                except (OSError, ValueError):
+                    pass
+        except Exception:
+            pass
     from chavanni.core.ingest.child_jobs import pack_result_strings, run_child_job
 
     payload = pack_result_strings(run_child_job(header, data))
+except WorkerLimitError as exc:
+    payload = {"ok": False, "kind": "worker_limit", "message": str(exc)}
 except MemoryError:
     payload = {"ok": False, "kind": "refused", "message": ""}
 except BaseException:
@@ -108,6 +116,13 @@ sys.stdout.buffer.write(out)
 
 def available_memory_bytes() -> int | None:
     """Free memory the operating system says is available, when it can be read cheaply."""
+    if os.name == "nt":
+        import win32api
+
+        try:
+            return win32api.GlobalMemoryStatusEx()["AvailPhys"]
+        except win32api.error as exc:
+            raise ChildWorkerError("Windows could not check available memory for the file reader.") from exc
     try:
         with open("/proc/meminfo", encoding="ascii") as fh:
             for line in fh:
@@ -134,6 +149,8 @@ def child_memory_limit() -> int:
 
 
 def _process_rss_bytes(pid: int) -> int | None:
+    if os.name == "nt":
+        return windows_process_usage(pid)[0]
     try:
         with open(f"/proc/{pid}/status", encoding="ascii") as fh:
             for line in fh:
@@ -189,32 +206,42 @@ def run_limited_job(
     )
 
     max_stdout = int(MAX_CHILD_STDOUT_BYTES)
-    with _child_turn():
+    with _child_turn(), contextlib.ExitStack() as stack:
         try:
             child_env = dict(os.environ)
             child_env["PYTHONDONTWRITEBYTECODE"] = "1"
-            proc = subprocess.Popen(
-                [sys.executable, "-P", "-B", "-c", _CHILD_CODE],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                env=child_env,
+            proc = stack.enter_context(
+                start_worker(
+                    ["-P", "-B", "-c", _CHILD_CODE],
+                    stderr=subprocess.DEVNULL,
+                    env=child_env,
+                    memory_bytes=memory,
+                    cpu_seconds=cpu,
+                )
             )
+        except WorkerLimitError as exc:
+            raise ChildWorkerError(str(exc)) from exc
         except (OSError, ValueError):
             raise IngestionError(refusal_message) from None
 
         stop = threading.Event()
         killed = threading.Event()
+        timed_out = threading.Event()
         too_large = threading.Event()
         out_chunks: list[bytes] = []
         out_total = 0
 
-        def watch_memory() -> None:
+        def watch_limits() -> None:
             while not stop.wait(0.05):
-                rss = _process_rss_bytes(proc.pid)
+                if os.name == "nt":
+                    rss, used_cpu = windows_process_usage(proc.pid)
+                    if used_cpu is not None and used_cpu >= cpu:
+                        timed_out.set()
+                else:
+                    rss = _process_rss_bytes(proc.pid)
                 if rss is None:
                     return
-                if rss > memory:
+                if timed_out.is_set() or rss > memory:
                     killed.set()
                     try:
                         proc.kill()
@@ -259,17 +286,16 @@ def run_limited_job(
                 except OSError:
                     pass
 
-        watcher = threading.Thread(target=watch_memory, name="chavanni-child-watch", daemon=True)
+        watcher = threading.Thread(target=watch_limits, name="chavanni-child-watch", daemon=True)
         writer = threading.Thread(target=write_input, name="chavanni-child-write", daemon=True)
         reader = threading.Thread(target=read_output, name="chavanni-child-read", daemon=True)
         watcher.start()
         writer.start()
         reader.start()
-        timed_out = False
         try:
             proc.wait(timeout=wall)
         except subprocess.TimeoutExpired:
-            timed_out = True
+            timed_out.set()
             killed.set()
             try:
                 proc.kill()
@@ -290,7 +316,7 @@ def run_limited_job(
             reader.join(timeout=2)
             watcher.join(timeout=1)
 
-        if timed_out:
+        if timed_out.is_set():
             raise ChildTimeoutError(
                 "Reading this PDF or Excel file took too long and was stopped. Try again, "
                 "or split the file or delete unused columns."
@@ -310,6 +336,8 @@ def run_limited_job(
             return result.get("value")
         kind = str(result.get("kind") or "")
         message = str(result.get("message") or "")
+        if kind == "worker_limit":
+            raise ChildWorkerError(message or refusal_message)
         if kind == "password":
             raise PasswordRequiredError(
                 message

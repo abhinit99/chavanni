@@ -2087,11 +2087,11 @@ def parse_with_saved_mapping(
     filename: str,
 ) -> ParsedStatement | None:
     """Use the newest saved mapping whose column signature fits this CSV/XLSX file."""
-    from chavanni.core.ingest.models import ChildBusyError, ChildTimeoutError
+    from chavanni.core.ingest.models import ChildWorkerError
 
     try:
         table = load_table(raw_bytes, filename)
-    except (ChildBusyError, ChildTimeoutError):
+    except ChildWorkerError:
         raise
     except IngestionError:
         return None
@@ -2126,7 +2126,7 @@ def parse_with_saved_mapping_or_recipe(
     recipe_id: str | None = None,
 ) -> ParsedStatement | None:
     """Dispatch CSV/XLSX via saved mapping first, then enabled broker recipes (issue #211)."""
-    from chavanni.core.ingest.models import ChildBusyError, ChildTimeoutError
+    from chavanni.core.ingest.models import ChildWorkerError
     from chavanni.core.ingest.recipes.schema import recipe_signature
     from chavanni.core.ingest.recipes.store import (
         enabled_recipes,
@@ -2149,7 +2149,7 @@ def parse_with_saved_mapping_or_recipe(
                 for sheet_name in visible:
                     try:
                         cand = load_table(raw_bytes, filename, sheet=sheet_name)
-                    except (ChildBusyError, ChildTimeoutError):
+                    except ChildWorkerError:
                         raise
                     except IngestionError:
                         continue
@@ -2189,7 +2189,7 @@ def parse_with_saved_mapping_or_recipe(
 
     try:
         table = load_table(raw_bytes, filename)
-    except (ChildBusyError, ChildTimeoutError):
+    except ChildWorkerError:
         raise
     except IngestionError:
         return None
@@ -2208,7 +2208,7 @@ def parse_with_saved_mapping_or_recipe(
         for sheet_name in visible:
             try:
                 cand = load_table(raw_bytes, filename, sheet=sheet_name)
-            except (ChildBusyError, ChildTimeoutError):
+            except ChildWorkerError:
                 raise
             except IngestionError:
                 continue
