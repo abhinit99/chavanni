@@ -7,7 +7,9 @@
 | `~/.local/share/chavanni/` (`CHAVANNI_DATA_DIR`) | `chavanni.db` + SQLite WAL sidecars, `imports/`, `backups/`, `locks/`, `logs/` (including `desktop.log` for the desktop app), `sample/`, `active-mode` |
 | `~/.config/chavanni/` (`CHAVANNI_CONFIG_DIR`) | `config.toml`, `master.key`, `installation_id`, optional `chavanni.env` for systemd |
 
-Folders are created `0700` and files `0600`. Every CLI command sets a `077` umask, and startup removes group/other permissions from Chavanni-owned files under the database, config, `imports/`, `backups/`, and `locks/` without changing the owner's permissions or touching unrelated files. Files owned by another user are reported, not modified. An empty or whitespace-only `CHAVANNI_DATA_DIR` or `CHAVANNI_CONFIG_DIR` is refused instead of silently using defaults.
+On Windows the defaults are `%LOCALAPPDATA%\Chavanni\data` and `%LOCALAPPDATA%\Chavanni\config`. Both stay on the machine, outside the app folder. Chavanni uses Windows access control lists instead of Unix permissions and refuses a master key accessible to other ordinary users. Use a private local folder with Windows permissions, not a symbolic link or junction. If either old home-folder location already exists, explicitly set its directory variable to choose the folder; Chavanni won't move your files.
+
+On macOS and Linux, folders are created `0700` and files `0600`. Every CLI command sets a `077` umask, and startup removes group/other permissions from Chavanni-owned files under the database, config, `imports/`, `backups/`, and `locks/` without changing the owner's permissions or touching unrelated files. Files owned by another user are reported, not modified. An empty or whitespace-only `CHAVANNI_DATA_DIR` or `CHAVANNI_CONFIG_DIR` is refused instead of silently using defaults.
 
 ## Configuration (`config.toml`)
 
@@ -179,7 +181,7 @@ Backups on this computer are not encrypted, and neither is the live database, be
 
 ### Original statements
 
-Files you import are kept unencrypted (owner-only `0600`) under `<data_dir>/imports/`, named by SHA-256. They are never deleted automatically. They are included in encrypted full backups but not in the plain ledger CSV export.
+Files you import are kept unencrypted with private permissions under `<data_dir>/imports/`, named by SHA-256. They are never deleted automatically. They are included in encrypted full backups but not in the plain ledger CSV export.
 
 Under **Original statements** in Settings you can turn off **Keep original statement files after import**, and delete the files already saved. Holdings, transactions, and undo do not need them. Without its file an import can't be re-read until you upload the file again, and a rejected or undone Inbox item can't be reopened. A file that a connected app sends to the Inbox is stored until you approve or reject the item. Backups made earlier may still contain deleted files. The choice applies to this installation and is not part of a ledger export.
 

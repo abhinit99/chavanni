@@ -590,7 +590,7 @@ def sync_mf_portfolios(
     matched_count = 0
     backfilled = 0
 
-    with tempfile.NamedTemporaryFile(suffix=".db") as tmp_db:
+    with tempfile.NamedTemporaryFile(suffix=".db", delete_on_close=False) as tmp_db:
         capped_out = _CappedWriter(tmp_db, max_decompressed_bytes)
         if local_zst_path is not None:
             with (
@@ -626,9 +626,9 @@ def sync_mf_portfolios(
             finally:
                 if own_client:
                     client.close()
-        tmp_db.flush()
+        tmp_db.close()
 
-        ext = sqlite3.connect(f"file:{tmp_db.name}?mode=ro", uri=True)
+        ext = sqlite3.connect(f"{Path(tmp_db.name).as_uri()}?mode=ro", uri=True)
         ext.row_factory = sqlite3.Row
         try:
             tables = {

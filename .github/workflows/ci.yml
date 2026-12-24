@@ -258,11 +258,27 @@ jobs:
             docker compose run --rm -T --no-deps web chavanni restore "/second-backup/daily/$COPY"
           docker compose run --rm -T --no-deps web chavanni pans | grep "Restored from the folder"
 
+  # Windows 11 x64. While the Windows work is split into stacked changes this runs only the tests
+  # that already pass with the changes made so far, listed in .github/windows-tests.txt. The speed
+  # tests and the Asia/Kolkata run stay on Ubuntu.
+  windows-tests:
+    name: Windows tests
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - name: Python tests
+        shell: bash
+        run: uv run pytest -n auto --dist loadfile -m "not speed" $(grep -v '^#' .github/windows-tests.txt | tr -d '\r')
+
   # The only check `main` requires. It always runs, because GitHub counts a skipped check as passed.
   ci-passed:
     name: CI passed
     if: always()
-    needs: [changes, docs, static, python, browser, fresh-install]
+    needs: [changes, docs, static, python, browser, fresh-install, windows-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

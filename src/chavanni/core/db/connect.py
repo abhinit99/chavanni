@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote
 
+from chavanni.core.permissions import folder_is_writable
+
 SCHEMA_VERSION = 8
 _SIDECARS = ("-wal", "-shm", "-journal")
 # How often, and how far apart, a read is tried again before a `-journal` counts as left over. A
@@ -192,7 +194,7 @@ def run_read_only[T](
     SQLite's locking makes plain `?mode=ro` see live writers, pending WAL frames, hot journals and
     restore locking, so it is always tried first on a writable folder. Only when it fails because
     the data folder itself is read-only (`SQLITE_READONLY`/`SQLITE_CANTOPEN`, for example a `0500`
-    folder), the folder is confirmed not writable (`not os.access(db_path.parent, os.W_OK)`), and
+    folder), the folder is confirmed not writable (`not folder_is_writable(db_path.parent)`), and
     no `-wal`/`-shm`/`-journal` exists is `immutable=1` used as a fallback: no SQLite writer can be
     creating WAL files in a read-only folder. An error in a writable folder (for example running
     out of file descriptors) is refused cleanly and never falls back to immutable mode. If a
@@ -208,7 +210,7 @@ def run_read_only[T](
     """
     if immutable_if_clean and not has_sidecars(db_path):
         return _execute_read(db_path, operation, immutable=True, check_version=check_version)
-    if has_sidecars(db_path) and not os.access(db_path.parent, os.W_OK):
+    if has_sidecars(db_path) and not folder_is_writable(db_path.parent):
         raise _readonly_folder_sidecars_error(db_path)
     try:
         return _read_past_a_passing_journal(db_path, operation, check_version=check_version)
@@ -220,7 +222,7 @@ def run_read_only[T](
             ) from exc
         if not _is_readonly_folder_error(exc):
             raise
-        if os.access(db_path.parent, os.W_OK):
+        if folder_is_writable(db_path.parent):
             raise _writable_folder_sqlite_error(db_path, exc) from exc
         if has_sidecars(db_path):
             raise _readonly_folder_sidecars_error(db_path) from exc

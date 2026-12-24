@@ -717,12 +717,12 @@ def uvicorn_log_config(
             "host": display_host,
         }
     if log_file is not None:
-        from chavanni.core.permissions import PRIVATE_FILE_MODE
+        from chavanni.core.permissions import PRIVATE_FILE_MODE, secure_open_file
 
         log_file.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(log_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, PRIVATE_FILE_MODE)
         try:
-            os.fchmod(fd, PRIVATE_FILE_MODE)
+            secure_open_file(fd, log_file)
         finally:
             os.close(fd)
         handlers["chavanni_file"] = {

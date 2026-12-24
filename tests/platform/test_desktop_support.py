@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-import stat
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
@@ -29,6 +28,7 @@ from chavanni.core.ingest import limited_child
 from chavanni.core.ledger_export import export_ledger_archive, parse_ledger_export
 from chavanni.core.settings import get_app_settings
 from chavanni.web.runtime_state import RuntimeRecord, WebProcessLock, write_runtime_record
+from tests.support.permissions import assert_private
 
 
 @pytest.fixture(autouse=True)
@@ -219,7 +219,7 @@ def test_check_for_update_caches_and_force_bypasses(
 
     cache_path = cfg.locks_dir / updates.UPDATE_CACHE_FILENAME
     assert cache_path.is_file()
-    assert stat.S_IMODE(cache_path.stat().st_mode) == 0o600
+    assert_private(cache_path)
 
     # Within 24h TTL -> cache hit, no network call.
     monkeypatch.setattr(updates, "now_utc", lambda: now + timedelta(hours=12))
@@ -529,6 +529,64 @@ def test_status_fd_emits_error_on_early_cli_refusal(
     assert len(events) == 1
     assert events[0]["event"] == "error"
     assert "--sample" in events[0]["message"]
+
+
+@pytest.mark.parametrize("extra", [["--sample"], ["--port", "65536"]])
+def test_desktop_pipe_reports_one_early_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], extra: list[str]
+) -> None:
+    monkeypatch.setenv("CHAVANNI_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("CHAVANNI_CONFIG_DIR", str(tmp_path / "config"))
+    with pytest.raises(SystemExit) as exc:
+        cli_main.main(["start", "--desktop-pipe", "--no-browser", *extra])
+    assert exc.value.code != 0
+    out, err = capfd.readouterr()
+    assert json.loads(out)["event"] == "error"
+    assert "error" in err.lower()
+    assert not (tmp_path / "data" / "chavanni.db").exists()
+
+
+def test_desktop_pipe_stop_during_startup_skips_migration_and_browser(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    cfg = _cfg(tmp_path, init_db=False)
+    monkeypatch.setenv("CHAVANNI_DATA_DIR", str(cfg.data_dir))
+    monkeypatch.setenv("CHAVANNI_CONFIG_DIR", str(cfg.config_dir))
+    monkeypatch.setattr(start_cli, "has_gui_session", lambda: True)
+    monkeypatch.setattr(start_cli, "open_in_browser", lambda _: pytest.fail("unexpected browser"))
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "r") as control, os.fdopen(write_fd, "wb", buffering=0) as sender:
+        monkeypatch.setattr(sys, "stdin", control)
+        sender.write(b"stop\n")
+        cli_main.main(["start", "--desktop-pipe"])
+        assert os.get_blocking(read_fd)
+    out, err = capfd.readouterr()
+    assert json.loads(out)["event"] == "starting"
+    assert "Data source:" in err
+    assert not cfg.db_path.exists()
+    assert not (cfg.locks_dir / "web.runtime.json").exists()
+    lock = WebProcessLock.acquire(cfg)
+    assert lock is not None
+    lock.release()
+
+
+def test_desktop_pipe_redacts_startup_errors_on_both_streams(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("CHAVANNI_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("CHAVANNI_CONFIG_DIR", str(tmp_path / "config"))
+
+    def fail() -> None:
+        raise start_cli.StartError("Cannot start ABCDE1234F chvs_syntheticcode")
+
+    monkeypatch.setattr(start_cli, "check_frontend_built", fail)
+    with pytest.raises(SystemExit):
+        cli_main.main(["start", "--desktop-pipe", "--no-browser"])
+    out, err = capfd.readouterr()
+    event = json.loads(out)
+    assert event["event"] == "error" and "Cannot start" in event["message"]
+    assert "Cannot start" in err
+    assert "ABCDE1234F" not in out + err and "syntheticcode" not in out + err
 
 
 # --- 6. desktop-helper JSON CLI commands --------------------------------------------------------

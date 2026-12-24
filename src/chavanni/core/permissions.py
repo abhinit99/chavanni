@@ -1,8 +1,8 @@
 """Private file permissions for everything Chavanni stores (issues #31 and #73).
 
 The database, raw statements, backups, lock files and config hold a household's financial data, so
-only the user running the app may read them: folders are 0700 and files 0600 when Chavanni creates
-them.
+only the user running the app may read them. Windows uses inheritable ACLs in `windows_files`;
+the umask and mode rules below apply to Unix.
 
 Fixing up what already exists is deliberately gentler than creating: it only *clears the group and
 other bits* (`mode & ~0o077`) and leaves the owner's bits as they were, so a file that is
@@ -44,10 +44,35 @@ _DB_SIDECARS = ("-wal", "-shm", "-journal")
 
 log = logging.getLogger(__name__)
 
+if os.name == "nt":
+    from chavanni.core import windows_files
 
-def restrict_process_umask() -> int:
-    """Make everything this process creates private to the user. Returns the previous umask."""
-    return os.umask(PRIVATE_UMASK)
+
+def restrict_process_umask() -> int | None:
+    """Set a private umask on Unix. Windows uses inheritable directory ACLs instead."""
+    if os.name != "nt":
+        return os.umask(PRIVATE_UMASK)
+    return None
+
+
+def is_link(path: Path) -> bool:
+    """A Windows directory junction redirects traversal just like a symbolic link."""
+    return path.is_symlink() or path.is_junction()
+
+
+def is_windows_link(path: Path) -> bool:
+    """For checks added with the Windows support: Unix keeps following links where it always did."""
+    return os.name == "nt" and is_link(path)
+
+
+LINK_KIND = "symbolic link or junction" if os.name == "nt" else "symbolic link"
+
+
+def folder_is_writable(path: Path) -> bool:
+    """Whether this account can add files to `path`; Windows needs its ACL, not `os.access`."""
+    if os.name == "nt":
+        return windows_files.can_add_files(path)
+    return os.access(path, os.W_OK)
 
 
 def ensure_private_dir(path: Path) -> None:
@@ -66,13 +91,28 @@ def private_file(path: Path) -> None:
         _tighten(path)
 
 
+def secure_open_file(fd: int, path: Path) -> None:
+    """Protect a newly opened app file before writing any contents."""
+    if os.name == "nt":
+        windows_files.tighten(path)
+    else:
+        os.fchmod(fd, PRIVATE_FILE_MODE)
+
+
 def open_private_lock_file(path: Path, mode: str = "a") -> IO[str]:
-    """Open a lock file for `flock`, creating it as 0600 and clearing group/other access on an old one."""
-    flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if mode == "w" else os.O_APPEND)
+    """Open a private lock file, tightening permissions on an existing file."""
+    # Truncating a file already locked by another Windows process can fail before we try the lock.
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if mode == "w" and os.name != "nt" else os.O_APPEND)
     fd = os.open(path, flags, PRIVATE_FILE_MODE)
     try:
-        _tighten_fd(fd)
+        if os.name == "nt":
+            windows_files.tighten(path)
+        else:
+            _tighten_fd(fd)
     except OSError as exc:
+        if os.name == "nt":
+            os.close(fd)
+            raise
         log.warning("Could not make %s private (%s).", path, exc.strerror or exc)
     return os.fdopen(fd, mode)
 
@@ -110,6 +150,9 @@ def _tighten(path: Path) -> None:
 
     Raises OSError if that is needed but not possible, including for a path owned by someone else.
     """
+    if os.name == "nt":
+        windows_files.tighten(path)
+        return
     st = path.stat()
     current = stat.S_IMODE(st.st_mode)
     if current & _GROUP_OTHER:
@@ -153,25 +196,32 @@ def harden_owned_paths(
             pass  # removed by another process meanwhile
         except OSError as exc:
             want = "700" if path.is_dir() else "600"
+            fix_hint = (
+                "Check the folder's Security settings."
+                if os.name == "nt"
+                else f"Fix it with: chmod {want} {path}"
+            )
             msg = (
                 f"Could not make {path} private ({exc.strerror or exc}). Other users on this machine "
-                f"may be able to read it. Fix it with: chmod {want} {path}"
+                f"may be able to read it. {fix_hint}"
             )
             warnings.append(msg)
             log.warning(msg)
 
     for d in dirs:
-        if d.is_dir() and not d.is_symlink():
+        if d.is_dir() and not is_link(d):
             fix(d)
     for f in files:
         if f.is_file() and not f.is_symlink():
             fix(f)
     for root in trees:
-        if not root.is_dir() or root.is_symlink():
+        if not root.is_dir() or is_link(root):
             continue
         fix(root)
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
             base = Path(dirpath)
+            if os.name == "nt":
+                dirnames[:] = [name for name in dirnames if not (base / name).is_junction()]
             for name in dirnames:
                 p = base / name
                 if not p.is_symlink():

@@ -23,6 +23,7 @@ from chavanni.core.db.connect import SCHEMA_VERSION, connect_ro, run_read_only
 from chavanni.core.db.migrate import MigrationError, inspect_database, migrate
 from chavanni.core.secrets import list_secret_names
 from chavanni.core.settings import list_mcp_tokens
+from tests.support.permissions import read_only_folder
 
 
 def _version(db_path: Path) -> int:
@@ -268,7 +269,7 @@ def test_migrate_interactive_yes_upgrades_and_prints_backup_path(
     assert f"schema version {SCHEMA_VERSION}" in out
     assert f"schema version {next_migration.target_version}" in out
     old_to_new = f"chavanni-v{SCHEMA_VERSION}-to-v{next_migration.target_version}-"
-    match = re.search(r"(/\S*" + re.escape(old_to_new) + r"[^\s]+\.db)", out)
+    match = re.search(r"((?:/|[A-Za-z]:\\)\S*" + re.escape(old_to_new) + r"[^\s]+\.db)", out)
     assert match, out
     backup = Path(match.group(1))
     assert backup.is_file()
@@ -328,7 +329,7 @@ def test_seed_demo_creates_a_brand_new_database(tmp_path: Path, monkeypatch: pyt
 @pytest.mark.parametrize(
     ("command", "patch_target"),
     [
-        (["web"], "uvicorn.run"),
+        (["web"], "uvicorn.Server.run"),
         (["scheduler"], "run_scheduler_loop"),
         (["mcp", "--http"], "run_mcp_http"),
         (["mcp"], "run_mcp_stdio"),
@@ -350,8 +351,9 @@ def test_services_still_upgrade_on_start_without_a_prompt(
         raise AssertionError("services must not prompt")
 
     monkeypatch.setattr("builtins.input", fail_input)
-    if patch_target == "uvicorn.run":
-        monkeypatch.setattr(cli_main.uvicorn, "run", lambda *a, **k: None)
+    if patch_target == "uvicorn.Server.run":
+        monkeypatch.setattr(cli_main.uvicorn.Config, "configure_logging", lambda self: None)
+        monkeypatch.setattr(cli_main.uvicorn.Server, "run", lambda self: setattr(self, "started", True))
     else:
         monkeypatch.setattr(cli_main, patch_target, lambda *a, **k: None)
 
@@ -402,8 +404,7 @@ def test_refused_commands_work_cleanly_in_a_read_only_data_folder(
     db = data / "chavanni.db"
     next_migration.make_older_db(db)
     monkeypatch.setattr(sys, "stdin", _Stdin(tty=tty))
-    data.chmod(0o500)
-    try:
+    with read_only_folder(data):
         before = _folder_state(data, cfg)
         with pytest.raises(SystemExit) as exc:
             cli_main.main(command)
@@ -414,8 +415,6 @@ def test_refused_commands_work_cleanly_in_a_read_only_data_folder(
         assert "chavanni migrate" in text
         assert "readonly" not in text.lower()
         assert _folder_state(data, cfg) == before
-    finally:
-        data.chmod(0o700)
 
 
 @pytest.mark.parametrize("kind", ["newer", "corrupt"])
@@ -496,7 +495,7 @@ def test_migrate_prints_the_pre_migration_backup_path_actually_used(
     assert exc.value.code != 0
     failed = capsys.readouterr()
     old_to_new = f"chavanni-v{SCHEMA_VERSION}-to-v{next_migration.target_version}-"
-    match = re.search(r"(/\S*" + re.escape(old_to_new) + r"[^\s]+\.db)", failed.out + failed.err)
+    match = re.search(r"((?:/|[A-Za-z]:\\)\S*" + re.escape(old_to_new) + r"[^\s]+\.db)", failed.out + failed.err)
     assert match, failed.out + failed.err
     first_backup = Path(match.group(1))
     assert first_backup.is_file()
@@ -508,7 +507,8 @@ def test_migrate_prints_the_pre_migration_backup_path_actually_used(
     assert _version(db) == next_migration.target_version
     assert len(_pre_migration_files(data)) == 1
     assert str(first_backup) in out
-    shown = [Path(m.group(1)) for m in re.finditer(r"(/\S*" + re.escape(old_to_new) + r"[^\s]+\.db)", out)]
+    pattern = r"((?:/|[A-Za-z]:\\)\S*" + re.escape(old_to_new) + r"[^\s]+\.db)"
+    shown = [Path(m.group(1)) for m in re.finditer(pattern, out)]
     assert shown and all(path.is_file() for path in shown)
 
 
@@ -1098,16 +1098,13 @@ def test_current_database_listings_work_in_a_0500_folder(
     data, cfg = _env(tmp_path, monkeypatch)
     db = data / "chavanni.db"
     _seed_current_database(db)
-    data.chmod(0o500)
-    try:
+    with read_only_folder(data):
         before = _folder_state(data, cfg)
         cli_main.main(command)
         captured = capsys.readouterr()
         assert "Traceback" not in captured.out + captured.err
         assert _folder_state(data, cfg) == before
         assert not (data / "locks").exists()
-    finally:
-        data.chmod(0o700)
 
 
 @pytest.mark.parametrize("command", [["pans"], ["secret", "list"], ["mcp-token", "list"]])
@@ -1313,16 +1310,13 @@ def test_readonly_folder_listing_falls_back_to_immutable_only_after_plain_mode_f
     _seed_current_database(db)
     assert sorted(p.name for p in data.iterdir()) == ["chavanni.db"]
     uris = _record_read_uris(monkeypatch)
-    data.chmod(0o500)
-    try:
+    with read_only_folder(data):
         before = _folder_state(data, cfg)
         cli_main.main(command)
         captured = capsys.readouterr()
         assert "Traceback" not in captured.out + captured.err
         assert _folder_state(data, cfg) == before
         assert not (data / "locks").exists()
-    finally:
-        data.chmod(0o700)
     assert len(uris) >= 2, uris
     assert "mode=ro" in uris[0] and "immutable=1" not in uris[0]
     assert "mode=ro&immutable=1" in uris[1]
@@ -1354,8 +1348,7 @@ def test_readonly_folder_with_sidecars_refuses_cleanly(
         files.append(sidecar)
     for path in files:
         path.chmod(0o600)
-    data.chmod(0o500)
-    try:
+    with read_only_folder(data):
         before = _folder_state(data, cfg)
         with pytest.raises(SystemExit) as exc:
             cli_main.main(command)
@@ -1373,10 +1366,9 @@ def test_readonly_folder_with_sidecars_refuses_cleanly(
         assert "Could not read PANs" not in captured.err
         assert _folder_state(data, cfg) == before
         assert not (data / "locks").exists()
-    finally:
-        data.chmod(0o700)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="needs a POSIX 0o000 directory; Windows has no equivalent mode")
 @pytest.mark.parametrize("command", [["pans"], ["secret", "list"], ["mcp-token", "list"]])
 def test_readonly_folder_with_unreadable_locks_dir_still_lists(
     tmp_path: Path,

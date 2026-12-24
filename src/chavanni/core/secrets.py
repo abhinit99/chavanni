@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from chavanni.core.config import Config
 from chavanni.core.db.connect import write_tx
+from chavanni.core.permissions import ensure_private_dir
 
 RESERVED_SECRET_PREFIXES: tuple[str, ...] = ("alert_webhook.", "webhook_", "backup_encryption.")
 RESERVED_SECRET_MESSAGE = (
@@ -52,12 +53,21 @@ def load_master_key(config: Config) -> bytes:
         raise SecretKeyError(
             f"Master key not found at {path}. Run `chavanni secret set <name>` or create it first."
         )
-    mode = stat.S_IMODE(path.stat().st_mode)
-    if (mode & 0o077) != 0:
-        raise SecretKeyError(
-            f"Master key {path} has insecure permissions {oct(mode)}; must be 0600 (no group/other access)."
-        )
-    key = path.read_bytes()
+    if os.name == "nt":
+        from chavanni.core.windows_files import open_regular_file
+
+        try:
+            with os.fdopen(open_regular_file(path, require_private=True), "rb") as fh:
+                key = fh.read(33)
+        except OSError as exc:
+            raise SecretKeyError(f"Cannot read a private master key at {path}: {exc}") from exc
+    else:
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if (mode & 0o077) != 0:
+            raise SecretKeyError(
+                f"Master key {path} has insecure permissions {oct(mode)}; must be 0600 (no group/other access)."
+            )
+        key = path.read_bytes()
     if len(key) != 32:
         raise SecretKeyError(f"Master key {path} must be exactly 32 bytes, got {len(key)}.")
     return key
@@ -83,8 +93,7 @@ def _wait_for_master_key(config: Config, path: Path, attempts: int = 100) -> byt
                     return load_master_key(config)
                 except SecretKeyError as second:
                     last = second
-                    mode = stat.S_IMODE(path.stat().st_mode)
-                    if (mode & 0o077) != 0:
+                    if os.name == "nt" or stat.S_IMODE(path.stat().st_mode) & 0o077:
                         raise
                     if path.read_bytes().__len__() != 32:
                         raise
@@ -104,10 +113,14 @@ def ensure_master_key(config: Config) -> bytes:
             return load_master_key(config)
         except SecretKeyError:
             return _wait_for_master_key(config, path)
-    config.config_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        ensure_private_dir(path.parent)
+    else:
+        config.config_dir.mkdir(parents=True, exist_ok=True)
     key = os.urandom(32)
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        fd = os.open(path, flags, 0o600)
     except FileExistsError:
         return _wait_for_master_key(config, path)
     try:

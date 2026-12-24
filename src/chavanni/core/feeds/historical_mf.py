@@ -290,7 +290,7 @@ def sync_historical_mf_navs(
 
             min_cutoff = min(cutoff_by_id.values()) if cutoff_by_id else default_cutoff.isoformat()
             dctx = zstd.ZstdDecompressor()
-            with tempfile.NamedTemporaryFile(suffix=".db") as tmp_db:
+            with tempfile.NamedTemporaryFile(suffix=".db", delete_on_close=False) as tmp_db:
                 with dctx.stream_reader(io.BytesIO(zst_bytes)) as reader:
                     total = 0
                     while True:
@@ -301,9 +301,9 @@ def sync_historical_mf_navs(
                         if total > max_decompressed_bytes:
                             raise ValueError("Decompressed historical-mf-data exceeds safety cap.")
                         tmp_db.write(chunk)
-                tmp_db.flush()
+                tmp_db.close()
 
-                ext = sqlite3.connect(f"file:{tmp_db.name}?mode=ro", uri=True)
+                ext = sqlite3.connect(f"{Path(tmp_db.name).as_uri()}?mode=ro", uri=True)
                 ext.row_factory = sqlite3.Row
                 try:
                     tables = {

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import fcntl
 import hashlib
 import http.client
 import json
@@ -13,12 +12,14 @@ import os
 import secrets
 import socket
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any, Literal
 
+from chavanni.core import file_lock
 from chavanni.core.config import Config
 from chavanni.core.permissions import (
     PRIVATE_FILE_MODE,
@@ -32,10 +33,11 @@ WEB_LOCK_FILENAME = "web.lock"
 WEB_RUNTIME_FILENAME = "web.runtime.json"
 HEARTBEAT_INTERVAL_SECONDS = 20.0
 STALE_HEARTBEAT_SECONDS = 60.0
+_publication_lock = threading.Lock()
 
 
 class WebProcessLock:
-    """Exclusive non-blocking flock on `locks/web.lock`."""
+    """Exclusive non-blocking lock on `locks/web.lock`."""
 
     def __init__(self, fh: IO[str]) -> None:
         self._fh: IO[str] | None = fh
@@ -45,7 +47,7 @@ class WebProcessLock:
         ensure_private_dir(cfg.locks_dir)
         fh = open_private_lock_file(cfg.locks_dir / WEB_LOCK_FILENAME, "a")
         try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            file_lock.acquire(fh.fileno())
         except BlockingIOError:
             fh.close()
             return None
@@ -60,7 +62,7 @@ class WebProcessLock:
             return
         self._fh = None
         try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            file_lock.release(fh.fileno())
         except OSError:
             pass
         finally:
@@ -176,6 +178,17 @@ def write_runtime_record(
     cfg: Config, record: RuntimeRecord, *, exclusive: bool = False
 ) -> None:
     """Write `locks/web.runtime.json` with 0600 permissions atomically."""
+    _write_runtime_record(cfg, record, exclusive=exclusive, check_owner=False)
+
+
+def write_runtime_record_if_owner(cfg: Config, record: RuntimeRecord) -> bool:
+    """Update `locks/web.runtime.json` only if no other instance replaced it."""
+    return _write_runtime_record(cfg, record, exclusive=False, check_owner=True)
+
+
+def _write_runtime_record(
+    cfg: Config, record: RuntimeRecord, *, exclusive: bool, check_owner: bool
+) -> bool:
     ensure_private_dir(cfg.locks_dir)
     path = runtime_record_path(cfg)
     payload = (json.dumps(record.to_dict(), indent=2, sort_keys=True) + "\n").encode("utf-8")
@@ -190,7 +203,7 @@ def write_runtime_record(
         if exclusive:
             try:
                 os.link(tmp, path)
-                return
+                return True
             except FileExistsError:
                 raise
             except OSError as exc:
@@ -208,21 +221,31 @@ def write_runtime_record(
                     raise
                 finally:
                     os.close(direct_fd)
-                return
+                return True
 
-        os.replace(tmp, path)
+        # Windows can deny replacement while a second launcher reads the record.
+        # Check ownership after staging and again after any such delay.
+        deadline = time.monotonic() + 0.5
+        while True:
+            with _publication_lock:
+                if check_owner:
+                    current = read_runtime_record(cfg)
+                    if current is not None and current.instance_id != record.instance_id:
+                        return False
+                try:
+                    os.replace(tmp, path)
+                    return True
+                except PermissionError as exc:
+                    if (
+                        os.name != "nt"
+                        or getattr(exc, "winerror", None) not in (5, 32)
+                        or time.monotonic() >= deadline
+                    ):
+                        raise
+            time.sleep(0.01)
     finally:
         with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)
-
-
-def write_runtime_record_if_owner(cfg: Config, record: RuntimeRecord) -> bool:
-    """Atomically update `locks/web.runtime.json` only if no other instance replaced it."""
-    current = read_runtime_record(cfg)
-    if current is not None and current.instance_id != record.instance_id:
-        return False
-    write_runtime_record(cfg, record, exclusive=False)
-    return True
 
 
 def _stat_identity(st: os.stat_result) -> tuple[int, int, int]:
@@ -333,9 +356,13 @@ class RuntimeHeartbeat:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
-    def update_record(self, record: RuntimeRecord) -> None:
+    def update_record(self, record: RuntimeRecord) -> bool:
+        """Publish a transition without a concurrent tick reverting it to the previous state."""
         with self._lock:
+            if not write_runtime_record_if_owner(self._cfg, record):
+                return False
             self._record = record
+            return True
 
     def start(self) -> None:
         if self._thread is not None:
@@ -346,11 +373,12 @@ class RuntimeHeartbeat:
 
     def _run(self) -> None:
         while not self._stop_event.wait(self._interval):
-            with self._lock:
-                rec = replace(self._record, updated_at=datetime.now(UTC).isoformat())
-                self._record = rec
             try:
-                wrote = write_runtime_record_if_owner(self._cfg, rec)
+                with self._lock:
+                    rec = replace(self._record, updated_at=datetime.now(UTC).isoformat())
+                    wrote = write_runtime_record_if_owner(self._cfg, rec)
+                    if wrote:
+                        self._record = rec
             except OSError as exc:
                 log.warning("Could not refresh runtime heartbeat: %s", exc)
             else:

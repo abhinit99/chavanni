@@ -30,6 +30,7 @@ from chavanni.web.auth import (
 )
 from chavanni.web.rate_limit import FORGET_AFTER_SECONDS, AuthRateLimits, BackoffLimiter
 from chavanni.web.routes import spa as spa_mod
+from tests.support.permissions import assert_private, loosen
 from tests.support.speed import fastest
 
 HDRS = {"Origin": "https://localhost"}
@@ -104,19 +105,17 @@ def test_create_app_tightens_loose_files_without_the_cli(tmp_path: Path) -> None
     cfg.ensure_dirs()
     migrate(cfg.db_path)
     # What an older version, or another ASGI server that never ran the CLI, leaves behind.
-    cfg.db_path.chmod(0o644)
-    cfg.imports_dir.chmod(0o755)
+    loosen(cfg.db_path)
+    loosen(cfg.imports_dir)
     raw = cfg.imports_dir / ("a" * 64)
     raw.write_bytes(b"x")
-    raw.chmod(0o644)
-    cfg.config_dir.chmod(0o755)
+    loosen(raw)
+    loosen(cfg.config_dir)
 
     create_app(cfg)
 
-    assert _mode(cfg.db_path) == 0o600
-    assert _mode(raw) == 0o600
-    assert _mode(cfg.imports_dir) == 0o700
-    assert _mode(cfg.config_dir) == 0o700
+    for path in (cfg.db_path, raw, cfg.imports_dir, cfg.config_dir):
+        assert_private(path)
 
 
 def test_create_app_creates_missing_folders_privately(tmp_path: Path) -> None:
@@ -124,7 +123,7 @@ def test_create_app_creates_missing_folders_privately(tmp_path: Path) -> None:
     assert not cfg.data_dir.exists()
     create_app(cfg)
     for d in (cfg.data_dir, cfg.config_dir, cfg.imports_dir, cfg.backups_dir, cfg.locks_dir):
-        assert _mode(d) == 0o700, d
+        assert_private(d)
 
 
 def test_create_app_warns_and_still_starts_when_permissions_cannot_be_fixed(
@@ -142,6 +141,17 @@ def test_create_app_warns_and_still_starts_when_permissions_cannot_be_fixed(
     assert any("private" in r.getMessage() and "Permission denied" in r.getMessage() for r in caplog.records)
 
 
+_CHMOD_SIMULATION = pytest.mark.skipif(
+    os.name == "nt",
+    reason="simulates os.chmod failing; test_failure_to_fix_permissions_is_a_warning_not_a_crash covers the Windows ACL path",
+)
+_MODE_BITS = pytest.mark.skipif(
+    os.name == "nt",
+    reason="asserts Unix mode bits; test_windows_private_storage_inherits_and_only_repairs_owned_files covers Windows ACLs",
+)
+
+
+@_CHMOD_SIMULATION
 def test_create_app_surfaces_a_path_that_could_not_be_tightened(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -480,6 +490,7 @@ def test_csp_blocks_inline_style_elements_but_allows_style_attributes(env) -> No
 # --- 2 (comment). The permission fix-up only removes group/other access ------------------------
 
 
+@_MODE_BITS
 def test_fixup_keeps_owner_bits_and_only_clears_group_and_other(tmp_path: Path) -> None:
     cfg = _cfg(tmp_path)
     cfg.ensure_dirs()
@@ -501,6 +512,7 @@ def test_fixup_keeps_owner_bits_and_only_clears_group_and_other(tmp_path: Path) 
     assert _mode(cfg.imports_dir) == 0o700
 
 
+@_MODE_BITS
 def test_fixup_does_not_touch_files_chavanni_does_not_own(tmp_path: Path) -> None:
     """A CHAVANNI_CONFIG_DIR / CHAVANNI_DATA_DIR that points at a shared folder must not be rewritten."""
     cfg = Config.load(data_dir=tmp_path / "home" / "share", config_dir=tmp_path / "home" / "config")
@@ -548,17 +560,30 @@ def test_fixup_never_follows_symlinks_out_of_the_folder(tmp_path: Path) -> None:
     outside.mkdir()
     victim = outside / "file.txt"
     victim.write_bytes(b"x")
-    victim.chmod(0o644)
-    outside.chmod(0o755)
-    (cfg.imports_dir / "link-file").symlink_to(victim)
-    (cfg.backups_dir / "link-dir").symlink_to(outside, target_is_directory=True)
+    loosen(victim)
+    loosen(outside)
+    if os.name == "nt":
+        # Creating a symbolic link needs a privilege; a junction redirects the walk the same way.
+        import _winapi
+
+        _winapi.CreateJunction(str(outside), str(cfg.backups_dir / "link-dir"))
+    else:
+        (cfg.imports_dir / "link-file").symlink_to(victim)
+        (cfg.backups_dir / "link-dir").symlink_to(outside, target_is_directory=True)
 
     cfg.ensure_dirs()
 
-    assert _mode(victim) == 0o644
-    assert _mode(outside) == 0o755
+    if os.name == "nt":
+        from chavanni.core.windows_files import is_private
+
+        assert not is_private(victim)
+        assert not is_private(outside)
+    else:
+        assert _mode(victim) == 0o644
+        assert _mode(outside) == 0o755
 
 
+@_CHMOD_SIMULATION
 def test_fixup_does_not_try_to_change_a_file_owned_by_someone_else(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1016,6 +1041,7 @@ def test_a_stale_sign_out_cannot_end_a_newer_session(env) -> None:
 # --- 8. One folder that cannot be tightened does not stop the rest -----------------------------
 
 
+@_CHMOD_SIMULATION
 def test_permission_fixup_continues_when_one_folder_fails_and_names_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1044,6 +1070,7 @@ def test_permission_fixup_continues_when_one_folder_fails_and_names_it(
     assert any(str(cfg.data_dir) in r.getMessage() for r in caplog.records)
 
 
+@_CHMOD_SIMULATION
 def test_failing_top_level_folder_chmod_is_warned_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

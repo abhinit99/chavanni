@@ -198,10 +198,12 @@ def test_web_startup_prints_the_localhost_url(
     monkeypatch.setenv("CHAVANNI_CONFIG_DIR", str(tmp_path / "config"))
     seen: dict = {}
 
-    def fake_run(_app, **kwargs):  # noqa: ANN001
-        seen.update(kwargs)
+    def fake_run(server):  # noqa: ANN001
+        seen["log_config"] = server.config.log_config
+        server.started = True
 
-    monkeypatch.setattr(cli_main.uvicorn, "run", fake_run)
+    monkeypatch.setattr(cli_main.uvicorn.Config, "configure_logging", lambda self: None)
+    monkeypatch.setattr(cli_main.uvicorn.Server, "run", fake_run)
 
     cli_main.main(["web", "--host", "127.0.0.1", "--port", "8799"])
 

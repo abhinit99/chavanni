@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-import fcntl
 import threading
 from datetime import UTC, date, datetime
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
 
+from chavanni.core import file_lock
 from chavanni.core.config import Config
 from chavanni.core.data_mode import write_active_mode
 from chavanni.core.db.connect import connect_rw, write_tx
@@ -316,7 +317,9 @@ def test_stale_running_job_rows_are_cleared_only_when_unlocked(tmp_path: Path) -
         )
     lock_fh = open_private_lock_file(cfg.locks_dir / "sync-bhavcopy.lock", "w")
     try:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        file_lock.acquire(lock_fh.fileno())
+        with pytest.raises(RuntimeError, match="already running"):
+            run_job(cfg, "sync-bhavcopy")
         assert clear_interrupted_job_runs(conn, cfg) == 1
         rows = {
             r["job_name"]: r
@@ -328,7 +331,7 @@ def test_stale_running_job_rows_are_cleared_only_when_unlocked(tmp_path: Path) -
         assert "Interrupted" in rows["sync-nav"]["error"]
         assert rows["sync-bhavcopy"]["status"] == "running"
     finally:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        file_lock.release(lock_fh.fileno())
         lock_fh.close()
     assert clear_interrupted_job_runs(conn, cfg) == 1
     conn.close()

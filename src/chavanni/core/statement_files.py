@@ -18,7 +18,7 @@ from chavanni.core.backup_folders import STATEMENT_TEMP_RE, no_backup_running
 from chavanni.core.config import Config
 from chavanni.core.db.connect import write_tx
 from chavanni.core.ingest.models import IngestionError
-from chavanni.core.permissions import PRIVATE_FILE_MODE
+from chavanni.core.permissions import private_file, secure_open_file
 
 KEEP_STATEMENTS_KEY = "keep_statements_enabled"
 _SHA256_NAME_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -54,15 +54,15 @@ def store_statement(
     fd, tmp_name = tempfile.mkstemp(prefix=f".{file_sha[:12]}-", dir=str(dest.parent))
     tmp_path = Path(tmp_name)
     try:
-        os.chmod(fd, PRIVATE_FILE_MODE)
         with os.fdopen(fd, "wb") as handle:
+            secure_open_file(fd, tmp_path)
             handle.write(raw_bytes)
             handle.flush()
             os.fsync(handle.fileno())
         if hashlib.sha256(tmp_path.read_bytes()).hexdigest() != file_sha:
             raise IngestionError("Persisted statement hash mismatch.")
         os.replace(tmp_path, dest)
-        os.chmod(dest, PRIVATE_FILE_MODE)
+        private_file(dest)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise

@@ -17,7 +17,7 @@ from chavanni import __version__
 from chavanni.core.clock import now_utc
 from chavanni.core.config import Config
 from chavanni.core.data_mode import read_active_mode
-from chavanni.core.permissions import PRIVATE_FILE_MODE, ensure_private_dir
+from chavanni.core.permissions import ensure_private_dir, secure_open_file
 
 GITHUB_REPO = "shantanugoel/chavanni"
 LATEST_RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -77,7 +77,7 @@ def _write_cache_atomic(cache_path: Path, payload: dict[str, Any]) -> None:
     encoded = (json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
     try:
         try:
-            os.fchmod(fd, PRIVATE_FILE_MODE)
+            secure_open_file(fd, tmp_path)
             view = memoryview(encoded)
             written = 0
             while written < len(encoded):

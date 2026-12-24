@@ -80,7 +80,7 @@ from chavanni.core.ledger.mutations import (
 )
 from chavanni.core.log_redaction import redact_text
 from chavanni.core.pans import pan_for_id
-from chavanni.core.permissions import PRIVATE_DIR_MODE, PRIVATE_FILE_MODE
+from chavanni.core.permissions import PRIVATE_FILE_MODE, ensure_private_dir
 from chavanni.core.scheduler import get_job_schedules, update_job_schedule
 from chavanni.core.secrets import (
     RESERVED_SECRET_MESSAGE,
@@ -1136,7 +1136,7 @@ async def restore_uploaded_full_backup_api(
         with tempfile.TemporaryDirectory(
             dir=real_cfg.data_dir, prefix=".upload-restore-"
         ) as tmp_dir:
-            os.chmod(tmp_dir, PRIVATE_DIR_MODE)
+            ensure_private_dir(Path(tmp_dir))
             upload_path = Path(tmp_dir) / "backup.chavanni-backup"
             total_bytes = 0
             fd = os.open(

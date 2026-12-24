@@ -9,10 +9,11 @@ from pathlib import Path
 import pytest
 from cryptography.exceptions import InvalidTag
 
-from chavanni.core.config import Config
+from chavanni.core.config import Config, ConfigError
 from chavanni.core.db.connect import SchemaVersionError, connect_rw, write_tx
 from chavanni.core.db.migrate import migrate
 from chavanni.core.secrets import SecretKeyError, get_secret, load_master_key, mask_pan, set_secret
+from tests.support.permissions import loosen
 
 
 def test_ledger_events_append_only_triggers(tmp_path: Path) -> None:
@@ -91,13 +92,36 @@ def test_secrets_aes_gcm_and_0600_enforcement(tmp_path: Path) -> None:
     with pytest.raises(InvalidTag):
         get_secret(conn, cfg, "other_name")
 
-    # Reject insecure keyfile permissions (0644)
     keyfile = cfg.config_dir / "master.key"
-    os.chmod(keyfile, 0o644)
-    with pytest.raises(SecretKeyError, match="0600"):
+    loosen(keyfile)
+    with pytest.raises(SecretKeyError, match="private master key|0600"):
         load_master_key(cfg)
-    os.chmod(keyfile, 0o600)
+    cfg.ensure_dirs()
+    assert get_secret(conn, cfg, "cas_primary") == "MY_SECRET_PASS"
     conn.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows profile folders")
+def test_windows_storage_defaults_and_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    monkeypatch.delenv("CHAVANNI_DATA_DIR", raising=False)
+    monkeypatch.delenv("CHAVANNI_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+    cfg = Config.load_paths()
+    assert cfg.data_dir == tmp_path / "Local" / "Chavanni" / "data"
+    assert cfg.config_dir == tmp_path / "Local" / "Chavanni" / "config"
+    assert not cfg.data_dir.exists()
+    legacy = Path.home() / ".local" / "share" / "chavanni"
+    legacy.mkdir(parents=True)
+    with pytest.raises(ConfigError, match="CHAVANNI_DATA_DIR"):
+        Config.load_paths()
+    monkeypatch.setenv("CHAVANNI_DATA_DIR", str(legacy))
+    monkeypatch.delenv("LOCALAPPDATA")
+    with pytest.raises(ConfigError, match="LOCALAPPDATA"):
+        Config.load_paths()
+    custom = Config.load_paths(config_dir=tmp_path / "cfg")
+    assert custom.data_dir == legacy
+    assert custom.config_dir == tmp_path / "cfg"
 
 
 def test_mask_pan() -> None:

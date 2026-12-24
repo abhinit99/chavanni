@@ -319,6 +319,13 @@ def test_yahoo_429_and_5xx_leave_instrument_eligible_for_retry(
     conn.close()
 
 
+_OPEN_DATABASE_CANNOT_BE_SWAPPED = pytest.mark.skipif(
+    os.name == "nt",
+    reason="Windows refuses to replace or delete a database file SQLite has open; restore closes connections first",
+)
+
+
+@_OPEN_DATABASE_CANNOT_BE_SWAPPED
 def test_ledger_cache_reopens_when_database_file_is_replaced(tmp_path: Path) -> None:
     old_cfg = _label_db(tmp_path / "old", "Old Label")
     new_cfg = _label_db(tmp_path / "new", "New Label")
@@ -340,6 +347,7 @@ def test_ledger_cache_reopens_when_database_file_is_replaced(tmp_path: Path) -> 
         cache.close()
 
 
+@_OPEN_DATABASE_CANNOT_BE_SWAPPED
 def test_ledger_cache_handles_missing_file_during_swap(tmp_path: Path) -> None:
     old_cfg = _label_db(tmp_path / "old", "Old Label")
     new_cfg = _label_db(tmp_path / "new", "New Label")

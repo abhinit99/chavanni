@@ -9,12 +9,12 @@ import logging
 import math
 import os
 import secrets
-import signal
 import socket
 import sqlite3
 import sys
+import threading
 import warnings
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -87,8 +87,6 @@ from chavanni.web.runtime_state import (
     runtime_record_path,
     write_runtime_record,
 )
-
-log = logging.getLogger(__name__)
 
 
 def _port_number(value: str) -> int:
@@ -172,7 +170,9 @@ def main(argv: list[str] | None = None) -> None:
         help="Start without opening a browser or minting a sign-in code",
     )
     p_start.add_argument("--host", default=None, help=argparse.SUPPRESS)
-    p_start.add_argument("--status-fd", type=_positive_fd, default=None, help=argparse.SUPPRESS)
+    status = p_start.add_mutually_exclusive_group()
+    status.add_argument("--status-fd", type=_positive_fd, default=None, help=argparse.SUPPRESS)
+    status.add_argument("--desktop-pipe", action="store_true", help=argparse.SUPPRESS)
     p_start.add_argument(
         "--reopen-only",
         action="store_true",
@@ -361,8 +361,34 @@ def main(argv: list[str] | None = None) -> None:
         help="Emit machine-readable JSON output",
     )
 
-    args = parser.parse_args((["--sample"] if want_sample else []) + clean_argv)
+    try:
+        args = parser.parse_args((["--sample"] if want_sample else []) + clean_argv)
+    except SystemExit as exc:
+        if exc.code and clean_argv[:1] == ["start"] and "--desktop-pipe" in clean_argv:
+            from chavanni.cli.start import emit_status_error
 
+            emit_status_error(os.dup(sys.stdout.fileno()), "Invalid desktop startup arguments.")
+        raise
+    if args.command == "start" and args.desktop_pipe:
+        from chavanni.cli.start import emit_status_error
+
+        # The status emitter owns its descriptor. Keep the original stream open and
+        # route all human output (including Uvicorn's access log) away from the wire.
+        args.status_fd = os.dup(sys.stdout.fileno())
+        with redirect_stdout(sys.stderr):
+            try:
+                _dispatch(args)
+            except (OSError, sqlite3.Error, ConfigError, RuntimeError) as exc:
+                message = redact_text(str(exc))
+                if args.status_fd is not None:
+                    emit_status_error(args.status_fd, message)
+                print(f"Error: {message}", file=sys.stderr)
+                raise SystemExit(1) from exc
+        return
+    _dispatch(args)
+
+
+def _dispatch(args: argparse.Namespace) -> None:
     # Dispatch `chavanni ext test` IMMEDIATELY after argument parsing (before config loading,
     # interrupted-restore recovery, or DB locks) so it works with zero existing portfolio DB.
     if args.command == "ext" and args.ext_command == "test":
@@ -399,7 +425,7 @@ def main(argv: list[str] | None = None) -> None:
             cfg = Config.load()  # the recovery may have put another config.toml in place
     except (RestoreError, ConfigError) as exc:
         _emit_start_error_if_needed(str(exc))
-        print(f"Error: {exc}", file=sys.stderr)
+        print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
         raise SystemExit(1) from exc
 
     if args.sample:
@@ -547,7 +573,7 @@ def main(argv: list[str] | None = None) -> None:
                     raise StartError("Chavanni is not running.")
         except StartError as exc:
             _emit_start_error_if_needed(str(exc))
-            print(f"Error: {exc}", file=sys.stderr)
+            print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
             raise SystemExit(1) from exc
 
     # Commands that are not a long-running service never upgrade an existing database. Check the
@@ -568,7 +594,7 @@ def main(argv: list[str] | None = None) -> None:
             db_lock = stack.enter_context(database_access_lock(cfg))
         except DatabaseInUseError as exc:
             _emit_start_error_if_needed(str(exc))
-            print(f"Error: {exc}", file=sys.stderr)
+            print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
             raise SystemExit(1) from exc
         try:
             _run_command(args, cfg, initial_state, db_lock=db_lock)
@@ -578,7 +604,7 @@ def main(argv: list[str] | None = None) -> None:
             DatabaseNeedsRecoveryError,
             RuntimeError,
         ) as exc:
-            print(f"Error: {exc}", file=sys.stderr)
+            print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
             raise SystemExit(1) from exc
 
 
@@ -897,14 +923,15 @@ def _print_data_source(cfg: Config, *, to_stderr: bool = False) -> None:
     """Say plainly which data set this command uses (issue #36)."""
     stream = sys.stderr if to_stderr else sys.stdout
     if cfg.sample_mode:
-        where = cfg.db_path
-        print(
-            f"Data source: sample data ({where}; real data is not used)",
-            file=stream,
-            flush=True,
-        )
+        message = f"Data source: sample data ({cfg.db_path}; real data is not used)"
     else:
-        print(f"Data source: real data ({cfg.db_path})", file=stream, flush=True)
+        message = f"Data source: real data ({cfg.db_path})"
+    message = redact_text(message)
+    try:
+        print(message, file=stream, flush=True)
+    except UnicodeEncodeError:
+        # A redirected Windows stream may use a code page that cannot represent the path.
+        print(message.encode("ascii", "backslashreplace").decode("ascii"), file=stream, flush=True)
 
 
 def _run_command(
@@ -1038,18 +1065,22 @@ def _run_command(
     if args.command == "start":
         from chavanni.cli.start import run_start_command
 
+        status_fd, args.status_fd = args.status_fd, None
         run_start_command(
             cfg,
             port=args.port,
             log_file=args.log_file,
             no_browser=args.no_browser,
-            status_fd=args.status_fd,
+            status_fd=status_fd,
+            desktop_pipe=args.desktop_pipe,
             reopen_only=args.reopen_only,
             held_db_lock=db_lock,
         )
         return
 
     if args.command == "web":
+        from chavanni.cli.start import RuntimeServer, stop_after_ownership_loss
+
         cfg.ensure_dirs()
         lock = WebProcessLock.acquire(cfg)
         if lock is None:
@@ -1111,12 +1142,10 @@ def _run_command(
                 )
                 raise SystemExit(1) from None
 
+            ownership_lost = threading.Event()
+
             def _on_ownership_lost() -> None:
-                log.critical(
-                    "Runtime record %s was claimed by another Chavanni instance; shutting down.",
-                    rt_path,
-                )
-                os.kill(os.getpid(), signal.SIGTERM)
+                stop_after_ownership_loss(ownership_lost, rt_path)
 
             heartbeat = RuntimeHeartbeat(
                 cfg,
@@ -1143,13 +1172,30 @@ def _run_command(
                     "CHAVANNI_HOSTNAME/CHAVANNI_RP_ID and use a reverse proxy for remote access.",
                     flush=True,
                 )
-            uvicorn.run(
+            uv_config = uvicorn.Config(
                 app,
                 host=args.host,
                 port=args.port,
                 forwarded_allow_ips=args.forwarded_allow_ips,
                 log_config=uvicorn_log_config(localhost_startup_url=True),
             )
+            if uv_config.workers > 1:
+                # Exactly what `uvicorn.run` does for this combination.
+                logging.getLogger("uvicorn.error").warning(
+                    "You must pass the application as an import string to enable 'reload' or 'workers'."
+                )
+                raise SystemExit(3)
+            server = RuntimeServer(uv_config)
+            server.stop_requested = ownership_lost.is_set
+            try:
+                if not ownership_lost.is_set():
+                    server.run()
+            except KeyboardInterrupt:
+                pass
+            if ownership_lost.is_set():
+                raise RuntimeError("Another Chavanni instance claimed this data folder. The server stopped.")
+            if not server.started:
+                raise SystemExit(3)  # the exit status `uvicorn.run` uses for a failed startup
         finally:
             if heartbeat is not None:
                 heartbeat.stop()

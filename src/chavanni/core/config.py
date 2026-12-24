@@ -10,7 +10,12 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from chavanni.core.permissions import database_files, ensure_private_dir, harden_owned_paths
+from chavanni.core.permissions import (
+    database_files,
+    ensure_private_dir,
+    harden_owned_paths,
+    is_link,
+)
 
 log = logging.getLogger(__name__)
 
@@ -23,6 +28,17 @@ def _env_dir(name: str, default: Path) -> Path:
     """Read a directory variable; an explicitly set but empty value is an error, not a fallback."""
     raw = os.environ.get(name)
     if raw is None:
+        if os.name == "nt":
+            local = os.environ.get("LOCALAPPDATA", "")
+            if not Path(local).is_absolute():
+                raise ConfigError(f"LOCALAPPDATA is missing or not absolute. Set {name} explicitly.")
+            if default.exists():
+                raise ConfigError(
+                    f"Found an existing Chavanni folder at {default}. Set {name} explicitly "
+                    "to choose which folder to use."
+                )
+            kind = "data" if name == "CHAVANNI_DATA_DIR" else "config"
+            return Path(local) / "Chavanni" / kind
         return default
     if not raw.strip():
         raise ConfigError(
@@ -201,6 +217,12 @@ class Config:
             if config_dir is not None
             else _env_dir("CHAVANNI_CONFIG_DIR", Path.home() / ".config" / "chavanni")
         )
+        if os.name == "nt":
+            for folder in (resolved_data, resolved_config):
+                if is_link(folder):
+                    raise ConfigError(
+                        f"{folder} is a symbolic link or junction. Use the real Windows folder instead."
+                    )
         return cls(
             data_dir=resolved_data,
             config_dir=resolved_config,
@@ -249,11 +271,12 @@ class Config:
         )
 
     def ensure_dirs(self) -> list[str]:
-        """Create the data and config folders as 0700 and clear group/other access on what is there.
+        """Secure app folders using Windows ACLs or Unix mode 0700.
 
         Files and folders found with wider modes (0644 / 0755: the database and its WAL files, raw
         statements, backups, lock files, `config.toml`) are fixed here, at every startup. Returns a
-        warning for each path that could not be changed (they are also logged); never raises for that.
+        warning for each path that could not be changed (also logged). Windows needs private
+        parent folders before creating files, since it has no equivalent of a private umask.
         """
         warnings: list[str] = []
         failed_dirs: set[Path] = set()
@@ -261,6 +284,11 @@ class Config:
             try:
                 ensure_private_dir(d)
             except OSError as exc:
+                if os.name == "nt":
+                    raise ConfigError(
+                        f"Could not secure {d}: {exc}. Choose a private local folder "
+                        "with Windows file permissions."
+                    ) from exc
                 msg = (
                     f"Could not create or make {d} private ({exc.strerror or exc}). Other users on "
                     f"this machine may be able to read it. Fix it with: chmod 700 {d}"

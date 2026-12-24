@@ -46,7 +46,7 @@ def test_sample_mode_rebuilds_over_an_own_leftover_marker_temp(tmp_path: Path) -
     sample_dir = cfg.data_dir / "sample"
     sample_dir.mkdir(parents=True)
     leftover = sample_dir / f".{SAMPLE_MARKER_FILENAME}.12345.67890.tmp"
-    leftover.write_text(SAMPLE_MARKER_CONTENT, encoding="ascii")
+    leftover.write_bytes(SAMPLE_MARKER_CONTENT.encode("ascii"))
 
     rebuilt = ensure_sample_database(cfg, fresh=True)
     assert rebuilt.db_path.is_file()
@@ -61,7 +61,7 @@ def test_sample_mode_refuses_a_folder_with_any_other_file_and_leaves_it_alone(tm
     sample_dir = cfg.data_dir / "sample"
     sample_dir.mkdir(parents=True)
     leftover = sample_dir / f".{SAMPLE_MARKER_FILENAME}.1.2.tmp"
-    leftover.write_text(SAMPLE_MARKER_CONTENT, encoding="ascii")
+    leftover.write_bytes(SAMPLE_MARKER_CONTENT.encode("ascii"))
     stranger = sample_dir / "keep-me.txt"
     stranger.write_text("not the app's file", encoding="utf-8")
 

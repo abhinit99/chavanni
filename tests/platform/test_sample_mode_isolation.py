@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,7 @@ from chavanni.mcp.server import create_mcp_server
 from chavanni.web.app import create_app
 from chavanni.web.auth import create_session, session_cookie_name
 from chavanni.web.routes.common import get_data_context
+from tests.support.permissions import unreadable_file
 
 ORIGIN = {"Origin": "https://localhost"}
 
@@ -418,14 +420,15 @@ def test_damaged_active_mode_means_real_for_web_scheduler_cli_and_mcp(
     mode_path = cfg.data_dir / "active-mode"
     if mode_path.exists():
         mode_path.unlink()
+    unreadable = ExitStack()
     if damage == "bytes":
         mode_path.write_bytes(b"\xff\xfe\x00not-a-mode")
     elif damage == "folder":
         mode_path.mkdir()
     else:
         mode_path.write_text("sample\n", encoding="utf-8")
-        mode_path.chmod(0o000)
-    try:
+        unreadable.enter_context(unreadable_file(mode_path))
+    with unreadable:
         assert read_active_mode(cfg) == "real"
 
         with _client(cfg, session) as client:
@@ -449,9 +452,6 @@ def test_damaged_active_mode_means_real_for_web_scheduler_cli_and_mcp(
         assert any(t.name == "list_pans" for t in tools)
         pan_result = asyncio.run(mcp.call_tool("list_pans", {}))
         assert pan_result is not None
-    finally:
-        if damage == "unreadable":
-            mode_path.chmod(0o600)
 
 
 # --- README / small points -------------------------------------------------------------------

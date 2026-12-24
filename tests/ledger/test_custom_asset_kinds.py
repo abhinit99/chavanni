@@ -276,7 +276,7 @@ def test_bad_custom_value_order_in_archive_is_refused(tmp_path: Path, raw: str) 
                 row["detail_json"] = text[:-1] + f', "custom_value_order": {raw}}}'
 
     bad = _mutate_archive(archive, edit)
-    cfg, conn = setup(tmp_path / f"import-{raw.replace('/', '_')}")
+    cfg, conn = setup(tmp_path / f"import-{''.join(c if c.isalnum() else '_' for c in raw)}")
     with pytest.raises(IngestionError) as exc:
         prev = preview_import(conn, bad, "ledger.zip")
         commit_import(conn, cfg, prev, bad)
@@ -307,7 +307,7 @@ def test_bad_statement_detail_number_in_archive_is_refused(tmp_path: Path, raw: 
                 row["detail_json"] = text[:-1] + f', "statement_value": {raw}}}'
 
     bad = _mutate_archive(archive, edit)
-    cfg, conn = setup(tmp_path / f"import-{raw.replace('/', '_')}")
+    cfg, conn = setup(tmp_path / f"import-{''.join(c if c.isalnum() else '_' for c in raw)}")
     with pytest.raises(IngestionError) as exc:
         prev = preview_import(conn, bad, "ledger.zip")
         commit_import(conn, cfg, prev, bad)

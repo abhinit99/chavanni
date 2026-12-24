@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-import stat
 from pathlib import Path
 
 import pytest
@@ -20,32 +19,25 @@ from chavanni.core.jobs import backup_database, run_job
 from chavanni.core.seed_demo import seed_demo_data
 from chavanni.web.app import create_app
 from chavanni.web.auth import create_session, session_cookie_name
-
-
-def _mode(path: Path) -> int:
-    return stat.S_IMODE(path.stat().st_mode)
+from tests.support.permissions import assert_private
 
 
 def _assert_private_tree(root: Path) -> None:
     """Every directory under (and including) `root` is 0700 and every file 0600."""
-    loose = []
+    assert_private(root)
     for dirpath, dirnames, filenames in os.walk(root):
         for name in [*dirnames, *filenames]:
             p = Path(dirpath) / name
             if p.is_symlink():
                 continue
-            want = 0o700 if p.is_dir() else 0o600
-            if _mode(p) != want:
-                loose.append(f"{p.relative_to(root)}: {oct(_mode(p))} (want {oct(want)})")
-    if _mode(root) != 0o700:
-        loose.append(f".: {oct(_mode(root))} (want 0o700)")
-    assert not loose, "\n".join(loose)
+            assert_private(p)
 
 
 def _cfg(tmp_path: Path) -> Config:
     return Config.load(data_dir=tmp_path / "data", config_dir=tmp_path / "cfg")
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows uses inheritable ACLs, not a Unix umask")
 def test_umask_in_these_tests_is_a_normal_one() -> None:
     old = os.umask(0o022)
     try:
@@ -58,7 +50,7 @@ def test_ensure_dirs_creates_private_folders(tmp_path: Path) -> None:
     cfg = _cfg(tmp_path)
     cfg.ensure_dirs()
     for d in (cfg.data_dir, cfg.config_dir, cfg.imports_dir, cfg.backups_dir, cfg.locks_dir):
-        assert _mode(d) == 0o700, d
+        assert_private(d)
 
 
 def test_ensure_dirs_fixes_existing_loose_files_and_folders(tmp_path: Path) -> None:
@@ -100,34 +92,36 @@ def test_failure_to_fix_permissions_is_a_warning_not_a_crash(
     stuck = cfg.imports_dir / ("b" * 64)
     stuck.write_bytes(b"x")
     stuck.chmod(0o644)
-    real_chmod = os.chmod
+    from chavanni.core import permissions
 
-    def flaky_chmod(path, mode, *args, **kwargs):  # noqa: ANN001
-        if Path(path) == stuck:
+    real_tighten = permissions._tighten
+
+    def flaky_tighten(path: Path) -> None:
+        if path == stuck:
             raise PermissionError(1, "Operation not permitted")
-        return real_chmod(path, mode, *args, **kwargs)
+        real_tighten(path)
 
-    monkeypatch.setattr(os, "chmod", flaky_chmod)
+    monkeypatch.setattr(permissions, "_tighten", flaky_tighten)
     with caplog.at_level(logging.WARNING):
         cfg.ensure_dirs()  # must not raise
     assert any(str(stuck) in r.getMessage() for r in caplog.records)
     # Everything else was still tightened.
-    assert _mode(cfg.imports_dir) == 0o700
+    assert_private(cfg.imports_dir)
 
 
 def test_new_database_and_wal_files_are_private(tmp_path: Path) -> None:
     cfg = _cfg(tmp_path)
     cfg.ensure_dirs()
     migrate(cfg.db_path)
-    assert _mode(cfg.db_path) == 0o600
+    assert_private(cfg.db_path)
     conn = connect_rw(cfg.db_path)
     try:
         seed_demo_data(conn)  # a write leaves a -wal and -shm beside the database
         wal = cfg.db_path.with_name("chavanni.db-wal")
         shm = cfg.db_path.with_name("chavanni.db-shm")
         assert wal.exists() and shm.exists()
-        assert _mode(wal) == 0o600
-        assert _mode(shm) == 0o600
+        assert_private(wal)
+        assert_private(shm)
     finally:
         conn.close()
 
@@ -135,8 +129,8 @@ def test_new_database_and_wal_files_are_private(tmp_path: Path) -> None:
 def test_migrate_alone_creates_a_private_database(tmp_path: Path) -> None:
     db = tmp_path / "fresh" / "chavanni.db"
     migrate(db)
-    assert _mode(db) == 0o600
-    assert _mode(db.parent) == 0o700
+    assert_private(db)
+    assert_private(db.parent)
 
 
 def test_migrate_tightens_an_existing_loose_database(tmp_path: Path) -> None:
@@ -145,7 +139,7 @@ def test_migrate_tightens_an_existing_loose_database(tmp_path: Path) -> None:
     migrate(cfg.db_path)
     cfg.db_path.chmod(0o644)
     migrate(cfg.db_path)  # already current: still fixes the mode
-    assert _mode(cfg.db_path) == 0o600
+    assert_private(cfg.db_path)
 
 
 def test_pre_migration_backup_is_private(tmp_path: Path, next_migration) -> None:
@@ -156,7 +150,7 @@ def test_pre_migration_backup_is_private(tmp_path: Path, next_migration) -> None
     pre = cfg.backups_dir / "pre-migration"
     assert list(pre.glob("*.db"))
     _assert_private_tree(cfg.backups_dir)
-    assert _mode(cfg.db_path) == 0o600
+    assert_private(cfg.db_path)
 
 
 def test_scheduled_backups_and_lock_files_are_private(tmp_path: Path) -> None:
@@ -175,8 +169,8 @@ def test_scheduled_backups_and_lock_files_are_private(tmp_path: Path) -> None:
 def test_database_lock_file_is_private(tmp_path: Path) -> None:
     cfg = _cfg(tmp_path)
     with database_access_lock(cfg):
-        assert _mode(cfg.locks_dir / "database.lock") == 0o600
-        assert _mode(cfg.locks_dir) == 0o700
+        assert_private(cfg.locks_dir / "database.lock")
+        assert_private(cfg.locks_dir)
 
 
 def test_restore_leaves_private_files(tmp_path: Path) -> None:
@@ -194,7 +188,7 @@ def test_restore_leaves_private_files(tmp_path: Path) -> None:
 
     restore_database(cfg, kept)
 
-    assert _mode(cfg.db_path) == 0o600
+    assert_private(cfg.db_path)
     assert list((cfg.backups_dir / "pre-restore").glob("*.db"))
     _assert_private_tree(cfg.data_dir)
 
@@ -215,7 +209,7 @@ def test_restore_over_a_damaged_database_leaves_private_files(tmp_path: Path) ->
 
     restore_database(cfg, kept)
 
-    assert _mode(cfg.db_path) == 0o600
+    assert_private(cfg.db_path)
     _assert_private_tree(cfg.data_dir)
 
 
@@ -248,8 +242,8 @@ def test_raw_statement_saved_by_a_web_import_is_private(tmp_path: Path) -> None:
     assert done.status_code == 200, done.text
     saved = list(cfg.imports_dir.iterdir())
     assert len(saved) == 1
-    assert _mode(saved[0]) == 0o600
-    assert _mode(cfg.imports_dir) == 0o700
+    assert_private(saved[0])
+    assert_private(cfg.imports_dir)
 
 
 def test_cli_sets_a_private_umask_for_every_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -257,7 +251,8 @@ def test_cli_sets_a_private_umask_for_every_command(tmp_path: Path, monkeypatch:
     monkeypatch.setenv("CHAVANNI_CONFIG_DIR", str(tmp_path / "cfg"))
     os.umask(0o022)
     cli_main(["migrate"])
-    assert os.umask(0o022) == 0o077
+    if os.name != "nt":
+        assert os.umask(0o022) == 0o077
     _assert_private_tree(tmp_path / "data")
 
 
@@ -277,5 +272,5 @@ def test_cli_import_leaves_a_private_raw_statement(
     cli_main(["import", str(csv), "--commit", "--pan", "ABCDE1234F"])
     saved = list((tmp_path / "data" / "imports").iterdir())
     assert len(saved) == 1
-    assert _mode(saved[0]) == 0o600
+    assert_private(saved[0])
     _assert_private_tree(tmp_path / "data")

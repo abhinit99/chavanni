@@ -64,7 +64,6 @@ from chavanni.web.runtime_state import (
     WebProcessLock,
     read_runtime_record,
     remove_runtime_record,
-    write_runtime_record_if_owner,
 )
 from chavanni.web.security_headers import (
     RejectPanQueryMiddleware,
@@ -297,7 +296,6 @@ def create_app(
                     updated_at=now_iso,
                     instance_id=effective_instance_id,
                 )
-                write_runtime_record_if_owner(cur_cfg, runtime_record)
             elif held_web_lock is not None and effective_instance_id:
                 existing = read_runtime_record(cur_cfg)
                 if existing is not None and existing.instance_id == effective_instance_id:
@@ -313,13 +311,9 @@ def create_app(
                         updated_at=now_iso,
                         instance_id=existing.instance_id,
                     )
-                    write_runtime_record_if_owner(cur_cfg, runtime_record)
 
             if runtime_record is not None:
-                if active_heartbeat is not None:
-                    active_heartbeat.update_record(runtime_record)
-                    active_heartbeat.start()
-                else:
+                if active_heartbeat is None:
                     on_tick = (
                         (
                             lambda: sweep_handoff_files(
@@ -332,7 +326,9 @@ def create_app(
                     active_heartbeat = RuntimeHeartbeat(
                         cur_cfg, runtime_record, on_tick=on_tick
                     )
-                    active_heartbeat.start()
+                if not active_heartbeat.update_record(runtime_record):
+                    raise RuntimeError("Another Chavanni instance claimed this data folder during startup.")
+                active_heartbeat.start()
 
             if managed_scheduler is not None:
                 managed_scheduler.start()
@@ -355,7 +351,9 @@ def create_app(
             if managed_scheduler is not None:
                 managed_scheduler.stop()
             end_cfg = config_holder.current
-            sweep_handoff_files(end_cfg.locks_dir, remove_all=True)
+            owner = read_runtime_record(end_cfg)
+            if owner is None or owner.instance_id == effective_instance_id:
+                sweep_handoff_files(end_cfg.locks_dir, remove_all=True)
             data_mode.close()
             _app.state.ledger_cache.close()
             if active_heartbeat is not None:

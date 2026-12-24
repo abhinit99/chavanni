@@ -1,0 +1,18 @@
+# Test files that pass on Windows with the changes made so far (see the windows-tests job).
+tests/core/test_diagnostics.py
+tests/core/test_egress.py
+tests/core/test_file_lock.py
+tests/feeds/test_corporate_actions_nse.py
+tests/frontend/test_event_edit_helpers.py
+tests/frontend/test_first_page_size.py
+tests/frontend/test_pan_url_helpers.py
+tests/frontend/test_ui_helpers.py
+tests/ingest/test_statement_schema.py
+tests/ledger/test_cost_carry_invariant.py
+tests/ledger/test_ledger_and_tax.py
+tests/platform/test_architecture_spikes.py
+tests/portfolio/test_performance_paths.py
+tests/storage/test_db_and_secrets.py
+tests/tax/test_fund_class.py
+tests/tax/test_holding_terms.py
+tests/web/test_privacy_scan.py

@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import signal
 import socket
 import sqlite3
 import stat
@@ -20,6 +21,7 @@ import urllib.parse
 import zipfile
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -32,6 +34,7 @@ from chavanni.cli import start as start_cli
 from chavanni.core.config import Config
 from chavanni.core.db.connect import SCHEMA_VERSION, connect_rw, write_tx
 from chavanni.core.db.migrate import migrate
+from chavanni.core.db.restore import database_access_lock
 from chavanni.core.ingest.models import IngestionError
 from chavanni.core.ingest.pipeline import commit_import, preview_import
 from chavanni.core.ledger_export import (
@@ -60,6 +63,7 @@ from chavanni.web.runtime_state import (
     write_runtime_record,
     write_runtime_record_if_owner,
 )
+from tests.support.permissions import assert_private
 
 verify_running_start_instance = start_cli.verify_running_start_instance
 
@@ -75,10 +79,6 @@ def _fake_spa_static_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pat
     (static_dir / "index.html").write_text("<!doctype html><html></html>\n", encoding="utf-8")
     monkeypatch.setattr(start_cli.spa, "STATIC_DIR", static_dir)
     return static_dir
-
-
-def _mode(path: Path) -> int:
-    return stat.S_IMODE(path.stat().st_mode)
 
 
 def _cfg(tmp_path: Path, name: str = "data") -> Config:
@@ -287,7 +287,7 @@ def test_start_signin_form_handoff_redeems_once_and_unlinks_handoff_file(tmp_pat
     handoff = start_cli.write_signin_handoff_file(
         cfg.locks_dir / "signin-form.html", f"http://{LOCAL_START_HOST}:{port}", code
     )
-    assert _mode(handoff) == 0o600
+    assert_private(handoff)
     assert code.startswith("chvs_") and len(code) > 40
 
     app, start_cfg = _start_app(cfg, port=port, instance_id=instance_id)
@@ -955,7 +955,7 @@ def test_start_is_an_allowed_upgrade_command_with_checked_pre_migration_backup(
         assert backup_conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     finally:
         backup_conn.close()
-    assert _mode(backups[0]) == 0o600
+    assert_private(backups[0])
     assert "ready at http://chavanni.localhost:9999" in capsys.readouterr().out
 
 
@@ -975,19 +975,21 @@ def test_start_reopen_against_live_start_instance_mints_handoff_without_migratin
     env = dict(os.environ)
     env["CHAVANNI_DATA_DIR"] = str(data)
     env["CHAVANNI_CONFIG_DIR"] = str(config)
+    env["CHAVANNI_NO_UPDATE_CHECK"] = "1"
     child_code = (
         "import pathlib; "
         "from chavanni.web.routes import spa; "
         f"spa.STATIC_DIR = pathlib.Path({str(_fake_spa_static_dir)!r}); "
         "from chavanni.cli.main import main; "
-        "main(['start', '--no-browser'])"
+        "main()"
     )
+    cmd = [sys.executable, "-I", "-B", "-c", child_code, "start", "--desktop-pipe", "--no-browser"]
     proc = subprocess.Popen(
-        [sys.executable, "-c", child_code],
+        cmd,
         env=env,
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
     )
     try:
         deadline = time.monotonic() + 15.0
@@ -1008,6 +1010,14 @@ def test_start_reopen_against_live_start_instance_mints_handoff_without_migratin
             time.sleep(0.05)
         assert record is not None, "start child did not become ready"
 
+        reopened = subprocess.run(
+            [*cmd, "--reopen-only"], input=b"stop\n", capture_output=True, env=env, timeout=20, check=True
+        )
+        event = json.loads(reopened.stdout.decode("utf-8"))
+        assert event["event"] == "reopened" and event["pid"] == record.pid
+        assert b"already running" in reopened.stderr
+        assert not list(cfg.locks_dir.glob("signin-*.html"))
+
         opened: list[Path] = []
         monkeypatch.setattr(
             start_cli,
@@ -1027,7 +1037,7 @@ def test_start_reopen_against_live_start_instance_mints_handoff_without_migratin
         assert len(opened) == 1
         handoff = opened[0]
         assert handoff.is_file()
-        assert _mode(handoff) == 0o600
+        assert_private(handoff)
         assert handoff.parent == cfg.locks_dir
         html = handoff.read_text(encoding="utf-8")
         match = re.search(r'name="code" value="([^"]+)"', html)
@@ -1053,14 +1063,91 @@ def test_start_reopen_against_live_start_instance_mints_handoff_without_migratin
         assert verify_running_start_instance(record, cfg=cfg)
     finally:
         if proc.poll() is None:
-            proc.terminate()
+            assert proc.stdin is not None
             try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-        for p in cfg.locks_dir.glob("signin-*.html"):
-            p.unlink(missing_ok=True)
+                proc.stdin.close()  # The server stops when the launcher exits or crashes.
+                proc.wait(timeout=15)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+    with proc:
+        assert proc.stdout is not None and proc.stderr is not None
+        stdout, stderr = proc.stdout.read(), proc.stderr.read()
+    assert proc.returncode == 0, stderr
+    events = [json.loads(line) for line in stdout.decode("utf-8").splitlines()]
+    assert [e["event"] for e in events] == ["starting", "ready"]
+    assert events[1]["pid"] == record.pid and events[1]["port"] == record.port
+    assert b"Data source:" in stderr and b"Chavanni ready at" in stderr
+    assert code.encode() not in stdout + stderr
+    assert not handoff.exists()
+    assert read_runtime_record(cfg) is None
+    assert not verify_running_start_instance(record, cfg=cfg)
+    with database_access_lock(cfg, exclusive=True):
+        lock = WebProcessLock.acquire(cfg)
+        assert lock is not None
+        lock.release()
+
+
+@pytest.mark.parametrize("command", ["start", "web"])
+def test_runtime_replacement_drains_server_and_preserves_new_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    cfg = _cfg(tmp_path)
+    _disable_scheduled_jobs(cfg)
+    monkeypatch.setenv("CHAVANNI_DATA_DIR", str(cfg.data_dir))
+    monkeypatch.setenv("CHAVANNI_CONFIG_DIR", str(cfg.config_dir))
+    monkeypatch.setattr("chavanni.core.scheduler.start_startup_sync", lambda cfg: None)
+    monkeypatch.setattr(cli_main.uvicorn.Config, "configure_logging", lambda self: None)
+    monkeypatch.setattr(
+        start_cli if command == "start" else cli_main,
+        "RuntimeHeartbeat",
+        partial(RuntimeHeartbeat, interval_seconds=0.1),
+    )
+    handoff = cfg.locks_dir / "signin-replacement.html"
+    on_tick = start_cli.RuntimeServer.on_tick
+
+    async def replace_on_first_tick(server: start_cli.RuntimeServer, counter: int) -> bool:
+        if counter == 0:
+            record = read_runtime_record(cfg)
+            assert record is not None and record.status == "ready"
+            write_runtime_record(cfg, replace(record, instance_id="replacement"))
+            handoff.write_text("replacement", encoding="utf-8")
+        assert counter < 50, "the server ignored loss of runtime ownership"
+        return await on_tick(server, counter)
+
+    monkeypatch.setattr(start_cli.RuntimeServer, "on_tick", replace_on_first_tick)
+    kills: list[tuple[int, int]] = []
+    monkeypatch.setattr(os, "kill", lambda pid, sig: kills.append((pid, sig)))
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    with pytest.raises(SystemExit) as exc:
+        cli_main.main([command, "--port", str(port), *(["--no-browser"] if command == "start" else [])])
+    assert exc.value.code == 1
+    assert kills == ([] if os.name == "nt" else [(os.getpid(), signal.SIGTERM)])
+    owner = read_runtime_record(cfg)
+    assert owner is not None and owner.instance_id == "replacement"
+    assert handoff.is_file()
+    with database_access_lock(cfg, exclusive=True):
+        lock = WebProcessLock.acquire(cfg)
+        assert lock is not None
+        lock.release()
+
+
+@pytest.mark.parametrize("concurrency", [None, "2"])
+def test_web_keeps_uvicorn_run_failure_exit_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, concurrency: str | None
+) -> None:
+    monkeypatch.setenv("CHAVANNI_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("CHAVANNI_CONFIG_DIR", str(tmp_path / "config"))
+    if concurrency:
+        monkeypatch.setenv("WEB_CONCURRENCY", concurrency)
+    monkeypatch.setattr(cli_main.uvicorn.Config, "configure_logging", lambda self: None)
+    monkeypatch.setattr(cli_main.uvicorn.Server, "run", lambda self: None)  # never starts
+    with pytest.raises(SystemExit) as exc:
+        cli_main.main(["web", "--port", "8799"])
+    assert exc.value.code == 3  # what `uvicorn.run` exits with when the server did not start
 
 
 def test_start_refuses_when_web_lock_is_held_without_migrating(
@@ -1302,7 +1389,7 @@ def test_start_log_file_is_private_and_redacts_start_signin_codes(
     rc = start_cli.run_start_command(cfg, no_browser=True, log_file=log_file)
     assert rc == 0
     assert log_file.is_file()
-    assert _mode(log_file) == 0o600
+    assert_private(log_file)
     text = log_file.read_text(encoding="utf-8")
     assert text.count("chvs_***") >= 2
     assert token not in text
@@ -1564,6 +1651,38 @@ def test_heartbeat_respects_owner_replacement_and_sweeps_stale_handoffs(
         hb.stop()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Open Windows readers block file replacement")
+@pytest.mark.parametrize("owner_changed", [False, True])
+def test_runtime_publication_rechecks_owner_after_a_busy_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner_changed: bool
+) -> None:
+    cfg = _cfg(tmp_path)
+    now = datetime.now(UTC).isoformat()
+    initial = RuntimeRecord(
+        "start", "starting", os.getpid(), LOCAL_START_HOST, 8765, socket.gethostname(), now, now, "a"
+    )
+    ready = replace(initial, status="ready")
+    other = replace(initial, instance_id="b")
+    write_runtime_record(cfg, initial, exclusive=True)
+    path = runtime_record_path(cfg)
+    original_replace = os.replace
+
+    with path.open("rb") as reader:
+        def replace_while_busy(src: Path, dst: Path) -> None:
+            try:
+                original_replace(src, dst)
+            except PermissionError:
+                reader.close()
+                if owner_changed:
+                    path.write_text(json.dumps(other.to_dict()), encoding="utf-8")
+                raise
+
+        monkeypatch.setattr(os, "replace", replace_while_busy)
+        assert write_runtime_record_if_owner(cfg, ready) is not owner_changed
+    assert read_runtime_record(cfg) == (other if owner_changed else ready)
+    assert not list(cfg.locks_dir.glob(".web.runtime.json.*.tmp"))
+
+
 def test_remove_stale_runtime_record_refuses_to_unlink_replaced_file(
     tmp_path: Path,
 ) -> None:
@@ -1679,14 +1798,25 @@ def test_log_file_preserves_parent_dir_permissions_while_securing_file(
 
     parent = tmp_path / "shared-logs"
     parent.mkdir(mode=0o755)
-    os.chmod(parent, 0o755)
-    assert _mode(parent) == 0o755
+    if os.name == "nt":
+        import win32security as security
+
+        def parent_acl() -> bytes:
+            return bytes(security.GetFileSecurity(str(parent), security.DACL_SECURITY_INFORMATION))
+
+        original_acl = parent_acl()
+    else:
+        os.chmod(parent, 0o755)
+        assert stat.S_IMODE(parent.stat().st_mode) == 0o755
 
     log_file = parent / "chavanni.log"
     uvicorn_log_config(log_file=log_file)
     assert log_file.is_file()
-    assert _mode(log_file) == 0o600
-    assert _mode(parent) == 0o755
+    assert_private(log_file)
+    if os.name == "nt":
+        assert parent_acl() == original_acl
+    else:
+        assert stat.S_IMODE(parent.stat().st_mode) == 0o755
 
 
 def test_delete_passkey_refuses_sole_credential_for_server_rp_even_when_localhost_exists(
@@ -1774,6 +1904,7 @@ def test_sign_in_file_is_outside_hidden_folders_when_snap_browsers_may_open_it(
     home.mkdir()
     snaps.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setattr(web_auth, "SNAP_APPS_DIR", snaps)
     cfg = _cfg(tmp_path)
     opened: list[Path] = []
@@ -1785,7 +1916,7 @@ def test_sign_in_file_is_outside_hidden_folders_when_snap_browsers_may_open_it(
     used, unused = opened
     assert used.parent == unused.parent == home
     assert not used.name.startswith(".")
-    assert _mode(used) == 0o600
+    assert_private(used)
 
     code = re.search(r'name="code" value="([^"]+)"', used.read_text(encoding="utf-8"))
     assert code is not None

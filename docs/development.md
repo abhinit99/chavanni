@@ -83,6 +83,8 @@ GitHub Actions (`.github/workflows/ci.yml`) runs the parts of `scripts/check.sh`
 
 A pull request that changes only `docs/`, top-level `.md` files or the issue and PR templates runs just the `docs` part. `main` requires a single check, **CI passed**, which fails unless every job that should have run passed.
 
+The `windows-tests` job runs on `windows-latest` whenever the full checks run. It runs the Python tests natively (without the `speed` tests, and in the runner's UTC zone only). While the Windows support is added in stacked changes it runs only the test files listed in `.github/windows-tests.txt`, which already pass with the changes made so far; the list grows with each change.
+
 `scripts/pytest.sh` runs the suite in parallel and then tests marked `speed` alone, because alongside other tests they measure machine load rather than the code.
 
 ## Releases
@@ -103,6 +105,12 @@ Pushing a `vMAJOR.MINOR.PATCH` tag runs `.github/workflows/release.yml`, which:
 5. Creates the GitHub Release with that version's changelog highlights, container pull command, desktop artifacts, and `SHA256SUMS.txt`.
 
 A failed verification, CI, image, or desktop packaging job stops the release before the GitHub Release is created.
+
+### Desktop launcher protocol
+
+Windows launchers run `python -I -B -X utf8 -m chavanni start --desktop-pipe` with all three standard streams redirected. Read stdout and stderr concurrently. Stdout carries one UTF-8 JSON object per line: `starting` precedes migration, `ready` identifies the owned server, `reopened` identifies an existing server, `browser_error` reports a browser launch failure, and `error` reports a failure such as refused startup or lost ownership. Human messages and access logs go to stderr. The macOS and Linux launchers use a separate `--status-fd` instead; the two switches are mutually exclusive.
+
+Keep stdin open while the server is running. Send `stop` followed by a newline, or close stdin, to stop an owned server. During startup it checks for a stop before and after database work and before opening a browser. Wait for the process to exit so Uvicorn can finish requests, stop the scheduler and release the locks. A `reopened` process exits by itself; never stop the server it found. Use `--no-browser` for silent startup and `--reopen-only` to open a running instance without starting another.
 
 ### Desktop packaging
 

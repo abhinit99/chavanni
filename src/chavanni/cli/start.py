@@ -19,6 +19,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
 from collections.abc import Callable
@@ -36,8 +37,8 @@ from chavanni.core.db.backup import BackupError, write_checked_backup
 from chavanni.core.db.connect import SCHEMA_VERSION, connect_rw, write_tx
 from chavanni.core.db.migrate import inspect_database, migrate
 from chavanni.core.db.restore import DatabaseAccessLock
-from chavanni.core.log_redaction import uvicorn_log_config
-from chavanni.core.permissions import PRIVATE_FILE_MODE, ensure_private_dir
+from chavanni.core.log_redaction import redact_text, uvicorn_log_config
+from chavanni.core.permissions import PRIVATE_FILE_MODE, ensure_private_dir, secure_open_file
 from chavanni.web.app import create_app
 from chavanni.web.auth import (
     LOCAL_START_HOST,
@@ -58,7 +59,6 @@ from chavanni.web.runtime_state import (
     remove_stale_runtime_record,
     runtime_record_path,
     write_runtime_record,
-    write_runtime_record_if_owner,
 )
 
 log = logging.getLogger(__name__)
@@ -77,7 +77,7 @@ class StartError(RuntimeError):
 
 
 class _StatusEmitter:
-    """Single-line NDJSON writer for `--status-fd` launcher events."""
+    """Single-line NDJSON writer for the dedicated descriptor or desktop stdout."""
 
     def __init__(self, status_fd: int | None) -> None:
         self._fd = status_fd
@@ -86,6 +86,8 @@ class _StatusEmitter:
     def emit(self, payload: dict[str, Any]) -> None:
         if self._fd is None or self._closed:
             return
+        if "message" in payload:
+            payload = {**payload, "message": redact_text(payload["message"])}
         raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
         view = memoryview(raw)
         written = 0
@@ -373,9 +375,9 @@ def verify_running_start_instance(
 
 
 def write_signin_handoff_file(path: Path, url: str, code: str) -> Path:
-    """Write a private 0600 HTML file that auto-POSTs the one-time sign-in code.
+    """Write a private HTML file that auto-POSTs the one-time sign-in code.
 
-    Using a local 0600 `file://` auto-POST form ensures the one-time code never appears in
+    Using a private `file://` auto-POST form ensures the one-time code never appears in
     process argv, browser URL bars, browser history, or shell logs.
     """
     action = html.escape(f"{url.rstrip('/')}/api/auth/start-signin", quote=True)
@@ -402,6 +404,7 @@ def write_signin_handoff_file(path: Path, url: str, code: str) -> Path:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, PRIVATE_FILE_MODE)
     try:
         try:
+            secure_open_file(fd, path)
             view = memoryview(payload)
             written = 0
             while written < len(payload):
@@ -464,7 +467,62 @@ def start_mode_config(cfg: Config, port: int) -> Config:
     )
 
 
-class _StartUvicornServer(uvicorn.Server):
+class _DesktopControl:
+    """Poll the launcher's redirected stdin without leaving a blocked reader at shutdown."""
+
+    def __init__(self) -> None:
+        self.fd = sys.stdin.fileno()
+        self._blocking = os.get_blocking(self.fd)
+        os.set_blocking(self.fd, False)
+        self._pending = b""
+
+    def stop_requested(self) -> bool:
+        try:
+            chunk = os.read(self.fd, 256)
+        except BlockingIOError:
+            return False
+        except OSError as exc:
+            log.warning("Lost the desktop control pipe; stopping the server: %s", exc)
+            return True
+        if not chunk:
+            return True
+        *lines, self._pending = (self._pending + chunk).split(b"\n")
+        if len(self._pending) > 256:
+            log.warning("Desktop control line too long; stopping the server.")
+            return True
+        return any(line.rstrip(b"\r") == b"stop" for line in lines)
+
+    def close(self) -> None:
+        os.set_blocking(self.fd, self._blocking)
+
+
+class RuntimeServer(uvicorn.Server):
+    """Let Uvicorn drain connections and run lifespan shutdown rather than killing the process."""
+
+    stop_requested: Callable[[], bool] | None = None
+
+    async def on_tick(self, counter: int) -> bool:
+        if self.stop_requested is not None and self.stop_requested():
+            self.should_exit = True
+        return await super().on_tick(counter)
+
+
+def stop_after_ownership_loss(lost: threading.Event, runtime_record: Path) -> None:
+    """Shut down after another instance claimed the runtime record.
+
+    Unix keeps the SIGTERM shutdown it always had. Windows cannot signal itself, so the server
+    polls `lost` and stops cooperatively.
+    """
+    log.critical(
+        "Runtime record %s was claimed by another Chavanni instance; shutting down.",
+        runtime_record,
+    )
+    lost.set()
+    if os.name != "nt":
+        os.kill(os.getpid(), signal.SIGTERM)
+
+
+class _StartUvicornServer(RuntimeServer):
     """Uvicorn server subclass that runs a readiness hook once sockets are accepting traffic."""
 
     def __init__(self, config: uvicorn.Config, *, on_ready: Callable[[], None]) -> None:
@@ -504,6 +562,7 @@ def run_start_command(
     log_file: Path | None = None,
     no_browser: bool = False,
     status_fd: int | None = None,
+    desktop_pipe: bool = False,
     reopen_only: bool = False,
     held_db_lock: DatabaseAccessLock | None = None,
 ) -> int:
@@ -515,10 +574,15 @@ def run_start_command(
             port=port,
             log_file=log_file,
             no_browser=no_browser,
+            desktop_pipe=desktop_pipe,
             reopen_only=reopen_only,
             emitter=emitter,
             held_db_lock=held_db_lock,
         )
+    except SystemExit as exc:
+        if exc.code and desktop_pipe:
+            emitter.emit({"event": "error", "message": "Server startup failed. Check the server log."})
+        raise
     except Exception as exc:
         emitter.emit({"event": "error", "message": str(exc)})
         raise
@@ -532,6 +596,7 @@ def _run_start_command_inner(
     port: int | None = None,
     log_file: Path | None = None,
     no_browser: bool = False,
+    desktop_pipe: bool = False,
     reopen_only: bool = False,
     emitter: _StatusEmitter,
     held_db_lock: DatabaseAccessLock | None = None,
@@ -604,8 +669,16 @@ def _run_start_command_inner(
 
     instance_id: str | None = None
     heartbeat: RuntimeHeartbeat | None = None
+    control: _DesktopControl | None = None
+    ownership_lost = threading.Event()
+
+    def _stop_requested() -> bool:
+        return ownership_lost.is_set() or (control is not None and control.stop_requested())
+
     sockets: list[socket.socket] = []
     try:
+        if desktop_pipe:
+            control = _DesktopControl()
         rt_path = runtime_record_path(cfg)
         try:
             snap_stat: os.stat_result | None = os.lstat(rt_path)
@@ -649,11 +722,7 @@ def _run_start_command_inner(
             ) from exc
 
         def _on_ownership_lost() -> None:
-            log.critical(
-                "Runtime record %s was claimed by another Chavanni instance; shutting down.",
-                rt_path,
-            )
-            os.kill(os.getpid(), signal.SIGTERM)
+            stop_after_ownership_loss(ownership_lost, rt_path)
 
         heartbeat = RuntimeHeartbeat(
             cfg,
@@ -673,6 +742,8 @@ def _run_start_command_inner(
             }
         )
 
+        if control is not None and control.stop_requested():
+            return 0
         db_info = inspect_database(cfg.db_path)
         was_new = db_info.is_new
         used_backups: list[Path] = []
@@ -684,6 +755,10 @@ def _run_start_command_inner(
             current_version=__version__,
         )
 
+        if ownership_lost.is_set():
+            raise StartError("Another Chavanni instance claimed this data folder during startup.")
+        if control is not None and control.stop_requested():
+            return 0
         chosen_port, sockets, fell_back = bind_loopback_sockets(port)
         if fell_back:
             print(
@@ -700,8 +775,8 @@ def _run_start_command_inner(
             port=chosen_port,
             updated_at=datetime.now(UTC).isoformat(),
         )
-        write_runtime_record_if_owner(cfg, starting_record)
-        heartbeat.update_record(starting_record)
+        if not heartbeat.update_record(starting_record):
+            raise StartError("Another Chavanni instance claimed this data folder during startup.")
 
         app = create_app(
             start_cfg,
@@ -728,13 +803,18 @@ def _run_start_command_inner(
         )
 
         def _on_ready() -> None:
+            if _stop_requested():
+                server.should_exit = True
+                return
             ready_record = replace(
                 starting_record,
                 status="ready",
                 updated_at=datetime.now(UTC).isoformat(),
             )
-            write_runtime_record_if_owner(cfg, ready_record)
-            heartbeat.update_record(ready_record)
+            if not heartbeat.update_record(ready_record):
+                ownership_lost.set()
+                server.should_exit = True
+                return
             logging.getLogger("uvicorn.error").info(
                 "Uvicorn running on %s://%s:%d (Press CTRL+C to quit)",
                 "http",
@@ -766,10 +846,13 @@ def _run_start_command_inner(
                     )
 
         server = _StartUvicornServer(uv_config, on_ready=_on_ready)
+        server.stop_requested = _stop_requested
         try:
             asyncio.run(server.serve(sockets=sockets))
         except KeyboardInterrupt:
             pass
+        if ownership_lost.is_set():
+            raise StartError("Another Chavanni instance claimed this data folder. The server stopped.")
         return 0
     finally:
         if heartbeat is not None:
@@ -780,3 +863,5 @@ def _run_start_command_inner(
         if instance_id is not None:
             remove_runtime_record(cfg, instance_id)
         lock.release()
+        if control is not None:
+            control.close()
