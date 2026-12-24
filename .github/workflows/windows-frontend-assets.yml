@@ -1,0 +1,56 @@
+name: Windows frontend assets
+
+# Builds the production web files exactly as CI's direct install does (frozen lockfile, pnpm 12.29.0,
+# Node 24), then uploads them so the Windows ZIP can be packaged without rebuilding the frontend.
+on:
+  push:
+    branches: [ci/windows-frontend-assets]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: Build frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 12.29.0
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Install frontend dependencies
+        run: pnpm --dir frontend install --frozen-lockfile
+
+      - name: Build frontend
+        run: pnpm --dir frontend build
+
+      - name: Check the build and list its files
+        run: |
+          set -euo pipefail
+          cd src/chavanni/web/static
+          for f in index.html .vite/manifest.json THIRD_PARTY_NOTICES.md; do
+            test -s "$f" || { echo "Missing $f" >&2; exit 1; }
+          done
+          find . -type f | LC_ALL=C sort | xargs sha256sum | tee "$RUNNER_TEMP/frontend-files.sha256"
+          echo "Commit: $GITHUB_SHA"
+
+      - name: Upload web files
+        uses: actions/upload-artifact@v4
+        with:
+          name: chavanni-frontend-${{ github.sha }}
+          path: src/chavanni/web/static
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
