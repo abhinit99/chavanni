@@ -87,11 +87,15 @@ erDiagram
 
 ### Statement pipeline
 
-1. **Read and parse** in a bounded child process (`core/ingest/limited_child.py`, `child_jobs.py`): PDFs (encrypted or not) and Excel workbooks are parsed there with plain JSON over stdin/stdout (never pickle). Password and bytes go on stdin, never arguments or environment. Workbooks are checked before openpyxl reads cells (100 MB unpacked, 200,000 rows, 16,384 columns); the child has 1 GiB address-space cap, 60 s workbook / 300 s PDF limits, and one job at a time (others wait up to 60 s, then get a plain busy message).
+1. **Read and parse** in a bounded child process (`core/ingest/limited_child.py`, `child_jobs.py`): PDFs (encrypted or not) and Excel workbooks are parsed there with plain JSON over stdin/stdout (never pickle). Password and bytes go on stdin, never arguments or environment. Workbooks are checked before openpyxl reads cells (100 MB unpacked, 200,000 rows, 16,384 columns); the child has a memory budget of up to 1 GiB, 60 s workbook / 300 s PDF limits, and one job at a time (others wait up to 60 s, then get a plain busy message).
 2. **Preview** (`preview_import` / `preview_import_with_auto_unlock`): parses the file, resolves accounts/PANs, detects duplicates and conflicts, and builds depository groups. Nothing is written. Commit is refused until required PAN/conflict/depository answers are supplied.
 3. **Commit** (`commit_import`): runs in one `BEGIN IMMEDIATE` transaction, writes ledger events, snapshots, coverage, and `import_commits` content (parsed statement, decisions, accounts at commit, row origins, and nearby same-day rows), then saves the raw file under `imports/` named by SHA-256.
 
 Supported parsers cover CAMS/KFintech/MFCentral CAS PDFs, NSDL/CDSL demat CAS PDFs, Zerodha Console Tradebooks, CDSL Easi DPC9/UDiFF, Chavanni CSV, broker recipes (Groww, Kuvera, Upstox and the user's own), and column-mapped CSV/Excel. Depository narration short codes and settlement rules are in `core/ledger/settlement.py` and [Tax rules](tax-rules.md#depository-short-codes). Statement opening balances add only units not already explained; depository rows settle against broker trades within five calendar days by the deterministic matching in `core/ledger/settlement.py`.
+
+### Windows worker limits
+
+Before sending input, `core/worker_process.py` assigns each file reader or WASM runner to a single-process Windows Job Object. The parent owns the job; closing its handle stops the worker even if the parent exits unexpectedly. The interpreter verifies the committed-memory and CPU limits before loading the parser or Wasmtime. Because Windows checks CPU limits periodically, the parent also monitors CPU time alongside elapsed time and working-set size. Windows jobs do not limit file sizes, so the WASI output callbacks cap stdout and stderr at 4 MiB each before writing to disk. The parent accepts at most 2 MiB of plugin JSON.
 
 ### Import undo
 

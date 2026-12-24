@@ -691,7 +691,7 @@ def inspect_in_child(kind: str, raw_bytes: bytes, filename: str) -> FileInspecti
 def _inspect_limited(kind: str, raw_bytes: bytes, filename: str) -> FileInspection:
     from chavanni.core.ingest.child_jobs import decode_scalar
     from chavanni.core.ingest.limited_child import PDF_REFUSAL, XLSX_REFUSAL, run_limited_job
-    from chavanni.core.ingest.models import ChildBusyError, ChildTimeoutError
+    from chavanni.core.ingest.models import ChildWorkerError
 
     try:
         value = run_limited_job(
@@ -701,7 +701,7 @@ def _inspect_limited(kind: str, raw_bytes: bytes, filename: str) -> FileInspecti
             refusal_message=PDF_REFUSAL if kind == "pdf" else XLSX_REFUSAL,
         )
         return FileInspection(**decode_scalar(value))
-    except (ChildBusyError, ChildTimeoutError):
+    except ChildWorkerError:
         raise
     except (IngestionError, TypeError):
         # Too large to look into: the kind of file is still known, its columns are not.

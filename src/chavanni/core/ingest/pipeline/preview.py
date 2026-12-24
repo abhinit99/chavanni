@@ -46,8 +46,7 @@ from chavanni.core.ingest.file_guidance import unknown_file_error
 from chavanni.core.ingest.instrument_kind import kind_for_isin
 from chavanni.core.ingest.models import (
     MAX_FIELD_CHARS,
-    ChildBusyError,
-    ChildTimeoutError,
+    ChildWorkerError,
     DepositoryGroupPreview,
     DiffEvent,
     GroupSnapshot,
@@ -256,7 +255,7 @@ def _detect_and_parse(
     unknown_exc: IngestionError | None = None
     try:
         detection = parser_registry.detect(raw_bytes, filename, source_kind)
-    except (ChildBusyError, ChildTimeoutError):
+    except ChildWorkerError:
         raise
     except IngestionError as exc:
         if str(exc).startswith("Unsupported source_kind"):

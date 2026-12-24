@@ -49,12 +49,16 @@ class RecipeAmbiguousError(IngestionError):
         )
 
 
-class ChildBusyError(IngestionError):
+class ChildWorkerError(IngestionError):
+    """The reader could not run safely. Do not treat this as a file format mismatch."""
+
+
+class ChildBusyError(ChildWorkerError):
     """Another PDF/Excel read still holds the child slot after waiting."""
 
 
-class ChildTimeoutError(IngestionError):
-    """A PDF/Excel read took longer than its wall-time limit and was stopped."""
+class ChildTimeoutError(ChildWorkerError):
+    """A PDF/Excel read exceeded its CPU or wall-time limit and was stopped."""
 
 
 class OwnerConflictError(IngestionError):

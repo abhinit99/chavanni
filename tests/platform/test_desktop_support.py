@@ -94,57 +94,16 @@ def test_python_m_chavanni_help() -> None:
 
 
 def test_limited_child_suppresses_bytecode(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: dict[str, Any] = {}
-
-    class _FakeStdin:
-        closed = False
-
-        def write(self, data: bytes) -> int:
-            return len(data)
-
-        def close(self) -> None:
-            self.closed = True
-
-    class _FakeStdout:
-        def __init__(self) -> None:
-            self._done = False
-
-        def read(self, _size: int = -1) -> bytes:
-            if self._done:
-                return b""
-            self._done = True
-            return b'{"ok":true,"value":{"parsed":1}}'
-
-        def close(self) -> None:
-            pass
-
-    class _FakePopen:
-        def __init__(self, args: list[str], **kwargs: Any) -> None:
-            captured["args"] = args
-            captured["env"] = kwargs.get("env")
-            self.pid = 999999
-            self.stdin = _FakeStdin()
-            self.stdout = _FakeStdout()
-            self.returncode = 0
-
-        def wait(self, timeout: float | None = None) -> int:
-            return 0
-
-        def kill(self) -> None:
-            pass
-
-    monkeypatch.setattr(limited_child.subprocess, "Popen", _FakePopen)
-    monkeypatch.setattr(limited_child, "_process_rss_bytes", lambda _pid: None)
-
-    result = limited_child.run_limited_job(
-        "dummy",
-        b"bytes",
-        refusal_message="refused",
-    )
-    assert result == {"parsed": 1}
-    assert "-P" in captured["args"]
-    assert "-B" in captured["args"]
-    assert captured["env"]["PYTHONDONTWRITEBYTECODE"] == "1"
+    probe = """
+import json, os, sys
+sys.stdin.buffer.read()
+print(json.dumps({"ok": True, "value": [
+    sys.flags.safe_path, sys.dont_write_bytecode, os.getenv("PYTHONDONTWRITEBYTECODE")
+]}))
+"""
+    monkeypatch.setattr(limited_child, "_CHILD_CODE", probe)
+    result = limited_child.run_limited_job("dummy", b"bytes", refusal_message="refused")
+    assert result == [True, True, "1"]
 
 
 # --- 3. Update check helper ---------------------------------------------------------------------
