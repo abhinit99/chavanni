@@ -151,7 +151,7 @@ namespace Chavanni
             string problem = "Check your configuration and data folder permissions, then choose Start server.";
             try
             {
-                var result = await PythonProcess.HelperAsync("desktop-helper paths", 15);
+                var result = await PythonProcess.HelperAsync("desktop-helper paths", 120);
                 if (state == State.Stopping) return;
                 if (string.IsNullOrEmpty(result.Version) || !Path.IsPathRooted(result.DataDir) ||
                     !Path.IsPathRooted(result.ConfigDir) || !Path.IsPathRooted(result.LogsDir))
@@ -235,7 +235,7 @@ namespace Chavanni
             bool foundServer = false;
             try
             {
-                var result = await PythonProcess.HelperAsync("start --desktop-pipe --reopen-only", 20,
+                var result = await PythonProcess.HelperAsync("start --desktop-pipe --reopen-only", 60,
                     reply => foundServer |= reply.Event == "reopened");
                 if (result.Event != "reopened") throw new InvalidDataException();
             }
@@ -285,7 +285,7 @@ namespace Chavanni
             try
             {
                 var result = await PythonProcess.HelperAsync(
-                    "desktop-helper check-update" + (manual ? " --force" : ""), 20);
+                    "desktop-helper check-update" + (manual ? " --force" : ""), 60);
                 if (state == State.Stopping) return;
                 download.Visible = false;
                 updates.ToolTipText = "";
