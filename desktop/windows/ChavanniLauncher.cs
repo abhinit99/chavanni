@@ -4,13 +4,11 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Runtime.Serialization;
-using System.Security;
 using System.Security.Principal;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
-using Microsoft.Win32;
 using Timer = System.Windows.Forms.Timer;
 
 namespace Chavanni
@@ -42,8 +40,6 @@ namespace Chavanni
     internal sealed class TrayContext : ApplicationContext
     {
         private enum State { Starting, Owned, External, Stopping, Stopped }
-        private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        private const string LoginName = "Chavanni";
         private const string ReleasePrefix = "https://github.com/shantanugoel/chavanni/releases/tag/v";
         private readonly NotifyIcon tray;
         private readonly ContextMenuStrip menu = new ContextMenuStrip();
@@ -51,7 +47,6 @@ namespace Chavanni
         private readonly ToolStripMenuItem open = new ToolStripMenuItem("Open Chavanni");
         private readonly ToolStripMenuItem restart = new ToolStripMenuItem();
         private readonly ToolStripMenuItem backup = new ToolStripMenuItem("Back up now");
-        private readonly ToolStripMenuItem login = new ToolStripMenuItem("Start at login");
         private readonly ToolStripMenuItem updates = new ToolStripMenuItem("Check for updates");
         private readonly ToolStripMenuItem download = new ToolStripMenuItem { Visible = false };
         private readonly ToolStripMenuItem data = new ToolStripMenuItem("Open data folder");
@@ -60,7 +55,7 @@ namespace Chavanni
         private readonly EventWaitHandle reopenRequest;
         private RegisteredWaitHandle requests;
         private readonly Timer daily = new Timer { Interval = 24 * 60 * 60 * 1000 };
-        private readonly bool quietLogin;
+        private readonly bool quietStart;
         private State state;
         private Reply paths;
         private PythonProcess server;
@@ -70,11 +65,11 @@ namespace Chavanni
 
         internal TrayContext(EventWaitHandle reopen, bool quiet)
         {
-            quietLogin = quiet;
+            quietStart = quiet;
             reopenRequest = reopen;
             menu.Items.AddRange(new ToolStripItem[] {
                 status, new ToolStripSeparator(), open, restart, backup, new ToolStripSeparator(),
-                login, download, updates, data, logs, new ToolStripSeparator(), quit
+                download, updates, data, logs, new ToolStripSeparator(), quit
             });
             tray = new NotifyIcon {
                 Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath),
@@ -85,8 +80,6 @@ namespace Chavanni
             restart.Click += async (s, e) => await StopAsync(true);
             quit.Click += async (s, e) => await StopAsync(false);
             backup.Click += async (s, e) => await BackupAsync();
-            menu.Opening += (s, e) => RefreshLogin(false);
-            login.Click += (s, e) => RefreshLogin(true);
             updates.Click += async (s, e) => await CheckUpdatesAsync(true);
             daily.Tick += async (s, e) => await CheckUpdatesAsync(false);
             download.Click += (s, e) => OpenTarget(releaseUrl, false);
@@ -102,7 +95,7 @@ namespace Chavanni
             var ui = SynchronizationContext.Current;
             requests = ThreadPool.RegisterWaitForSingleObject(reopenRequest,
                 (s, timedOut) => ui.Post(async _ => await OpenAsync(), null), null, Timeout.Infinite, false);
-            lifetime = RunAsync(quietLogin);
+            lifetime = RunAsync(quietStart);
         }
 
         private void SetState(State next)
@@ -314,41 +307,6 @@ namespace Chavanni
             finally
             {
                 updates.Enabled = true;
-            }
-        }
-
-        private void RefreshLogin(bool toggle)
-        {
-            string command = "\"" + Application.ExecutablePath + "\" --no-browser";
-            try
-            {
-                using (var key = toggle ? Registry.CurrentUser.CreateSubKey(RunKey) : Registry.CurrentUser.OpenSubKey(RunKey))
-                {
-                    object current = key?.GetValue(LoginName, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
-                    login.Checked = string.Equals(current as string, command, StringComparison.OrdinalIgnoreCase);
-                    login.Enabled = true;
-                    if (!toggle) return;
-                    if (login.Checked)
-                        key.DeleteValue(LoginName);
-                    else if (current != null)
-                    {
-                        Notify("Another copy has a startup entry. Turn off Start at login in that copy first.");
-                        return;
-                    }
-                    else if (command.Length > 260)
-                    {
-                        Notify("The startup path is too long. Move the extracted app to a shorter path.");
-                        return;
-                    }
-                    else
-                        key.SetValue(LoginName, command, RegistryValueKind.String);
-                    login.Checked = !login.Checked;
-                }
-            }
-            catch (Exception ex) when (ex is SecurityException || ex is UnauthorizedAccessException || ex is IOException)
-            {
-                login.Enabled = false;
-                Notify("Windows blocked access to Start at login. Check your startup app permissions.");
             }
         }
 

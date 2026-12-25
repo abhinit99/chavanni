@@ -121,9 +121,9 @@ dotnet msbuild .\desktop\windows\Chavanni.csproj -p:Configuration=Release
 uv run pytest tests\platform\test_windows_launcher.py
 ```
 
-The build produces `dist\windows\launcher\Chavanni.exe`, not a complete bundle. It expects `python\python.exe` alongside it with Chavanni and the built frontend installed. It never searches `PATH` for Python. The tests stage a temporary interpreter and ledger, drive the WinForms menu, and substitute a browser and frontend. They do not enable login startup.
+The build produces `dist\windows\launcher\Chavanni.exe`, not a complete bundle. It expects `python\python.exe` alongside it with Chavanni and the built frontend installed. It never searches `PATH` for Python. The tests stage a temporary interpreter and ledger, drive the WinForms menu, and substitute a browser and frontend.
 
-The launcher uses `desktop-helper paths` to locate the data folder and `logs\desktop.log`. A second launch asks the existing tray to open Chavanni; a second `--no-browser` launch does nothing. **Start at login** is off by default. Enabling it registers the quoted executable path and `--no-browser` under the current user's `Run` key. Turn it off before moving the folder. Quit closes the server's input pipe and allows 20 seconds for shutdown. If the launcher crashes or that deadline expires, a Windows Job Object ends the child, not a browser or a server started elsewhere.
+The launcher uses `desktop-helper paths` to locate the data folder and `logs\desktop.log`. A second launch asks the existing tray to open Chavanni; A second `--no-browser` launch does nothing. Quit closes the server's input pipe and allows 20 seconds for shutdown. If the launcher crashes or that deadline expires, a Windows Job Object ends the child, not a browser or a server started elsewhere.
 
 ### Desktop packaging
 

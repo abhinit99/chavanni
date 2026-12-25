@@ -34,12 +34,11 @@ Windows builds aren't published on GitHub Releases yet and aren't code-signed. E
 2. Right-click the ZIP and choose **Extract All** into a folder you can write to, such as `%LOCALAPPDATA%\Programs\Chavanni`. Don't run `Chavanni.exe` from inside the ZIP.
 3. Open `Chavanni.exe` in the extracted `Chavanni-<version>-windows-x64` folder. Because the build is unsigned, Windows SmartScreen may say it protected your PC. Choose **More info → Run anyway** only if the checksum matched. No Python, Node or .NET download is needed.
 
-Chavanni opens your default browser already signed in. The first start after extracting can take up to a minute while Windows scans the new files. A notification-area icon (it may be under the **^** overflow) says **Starting…** until Chavanni is ready, and offers **Open Chavanni**, **Restart server**, **Back up now**, **Start at login**, **Check for updates**, the data and log folders, and **Quit**. Opening `Chavanni.exe` again while it is running opens the browser again.
+Chavanni opens your default browser already signed in. The first start after extracting can take up to a minute while Windows scans the new files. A notification-area icon (it may be under the **^** overflow) says **Starting…** until Chavanni is ready, and offers **Open Chavanni**, **Restart server**, **Back up now**, **Check for updates**, the data and log folders, and **Quit**. Opening `Chavanni.exe` again while it is running opens the browser again.
 
 - **Your data** is in `%LOCALAPPDATA%\Chavanni\data` and `%LOCALAPPDATA%\Chavanni\config`, outside the program folder and kept private to your Windows account. Upgrading or deleting the program folder never touches it.
-- **Start at login** is off by default. Turning it on adds a startup entry for your Windows account only; no administrator rights are needed. It starts Chavanni in the background without opening the browser. Turn it off before moving or deleting the program folder. If another copy of Chavanni owns the entry, the menu tells you to turn it off there first. You can also remove it under **Task Manager → Startup apps**.
-- **Uninstalling:** quit Chavanni, turn off **Start at login**, and delete the program folder.
-- **Not supported yet:** Windows on Arm, an installer, signed builds and updating from the tray. The tray's **Check for updates** only tells you a new version exists.
+- **Uninstalling:** quit Chavanni and delete the program folder.
+- **Not supported yet:** Windows on Arm, an installer, signed builds, starting at login and updating from the tray. The tray's **Check for updates** only tells you a new version exists.
 
 ### Good to know (desktop limits)
 
