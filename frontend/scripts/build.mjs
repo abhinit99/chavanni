@@ -101,10 +101,17 @@ function releaseLock(myOwner, suffix) {
   const current = parseOwner(LOCK_OWNER);
   if (!current || current.raw !== myOwner) return;
   const releaseDir = path.join(PARENT_DIR, `.static-release-${suffix}`);
-  try {
-    fs.renameSync(LOCK_DIR, releaseDir);
-  } catch {
-    return;
+  // Windows refuses to rename the lock while a waiting builder is reading its owner file.
+  const deadline = Date.now() + 2_000;
+  while (true) {
+    try {
+      fs.renameSync(LOCK_DIR, releaseDir);
+      break;
+    } catch (err) {
+      const busy = process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(err?.code);
+      if (!busy || Date.now() >= deadline) return;
+      sleepSync(10);
+    }
   }
   fs.rmSync(releaseDir, { recursive: true, force: true });
 }
