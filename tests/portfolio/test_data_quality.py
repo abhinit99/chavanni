@@ -5,14 +5,12 @@ All PANs, names, accounts and statements here are made up.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import sqlite3
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -20,18 +18,19 @@ from fastapi.testclient import TestClient
 
 from chavanni.core import clock
 from chavanni.core.config import Config
-from chavanni.core.db.connect import connect_rw, write_tx
-from chavanni.core.db.migrate import migrate
+from chavanni.core.db.connect import write_tx
 from chavanni.core.ledger.engine import load_ledger, replay_lots
 from chavanni.core.ledger.quality import (
     CLASSIFICATION_GUESSED,
     COST_UNKNOWN,
     EXACT,
+    FOREIGN_KIND_NOT_KNOWN,
     INCOMPLETE,
+    LISTING_NOT_KNOWN,
     PRICE_MISSING,
     PRICE_STALE,
     build_quality,
-    harvest_candidate_quality,
+    harvest_suggestion_quality,
     holding_quality,
     incomplete_row_quality,
     lot_quality,
@@ -39,12 +38,13 @@ from chavanni.core.ledger.quality import (
     price_is_stale,
     quality_payload,
     realized_row_quality,
+    reason_spec,
     worst_state,
 )
 from chavanni.core.pans import pan_ids
-from chavanni.mcp.server import create_mcp_server
-from chavanni.web.app import create_app
-from chavanni.web.auth import create_session, session_cookie_name
+from tests.support.app import client_for as _client
+from tests.support.app import fresh_db as _setup
+from tests.support.app import mcp_call as _mcp
 
 PAN = "QQQQQ1111Q"  # allow-listed made-up sample PAN
 FY = "2026-27"
@@ -58,27 +58,6 @@ INFY = "INE009A01021"
 def _pinned_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     fixed = datetime.combine(TODAY, datetime.min.time(), tzinfo=UTC).replace(hour=6)
     monkeypatch.setattr(clock, "now_utc", lambda: fixed)
-
-
-def _setup(tmp_path: Path) -> tuple[Config, sqlite3.Connection]:
-    cfg = Config.load(data_dir=tmp_path / "data", config_dir=tmp_path / "cfg")
-    cfg.ensure_dirs()
-    migrate(cfg.db_path)
-    return cfg, connect_rw(cfg.db_path)
-
-
-def _client(cfg: Config, conn: sqlite3.Connection) -> TestClient:
-    sess = create_session(conn, scope="full")
-    client = TestClient(create_app(cfg), base_url="https://localhost")
-    client.cookies.set(session_cookie_name(cfg), sess.session_id)
-    return client
-
-
-def _mcp(cfg: Config, tool: str, args: dict[str, Any]) -> Any:
-    res = asyncio.run(create_mcp_server(cfg).call_tool(tool, args))
-    sc = getattr(res, "structured_content", None)
-    assert isinstance(sc, dict)
-    return sc.get("result", sc)
 
 
 def _manual(client: TestClient, **overrides: object) -> int:
@@ -272,7 +251,7 @@ def test_exact_figures_are_exact_and_mcp_agrees_with_web(tmp_path: Path) -> None
         assert gains["tax_quality"]["state"] == "exact"
         assert all(r["quality"]["state"] == "exact" for r in gains["rows"])
 
-        mcp_h = _mcp(cfg, "get_holdings", {"pan": PAN})
+        mcp_h = _mcp(cfg, "get_holdings", {"pan": PAN})["rows"]
         assert mcp_h[0]["quality"] == h["quality"]
         mcp_ov = _mcp(cfg, "get_overview", {"pan": PAN})
         for key in (
@@ -327,7 +306,7 @@ def test_one_unknown_cost_lot_changes_the_total_state_reason_and_value(tmp_path:
         mcp_ov = _mcp(cfg, "get_overview", {"pan": PAN})
         for key in ("net_worth_quality", "invested_quality", "gain_quality"):
             assert mcp_ov[key] == ov[key], key
-        mcp_h = {h["isin"]: h for h in _mcp(cfg, "get_holdings", {"pan": PAN})}
+        mcp_h = {h["isin"]: h for h in _mcp(cfg, "get_holdings", {"pan": PAN})["rows"]}
         for isin in (HDFC, INFY):
             assert mcp_h[isin]["quality"] == hs[isin]["quality"]
     conn.close()
@@ -371,8 +350,54 @@ def test_price_missing_makes_holding_and_net_worth_unknown_without_inventing_zer
         assert ov["xirr_quality"]["state"] != "exact"
         assert any(r["code"] == "price_missing" for r in ov["xirr_quality"]["reasons"])
 
-        mcp_h = _mcp(cfg, "get_holdings", {"pan": PAN})[0]
+        mcp_h = _mcp(cfg, "get_holdings", {"pan": PAN})["rows"][0]
         assert mcp_h["quality"] == h["quality"]
+    conn.close()
+
+
+def test_an_unpriced_holding_takes_a_typed_price_only_where_one_would_give_it_a_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Long after the bundled exchange rates end, so a dollar holding has none to convert with.
+    monkeypatch.setattr(clock, "now_utc", lambda: datetime(2030, 1, 7, 6, tzinfo=UTC))
+    cfg, conn = _setup(tmp_path)
+    with _client(cfg, conn) as client:
+        _manual(client)
+        _manual(client, kind="mutual_fund", isin="INF179K01XQ0", ticker=None, name="Example Fund",
+                account_external_id="F-1")
+        # A gold bond saved as a custom asset: shown as a bond, but its stored kind takes no price.
+        _manual(client, isin="IN0020200104", ticker=None, name="Example Gold Bond",
+                account_external_id="G-1")
+        with write_tx(conn):
+            conn.execute("UPDATE instruments SET kind = 'custom' WHERE isin = 'IN0020200104'")
+        _manual(client, isin="US0378331005", ticker="AAPL", name="Apple Inc", currency="USD",
+                account_external_id="US-1")
+
+        def rows() -> dict[str, dict]:
+            return {h["name"]: h for h in client.get("/api/holdings").json()}
+
+        held = rows()
+        for name in ("HDFC Bank Ltd", "Example Fund", "Apple Inc"):
+            assert held[name]["market_value"] is None
+            assert held[name]["takes_manual_price"] is True
+            assert held[name]["fx_missing_date"] is None
+        bond = held["Example Gold Bond"]
+        assert (bond["kind"], bond["takes_manual_price"]) == ("sgb", False)
+
+        for name in ("HDFC Bank Ltd", "Example Fund", "Example Gold Bond", "Apple Inc"):
+            saved = client.put(
+                f"/api/instruments/{held[name]['instrument_id']}/price",
+                json={"as_of": "2026-12-09", "price": "150"},
+                headers=ORIGIN,
+            )
+            assert saved.status_code == (400 if name == "Example Gold Bond" else 200), saved.text
+
+        priced = rows()
+        assert priced["HDFC Bank Ltd"]["market_value"] == "1500.00"
+        assert priced["Example Fund"]["market_value"] == "1500.00"
+        # A price is stored, so only the exchange rate is missing.
+        assert priced["Apple Inc"]["market_value"] is None
+        assert priced["Apple Inc"]["fx_missing_date"] == "2030-01-07"
     conn.close()
 
 
@@ -482,7 +507,7 @@ def test_classification_guessed_code_is_estimated_and_worst_order_respected(tmp_
     q = holding_quality(ledger, holding, replay=replay_lots(ledger), classification_guessed=True)
     assert q.state == "estimated"
     assert any(r.code == CLASSIFICATION_GUESSED for r in q.reasons)
-    payload = quality_payload(q, pan_id=_pid(conn), instrument_id=inst.id)
+    payload = quality_payload(q)
     assert payload["reasons"][0]["code"] == CLASSIFICATION_GUESSED
     # The field shape PR #117 adds (`scheme_basis_source == "guess"`) is picked up without a
     # separate quality flag on holding, lot, realized row, incomplete row and harvest candidate.
@@ -517,15 +542,14 @@ def test_classification_guessed_code_is_estimated_and_worst_order_respected(tmp_
         scheme_basis_source="guess",
     )
     assert any(r.code == CLASSIFICATION_GUESSED for r in incomplete_row_quality(incomplete).reasons)
-    cand = SimpleNamespace(
+    suggestion = SimpleNamespace(
         instrument_id=inst.id,
-        market_value=Decimal("1200"),
-        acq_date=date(2025, 1, 10),
-        rule_note="Not verified: fund class guessed.",
+        sale_amount=Decimal("1200"),
+        rule_notes=("Not verified: fund class guessed.",),
         scheme_basis_source="guess",
     )
-    cq = harvest_candidate_quality(ledger, cand)
-    assert [r.code for r in cq.reasons] == [CLASSIFICATION_GUESSED]
+    sq = harvest_suggestion_quality(ledger, suggestion)
+    assert [r.code for r in sq.reasons] == [CLASSIFICATION_GUESSED]
     conn.close()
 
 
@@ -563,24 +587,42 @@ def test_units_mismatch_reason_for_reconcile_row_and_holding(tmp_path: Path) -> 
 # --------------------------------------------------------------------------------------
 
 
+def test_a_total_over_several_holdings_never_links_to_one_holdings_form() -> None:
+    def cost_link(*instrument_ids: int | None) -> str | None:
+        parts = [
+            r
+            for i in instrument_ids
+            for r in build_quality([make_reason(COST_UNKNOWN)], instrument_id=i).reasons
+        ]
+        return build_quality(parts).link_path
+
+    assert cost_link(42, 42) == "/holdings?instrument=42&fix=cost"
+    assert cost_link(42, 43) == "/health"
+    assert cost_link(42, None) == "/health"
+
+
+@pytest.mark.parametrize("code", [LISTING_NOT_KNOWN, FOREIGN_KIND_NOT_KNOWN])
+def test_a_question_answered_in_quality_links_to_the_quality_page(code: str) -> None:
+    assert quality_payload(build_quality([make_reason(code)]))["link_path"] == "/health"
+
+
 def test_quality_links_never_contain_a_pan() -> None:
     raw = "QQQQQ1111Q"
     q = build_quality(
         [make_reason(COST_UNKNOWN, value=Decimal("100"))],
-        pan_id=raw,  # a caller passing a raw PAN by mistake is ignored, not echoed
+        # a caller passing a raw PAN by mistake is ignored, not echoed
         instrument_id=42,
     )
-    payload = quality_payload(q, pan_id=raw, instrument_id=42)
+    payload = quality_payload(q)
     text = json.dumps(payload)
     assert raw not in text
     assert "QQQQQ" not in text
-    assert payload["link_path"] == "/holdings"
+    assert payload["link_path"] == "/holdings?instrument=42&fix=cost"
     q2 = build_quality(
         [make_reason(PRICE_MISSING)],
-        pan_id="p123456789012",
         instrument_id=42,
     )
-    payload2 = quality_payload(q2, pan_id="p123456789012", instrument_id=42)
+    payload2 = quality_payload(q2)
     assert payload2["link_path"] == "/inbox?tab=jobs"
     assert "p123456789012" not in json.dumps(payload2)
 
@@ -600,16 +642,16 @@ def test_quality_payload_shape_is_identical_for_web_and_mcp(tmp_path: Path) -> N
             assert r.status_code == 200, (path, r.text)
     # MCP get_holdings/get_lots/list_events carry the same quality payloads as the API.
     api_h = client.get(f"/api/holdings?pan_id={_pid(conn)}").json()[0]["quality"]
-    mcp_h = _mcp(cfg, "get_holdings", {"pan": PAN})[0]["quality"]
+    mcp_h = _mcp(cfg, "get_holdings", {"pan": PAN})["rows"][0]["quality"]
     assert mcp_h == api_h
     api_lot = client.get(f"/api/lots?pan_id={_pid(conn)}").json()[0]["quality"]
-    mcp_lot = _mcp(cfg, "get_lots", {"pan": PAN})[0]["quality"]
+    mcp_lot = _mcp(cfg, "get_lots", {"pan": PAN})["rows"][0]["quality"]
     assert mcp_lot == api_lot
     api_ev = next(
         e for e in client.get(f"/api/events?pan_id={_pid(conn)}").json() if e["event_type"] == "BUY"
     )["quality"]
     mcp_ev = next(
-        e for e in _mcp(cfg, "list_events", {"pan": PAN}) if e["event_type"] == "BUY"
+        e for e in _mcp(cfg, "list_events", {"pan": PAN})["rows"] if e["event_type"] == "BUY"
     )["quality"]
     assert mcp_ev == api_ev
     conn.close()
@@ -649,3 +691,33 @@ def test_split_shares_not_verified_rule_maps_to_holding_period_unverified(tmp_pa
         assert mcp_g["rows"][0]["quality"] == row["quality"]
         assert mcp_g["tax_quality"] == gains["tax_quality"]
     conn.close()
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "price_missing",
+        "price_stale",
+        "unrecorded_us_split",
+        "fx_rate_missing",
+        "fd_balance_estimated",
+        "demat_link_unverified",
+        "possible_double_count",
+        "provident_invested_unknown",
+        "custom_asset_tax_unsupported",
+    ],
+)
+def test_an_items_own_instruction_replaces_the_general_one(code: str) -> None:
+    general = reason_spec(code).explanation
+    own, other = "Do the first thing.", "Do the second thing."
+    one = make_reason(code, detail=own)
+
+    (reason,) = quality_payload(build_quality([one]))["reasons"]
+    assert reason["note"] == f"{own} 1 item affected; affected value not known."
+    top = quality_payload(build_quality([one]))["note"]
+    assert own in top and general not in top
+
+    # Items needing different instructions fall back to the general one, never to both.
+    for second in (make_reason(code, detail=other), make_reason(code)):
+        (merged,) = quality_payload(build_quality([one, second]))["reasons"]
+        assert merged["note"].startswith(f"{general} 2 items affected")

@@ -15,7 +15,7 @@ import {
   Search,
   Settings,
 } from "../ui/icons";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ASSET_BUCKETS } from "../../lib/buckets";
 import { panOptionLabel } from "../../lib/pan";
 import { BrandMark } from "../common/BrandMark";
@@ -59,6 +59,8 @@ export interface AppShellProps {
   dataMode?: "real" | "sample";
   sampleMode?: boolean;
   onLeaveSample?: () => void | Promise<void>;
+  /** Set when the server has newer page files than this tab. */
+  onReloadForUpdate?: () => void;
   onOpenCommandPalette: () => void;
   onOpenShortcuts: () => void;
   onPrefetchBucket?: (bucket: string) => void;
@@ -107,6 +109,11 @@ const NAV_GROUPS: Array<{
 
 const FLAT_NAV = NAV_GROUPS.flatMap((g) => g.items);
 
+/** The name of a page, as the menu shows it. */
+export function pageName(tab: NavTab): string {
+  return FLAT_NAV.find((n) => n.id === tab)?.label ?? "Chavanni";
+}
+
 const SCOPE_TABS = new Set<NavTab>(["overview", "holdings", "health", "tax", "reconcile", "overlap"]);
 
 export const AppShell: React.FC<AppShellProps> = ({
@@ -123,6 +130,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   dataMode = "real",
   sampleMode = dataMode === "sample",
   onLeaveSample,
+  onReloadForUpdate,
   onOpenCommandPalette,
   onOpenShortcuts,
   onPrefetchBucket,
@@ -251,6 +259,19 @@ export const AppShell: React.FC<AppShellProps> = ({
     };
   }, [moreOpen]);
 
+  // The strips below the top bar come and go, and wrap on phones, so the height is measured.
+  const headerRef = useRef<HTMLElement>(null);
+  const [headerHeight, setHeaderHeight] = useState(53);
+  useLayoutEffect(() => {
+    const header = headerRef.current;
+    if (!header) return;
+    const measure = () => setHeaderHeight(header.offsetHeight || 53);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(header);
+    return () => observer.disconnect();
+  }, []);
 
   const showScopeBar = SCOPE_TABS.has(activeTab);
 
@@ -260,7 +281,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   return (
     <div
       className="min-h-screen flex bg-surface text-ink"
-      style={{ "--cv-top-bar": sampleMode ? "88px" : "53px" } as React.CSSProperties}
+      style={{ "--cv-top-bar": `${headerHeight}px` } as React.CSSProperties}
     >
       {/* Desktop & Tablet Left Rail: contents spine at xl, 60px at md */}
       <aside aria-label="Left navigation rail" className="cv-rail hidden md:flex md:flex-col md:w-[60px] xl:w-[188px] shrink-0 border-r border-rule bg-rail sticky top-0 h-screen">
@@ -287,7 +308,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                 type="button"
                 title={
                   badge && badge.count > 0
-                    ? `${item.label} — ${badge.label ?? `${badge.count} item${badge.count === 1 ? "" : "s"} need attention`}`
+                    ? `${item.label} — ${badge.label ?? `${badge.count} ${badge.count === 1 ? "item needs" : "items need"} attention`}`
                     : item.label
                 }
                 onClick={() => onSelectTab(item.id)}
@@ -301,7 +322,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                 {active && (
                   <span
                     aria-hidden="true"
-                    className="cv-nav-mark absolute left-0 top-1.5 bottom-1.5 w-[2px] bg-indicator"
+                    className="cv-nav-mark forced-colors:hidden absolute left-0 top-1.5 bottom-1.5 w-[2px] bg-indicator"
                   />
                 )}
                 <span className="flex items-center gap-2.5 min-w-0">
@@ -335,7 +356,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                       {badge.count > 99 ? "99+" : badge.count}
                     </span>
                     <span className="sr-only">
-                      {" "}{badge.label ?? `item${badge.count === 1 ? "" : "s"} need attention`}
+                      {" "}{badge.label ?? `${badge.count === 1 ? "item needs" : "items need"} attention`}
                     </span>
                   </>
                 )}
@@ -374,7 +395,7 @@ export const AppShell: React.FC<AppShellProps> = ({
       {/* Main Column + Optional Push Right Panel */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Contextual Top Bar + permanent sample strip */}
-        <header className="cv-topbar sticky top-0 z-(--z-chrome) bg-surface border-b border-rule-strong">
+        <header ref={headerRef} className="cv-topbar sticky top-0 z-(--z-chrome) bg-surface border-b border-rule-strong">
         <div className="h-header px-3 sm:px-6 relative flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="md:hidden shrink-0">
@@ -415,12 +436,12 @@ export const AppShell: React.FC<AppShellProps> = ({
                     { value: "", label: "Family (All PANs)" },
                     ...pans.map((p) => ({ value: p.pan_id, label: panOptionLabel(p) })),
                   ]}
-                  className="max-w-44 sm:max-w-none"
+                  className="max-w-full"
                 />
                 </span>
 
                 <div
-                  className="hidden sm:block shrink-0"
+                  className="hidden lg:block shrink-0"
                   aria-busy={loading && showScopeBar ? true : undefined}
                   {...bucketIntentProps}
                 >
@@ -436,7 +457,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             ) : (
               <div className="flex items-center gap-2 text-base font-semibold text-ink">
                 <span>
-                  {FLAT_NAV.find((n) => n.id === activeTab)?.label || "Chavanni"}
+                  {pageName(activeTab)}
                 </span>
                 <span className="hidden sm:inline text-sm font-normal text-ink-muted">
                   · Household-wide
@@ -462,7 +483,10 @@ export const AppShell: React.FC<AppShellProps> = ({
               icon={<Search />}
             >
               <span className="hidden xl:inline">Search…</span>
-              <kbd className="cv-kbd hidden lg:inline-flex">⌘K</kbd>
+              {/* Some themes set how a kbd is laid out, so the wrapper is what hides it. */}
+              <span className="hidden lg:inline-flex">
+                <kbd className="cv-kbd">⌘K</kbd>
+              </span>
             </Button>
 
             <Button
@@ -515,14 +539,27 @@ export const AppShell: React.FC<AppShellProps> = ({
             </Button>
           </div>
         )}
+        {onReloadForUpdate && (
+          <div
+            role="status"
+            aria-label="Update"
+            className="px-3 sm:px-6 py-1.5 border-t border-rule bg-surface-raised text-sm text-ink flex items-center justify-between gap-2"
+          >
+            <span className="min-w-0">Chavanni was updated. Reload to use the new version.</span>
+            <Button size="sm" onClick={onReloadForUpdate}>
+              Reload
+            </Button>
+          </div>
+        )}
         </header>
 
-        {/* Mobile Asset Bucket Strip (<640px) when in portfolio scope */}
+        {/* Asset filter below the header, where the header has no room for it (<1024px) */}
         {showScopeBar && (
           <section
             aria-label="Asset type filter"
             aria-busy={loading ? true : undefined}
-            className="sm:hidden px-3 py-1.5 border-b border-rule bg-surface overflow-x-auto"
+            className="lg:hidden px-3 sm:px-6 py-1.5 border-b border-rule bg-surface overflow-x-auto"
+            {...bucketIntentProps}
           >
             <SegmentedControl
               label="Asset type filter"
@@ -558,13 +595,14 @@ export const AppShell: React.FC<AppShellProps> = ({
               type="button"
               title={
                 badge && badge.count > 0
-                  ? `${item.label} — ${badge.label ?? `${badge.count} item${badge.count === 1 ? "" : "s"} need attention`}`
+                  ? `${item.label} — ${badge.label ?? `${badge.count} ${badge.count === 1 ? "item needs" : "items need"} attention`}`
                   : item.label
               }
               onClick={() => {
                 onSelectTab(item.id);
                 setMoreOpen(false);
               }}
+              aria-current={active ? "page" : undefined}
               className={`relative flex-1 min-w-0 flex flex-col items-center justify-center gap-0.5 px-1 py-1 text-xs ${
                 active ? "text-accent font-semibold" : "text-ink-muted"
               }`}
@@ -585,7 +623,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                     {badge.count > 99 ? "99+" : badge.count}
                   </span>
                   <span className="sr-only">
-                    {" "}{badge.label ?? `item${badge.count === 1 ? "" : "s"} need attention`}
+                    {" "}{badge.label ?? `${badge.count === 1 ? "item needs" : "items need"} attention`}
                   </span>
                 </>
               )}
@@ -598,6 +636,7 @@ export const AppShell: React.FC<AppShellProps> = ({
             type="button"
             aria-haspopup="menu"
             aria-expanded={moreOpen}
+            aria-current={mobileMoreTabs.includes(activeTab) ? "true" : undefined}
             onClick={() => setMoreOpen((v) => !v)}
             className={`flex flex-col items-center justify-center gap-0.5 px-2 py-1 text-xs ${
               mobileMoreTabs.includes(activeTab)
@@ -624,6 +663,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                     key={item.id}
                     type="button"
                     role="menuitem"
+                    aria-current={active ? "page" : undefined}
                     onClick={() => {
                       onSelectTab(item.id);
                       setMoreOpen(false);

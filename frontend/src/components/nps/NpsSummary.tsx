@@ -5,6 +5,8 @@ import { showsEventAmount } from "../../lib/holdingsPanel";
 import { Money, ReturnBadge } from "../money/Money";
 import { Badge, Switch } from "../ui";
 import type { NpsAccount, NpsEvent, NpsHolding } from "./npsShared";
+import { formatUnits } from "../../lib/units";
+import { eventTypeLabel } from "../../lib/labels";
 
 export interface NpsSummaryProps {
   accounts: NpsAccount[];
@@ -84,7 +86,7 @@ export const NpsSummary: React.FC<NpsSummaryProps> = ({
             <tr>
               <th>Scheme</th>
               <th className="hidden sm:table-cell">Tier</th>
-              <th className="num">Units</th>
+              <th className="num hidden sm:table-cell">Units</th>
               <th className="num hidden sm:table-cell">Cost</th>
               <th className="num hidden sm:table-cell">NAV</th>
               <th className="num">Value</th>
@@ -120,6 +122,7 @@ export const NpsSummary: React.FC<NpsSummaryProps> = ({
                         </Badge>
                       )}
                     </div>
+                    <div>{formatUnits(h.units, 3)} units</div>
                     <div>
                       Cost{" "}
                       <Money value={h.cost_basis} privacy={privacy} decimals={2} />
@@ -151,7 +154,7 @@ export const NpsSummary: React.FC<NpsSummaryProps> = ({
                     )}
                   </span>
                 </td>
-                <td className="num whitespace-nowrap">{Number(h.units).toFixed(3)}</td>
+                <td className="num whitespace-nowrap hidden sm:table-cell">{formatUnits(h.units, 3)}</td>
                 <td className="num whitespace-nowrap hidden sm:table-cell">
                   <Money value={h.cost_basis} privacy={privacy} decimals={2} />
                 </td>
@@ -182,6 +185,7 @@ export const NpsSummary: React.FC<NpsSummaryProps> = ({
                     showArrow
                     pct={h.unrealized_gain_pct}
                     decimals={2}
+                    inColumn
                   />
                 </td>
                 <td className="num whitespace-nowrap hidden sm:table-cell">
@@ -191,6 +195,7 @@ export const NpsSummary: React.FC<NpsSummaryProps> = ({
                     annualised={h.xirr_annualised}
                     leftOutNote={h.xirr_note}
                     compact
+                    inColumn
                   />
                   {h.xirr_pct === null && h.xirr_note && (
                     <div className="text-2xs text-warning whitespace-normal max-w-[170px] leading-tight text-right ml-auto">
@@ -210,8 +215,8 @@ export const NpsSummary: React.FC<NpsSummaryProps> = ({
         <span className="font-semibold text-ink">Recent NPS activity: </span>
         {events.slice(0, 5).map((ev) => (
           <span key={ev.id} className="inline-block mr-3">
-            {ev.trade_date} · {ev.event_type} · {ev.instrument_name} ·{" "}
-            {Number(ev.quantity).toLocaleString("en-IN", { maximumFractionDigits: 3 })} units ·{" "}
+            {ev.trade_date} · {eventTypeLabel(ev.event_type)} · {ev.instrument_name} ·{" "}
+            {formatUnits(ev.quantity)} units ·{" "}
             {showsEventAmount(ev) ? (
               <Money value={ev.amount} privacy={privacy} decimals={2} />
             ) : (

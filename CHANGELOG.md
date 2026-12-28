@@ -5,14 +5,120 @@ Notable, user-readable changes for each Chavanni release, newest first. Each ver
 ## [Unreleased]
 
 ### Added
-- **Seven built-in themes**, each in light and dark: Passbook (the default), Graphite, Quartz, Glaze, Lime, Sodium and High contrast. Pick one from the **Theme** button or **Settings → Sync & Backups**. By [Vijay Singh](https://github.com/vijayksingh) (#248), with Graphite following a design by [ayush-that](https://github.com/ayush-that) (#205).
-- **Encrypted second backup folder:** set a passphrase in **Settings → Sync & Backups** and copies in that folder become encrypted full backups that restore on a new computer with only the passphrase.
-- **Original statements:** choose not to keep imported statement files, and delete the ones already saved.
+- **INDmoney US stocks import:** upload the US Stocks Transaction Report as downloaded; a bundled broker recipe reads it in dollars. Recipes can now say `currency = "USD"`, by [shikharvaish28](https://github.com/shikharvaish28) (#478).
+- **Exit-load terms in Tax harvesting:** each mutual fund suggestion shows the fund's published exit-load terms word for word, with their source and date, or why they aren't shown. The estimate still doesn't include exit load. Suggested by [pveleneni](https://github.com/pveleneni) (#484).
+- **Missed splits:** after you import a share sale with no matching purchase, Chavanni looks through NSE's files for a split that changed the share's ISIN and puts it in your **Inbox** to approve. It stops looking if you turn off corporate-action sync (#464).
+
+### Fixed
+- **Figures in tables** now line up: units, gains and returns in Holdings, NPS and the asset allocation summary, and the total row in the Glaze and Quartz themes. By [Vijay Singh](https://github.com/vijayksingh) (#516).
+- **Empty section on Overview:** selecting an empty Stocks, ETFs, NPS, Fixed/Gold or Mutual Funds view (or an empty person when your ledger already has accounts) now shows guidance for that view instead of the new-user CAMS mutual fund setup panel. Reported by [Prateek Sharma](https://github.com/pratts) (#508).
+- **US shares with a split recorded a few days off:** TWR now leaves out just that share and names it, instead of showing `—` for the whole portfolio when money moved between the two dates (#463).
+- **Holdings total weight:** when you search or filter, the total row now shows how much of the total value those holdings make up, instead of always 100% for a search or `—` for a filter.
+- **E*TRADE reversals and skipped rows:** a day whose Cash Transactions rows take back a dividend or return tax is now left out with a warning to enter it by hand, instead of being added wrong, and a skipped RSU vest or cover sale is no longer counted as a holding change or a duplicate (#451).
+- **Missing exchange rates:** a holding with a saved price but no exchange rate is no longer reported as having no price, rows waiting only on a rate link to it instead of **Enter cost** (only for currencies whose rate you can enter), and quality notes give one instruction instead of two (#450).
+- **Look-through:** ETFs imported before the first **Sync feeds** are now matched by their AMFI name instead of showing **No portfolio disclosure**. Takes effect at the next sync. Reported by [Prateek Sharma](https://github.com/pratts) (#492).
+- **US shares:** when the split ratio you recorded differs from Yahoo Finance's on the same day or a few days apart, Holdings shows both ratios so you can check the existing split, by [Steven](https://github.com/zhishuo0406-coder) (#496).
+- **Column matching by keyboard:** a key typed as soon as a dropdown gets focus is no longer ignored when matching a file's columns. These dropdowns now open as your browser's own list (#466).
+- **Damaged UTF-8 files:** a CSV marked as UTF-8 that has a damaged character is now refused, naming the line, instead of being read with other names garbled (#454).
+- **NPS withdrawal fees:** `/api/gains` and the tax pack's `sales_left_out.csv` now show the fee you recorded instead of 0.00, or say it's unknown when none is recorded (#460).
+- **Plan audit:** the yearly extra cost of Regular plans now comes from published Regular and Direct expense ratios, downloaded weekly, instead of an assumed 0.75%, and the 10-year figure is gone. A cost that isn't known shows `—` with the reason. **All Direct** shows only when every fund is known to be Direct; other funds show as Unknown, and Regular funds with no price are listed. Proposed by [pveleneni](https://github.com/pveleneni) (#476).
+- **On phones,** Recent activity no longer cuts off the units and amount, and Reconcile no longer cuts off the units it compares, the difference and **Inspect / fix**. By [Vijay Singh](https://github.com/vijayksingh) (#473).
+- **Holdings:** a share's price chart no longer shows a false crash after a split or bonus. Earlier prices are shown per share as shares are today, by [AjanRaj](https://github.com/ajanraj) (#469).
+- **Splits that change the ISIN:** **Backfill history** now finds the split and the ISIN change together whichever day you start from, also when an earlier backfill missed one, and says when an NSE file couldn't be read. An Indian share sale with no matching purchase now says a split may be missing and where to look. Reported by [Rishi Chhabra](https://github.com/rishichhabra08) (#464).
+- **Prices:** filling a gap in a share's price history no longer replaces right prices with wrong ones when Yahoo Finance leaves out a consolidation (a reverse split). **Sync feeds** tries again next time, by [AjanRaj](https://github.com/ajanraj) (#467).
+- **Indian shares with an unrecorded split or bonus:** shares held before it keep their price from before it, with a note to record it, instead of the new price on the old number of units. With more bought since, their value shows — until you record it. Statements that already count the new shares need nothing (#482).
+- **Indian prices after fixing a split or bonus:** when you correct or remove a wrong ratio, the next **Sync feeds** lowers the past prices the mistake had raised. If some are still too high, run `chavanni run sync-historical-equity` to reload them (#449).
+- **Get missing prices:** a run cut short by stopping Chavanni is no longer left marked as running (#449).
+- **Imports with a blank ISIN:** a file with the same symbol on rows with and without an ISIN no longer saves them as two shares. It's now refused before anything is saved, naming the symbol and ISIN to fill in. Reported by [pratts](https://github.com/pratts) (#479).
+- **US shares with an unrecorded split:** after you buy, sell or receive more, their value shows — until you record the split, instead of a figure several times too high, and the chart and returns no longer use it. Reported by [shikharvaish28](https://github.com/shikharvaish28) (#477).
+- **EPF, PPF and FD amounts in privacy mode:** file previews, **Read this file again** and undo no longer show these balances' amounts as units, and the sample rows in column matching are masked too (#472).
+- **Tiny unit changes:** a change in the fifth decimal place or beyond now shows before and after in **Inbox → To review** instead of **No change** (#472).
+- **Proposed edits on phones:** long field changes, such as an RSU's employer value, now wrap instead of running off the screen (#472).
+- **Editing an RSU vest:** clearing **Vested shares** or **Withheld shares** no longer says it saved while changing nothing. It's cleared, or refused with the reason when the other figures wouldn't add up (#452).
+- **File errors about vests and cover sales:** CSV and `statement-v1` errors now name the row at fault instead of the first row (#452).
+- **Set price** now shows for a share, ETF, mutual fund or gold bond held in rupees that has no price (#452).
+- **Foreign dividends:** the **Tax date** you're adding is no longer cut off, on a phone or in the side panel on a wider screen (#452).
+- **Holdings:** after a split or bonus, **Enter price by hand** no longer starts with the adjusted price. Saving it unchanged used to divide the price again, by [AjanRaj](https://github.com/ajanraj) (#511).
+- **Corporate actions:** the preview of a split or bonus no longer shows notes about unrelated mergers, or another person's account in one person's view, by [AjanRaj](https://github.com/ajanraj) (#512).
+
+Other contributors: [Tejesh](https://github.com/tejavision) (#515), [Rakshith Nettar](https://github.com/RakshithNM) (#506)
+
+## [0.7.0] - 2026-12-27
+
+### Added
+- **Indian tax on foreign shares:** once you say on **Tax** that a person was resident and ordinarily resident for the year, foreign company share sales, RSU and ESPP sales, and foreign dividends count in their gains, income and tax pack, using SBI month-end rates, with the other common method shown beside each sale and foreign tax shown in rupees. Everything foreign is marked "Not verified"; foreign ETFs and funds and sales before 23 July 2024 stay "work this out by hand".
+- **Schedule FA and foreign tax:** **Tax → Foreign assets** and the tax pack list each foreign purchase's first, highest and closing value, dividends and sale proceeds for the calendar year, and foreign dividends and tax by country for Form 67 or 44. What's missing is named, and everything is marked "Not verified". Connected apps get the same from `get_foreign_tax_worksheets` and `GET /api/ext/foreign-tax-worksheets`.
+- **Charles Schwab import:** upload the brokerage history and Equity Awards CSVs as downloaded, in any order, to add trades, dividends and tax withheld. Vests, ESPP purchases, transfers and splits are listed in **Inbox → History** for you to enter, and an award sale names the vests it needs before its gain is worked out. The Equity Awards file names no account, so each new upload asks whose it is.
+- **Kotak Neo import:** upload the Transaction Statement CSV as downloaded; a bundled broker recipe reads it, by [shikharvaish28](https://github.com/shikharvaish28) (#404).
+- **E\*TRADE Stock Plan imports:** import E\*TRADE At Work Excel exports directly in **Inbox** — `BenefitHistory.xlsx` (RSU vests with net-share withholding or gross-with-tax warnings, ESPP purchases at purchase-date FMV, and explicit notices for unsupported Options), `G&L_Expanded.xlsx` (RSU/ESPP sales with order grouping and exact Vest Date FMV recovery), and `Cash_Transactions_*.xlsx` (US dividends paired with same-day non-resident tax withholding and holding linking). Wrong reports (`ByBenefitType.xlsx` and 90-day statement PDFs) show At Work export guidance, **Quality** reminds you if a companion `G&L_Expanded.xlsx` or `BenefitHistory.xlsx` is missing, and the built-in parser takes over automatically from any earlier saved column mapping for these reports. The files name no account, so each new upload asks whose it is.
+- **RSU vests & sell-to-cover:** record RSU vests in rupees or US dollars via **Add transaction**, Chavanni CSV, and `statement-v1`, with net-share withholding (recording only shares received, never as a sale), linked cover sales drawn directly from their vest's lot (even alongside older lots, same-day trades, or splits in between), optional employer rupee FMV per share for tax, and a sample RSU holding in Sample Data mode.
+- **US prices & dollar holding detail:** daily US closing prices via Yahoo Finance (behind **Per-holding price lookups**), hand-entered closing prices for any stock, ETF, mutual fund, or SGB, dollar price/cost/value/day-change figures and share-price vs. rupee (FX) gain split on foreign holdings, and a sample US share in Sample Data mode.
+- **Foreign-currency trades:** record USD shares, trades, fractional quantities, and dividends (with foreign tax withheld, tax date, and country) via **Add transaction**, Chavanni CSV, and `statement-v1` (MCP and connected apps). **Inbox** previews show the original amount, SBI exchange rate with its date, and rupee equivalent, and returns use cash received after withholding.
+- **Exchange rates:** daily USD → INR rates from State Bank of India's TT buying rate (via `sbi-fx-ratekeeper`, with a bundled copy and manual overrides in **Settings → Sync & Backups**), downloaded only when your ledger has a foreign-currency trade.
+- **NPS:** Import a scheme change from several schemes into one, even when the credit arrives up to 30 days later, and the ledger CSV export keeps each row's rupees in a new `change_amount` column, by [Himanshu Garg](https://github.com/himanshugarg574) (#370).
 
 ### Changed
+- **Sample data:** now also shows government and matured gold bonds, a fund switch, an intraday trade, a split, a demerger, a gift, US shares with ESPP, dividends and a full Schedule FA year, a goal projection, a balance that doesn't match, and more to approve in **Inbox**. Leave and reopen it to see the new examples.
+- **Settings:** now opens on a new **General** tab holding Theme and restoring dismissed margin notes.
+- **Inbox → To review** says what changes when you approve: each figure before and after, with the difference, and "No change" where a total stays the same. By [Vijay Singh](https://github.com/vijayksingh) (#399).
+
+### Fixed
+- **Privacy mode:** amounts that still showed in a tax harvesting warning, in notes on holdings and sales (bonus stripping, a cost you entered, stated EPF or PPF balances) and in notices about an imported file are now hidden.
+- **Errors:** a database that can't be read now gives an error instead of zero alerts, a file read without your saved columns or broker recipes, or holdings missing earlier import choices, and **Sectors and market caps** shows as failed when none of NSE's lists could be downloaded.
+- **Holdings & Summary:** government bonds, state loans and Treasury bills that a broker file lists as shares now count under **Fixed/Gold**, not **Stocks**.
+- **Inbox:** a file with no PAN now asks whose a new account is, even when only one person is saved, instead of giving it to them.
+- **Inbox:** two dividends that NSE lists in one row, such as an interim and a special dividend, no longer ask for corporate-action details.
+- **Prices:** government bonds, state loans and Treasury bills now get an NSE price, by [shikharvaish28](https://github.com/shikharvaish28) (#409).
+- **Feeds, Imports & Storage:** Protean NPS NAV downloads now use the safe-egress direct-HTTPS path and fail cleanly on invalid HTTP 200 error pages instead of skipping them, Zerodha and CDSL statements in UTF-16 or Windows-1252 decode cleanly without mangling non-ASCII names (and reject undecodable bytes with a clear message), and a disk-full error while writing a pre-migration backup fingerprint cleans up both its temp file and unused backup copy.
+- **Tax & Ledger:** multi-lot FIFO sales and partial lot disposals now conserve exact paise without ±₹0.01 rounding drift (and dividend/income rounding now uses half-up to match tax), segregated-fund cost warnings travel with affected lots across own transfers without leaking to new purchases, cancelled-unit NPS charge cost now carries into incoming scheme changes as well as contributions, and post-2026 SGB maturity exemption checks a 30-day pre-issue lower bound.
+- **CDSL Easi statements:** rows that leave a share's balance unchanged, such as an early pay-in mark and its release around a sale, are no longer asked about as extra credits and debits, by [Himanshu Garg](https://github.com/himanshugarg574) (#405).
+- **Government bonds:** ordinary government bonds in CDSL and CAS statements are no longer treated as Sovereign Gold Bonds or taxed as such, and ones already saved that way are corrected when you update. Like other bonds, their sales are left for you to work out.
+- **NPS NAVs:** a daily Protean file that also lists some NAVs from an earlier day is now read, with each NAV saved under its own date, instead of being refused.
+- **Quality:** restoring a backup no longer shows that backup as a failed run.
+- **Tax pack:** each statement in the accounts list now shows its own date, not the newest statement's, by [AjanRaj](https://github.com/ajanraj) (#397).
+- **Summary:** TWR now reports a total wipeout as -100.0% instead of skipping it (and marks zero-price gaps as unknown), hides the Nifty 50 headline when benchmark history covers only a short tail of the period, and XIRR finds close/extreme roots without warning when only one real root exists.
+- **Summary:** selling one holding and buying another the same day no longer dilutes Portfolio TWR: a 10% gain before the switch shows as 10%, not 4.8%.
+- **Summary:** same-day NPS scheme changes involving a scheme with missing purchase history or missing NAV no longer distort portfolio TWR.
+- **Summary:** Portfolio TWR no longer shows a large false gain or loss when you buy much more than you already held, or trade within a day, by [Karan Sharma](https://github.com/mr-karan) (#369).
+- **Tax & Holdings:** shares and ETFs without an Indian ISIN no longer get Indian listed-share tax rates (s.111A/s.112A), intraday speculative matching, or Indian price/sector lookups until you confirm whether they are listed in India. You will be asked once in **Quality** for any holding saved without an ISIN (price updates pause for those until answered), and if you previously entered a foreign share by a ticker that also exists on NSE (such as `INFY`), check it in **Holdings** (and any saved column mappings in **Settings → Sync & Backups**) in case it was matched to the Indian company.
+- **Summary:** Portfolio TWR no longer shows a large false gain after a split and a bonus on the same day, when Yahoo Finance lists only one of them. Once you've recorded both, **Sync feeds** corrects the older prices, by [AjanRaj](https://github.com/ajanraj) (#418).
+- **Holdings:** a warning that a bonus doesn't match the statement now shows only on that share, not on every holding, by [AjanRaj](https://github.com/ajanraj) (#395).
+- **Summary:** Monthly Cashflows no longer counts a repeat statement with unchanged holdings as new money in, by [AjanRaj](https://github.com/ajanraj) (#348).
+- **Look-through:** a Regular mutual fund whose name in your statement doesn't say "Regular" is now marked Regular after a price update, with its estimated extra yearly cost, not Direct, by [AjanRaj](https://github.com/ajanraj) (#408).
+- **Inbox:** in Quartz, Glaze and Sodium, the note saying what an import still needs is readable again instead of one letter per line.
+- **Imports:** a statement with an impossibly large number, such as an account number in the quantity column, is now refused with a message instead of being saved and breaking the ledger export for good.
+- **Ledger export:** no longer fails when a trade has an STT credit, or for some bonds in a CDSL or NSDL statement.
+- **Column matching:** headings such as "Unit Price" and "NAV per unit" are now suggested as the price, not the quantity, by [AjanRaj](https://github.com/ajanraj) (#357).
+- **Summary:** hovering over a long sector name in Top Sectors shows its full name and amount, not a cut-off name and ₹0, by [AjanRaj](https://github.com/ajanraj) (#359).
+- **Linux:** the sign-in page opens in your default web browser, not in the app set for `.html` files, by [jains99](https://github.com/jains99) (#352).
+- **On phones,** Summary, Asset allocation and Look-through no longer cut off the figures you opened them for, a list's search box fills the width, and a row of tabs fades at the edge that has more. By [Vijay Singh](https://github.com/vijayksingh) (#398).
+
+Other contributors: [AjanRaj](https://github.com/ajanraj) (#388, #415), [Tejesh](https://github.com/tejavision) (#400), [Himanshu Garg](https://github.com/himanshugarg574) (#351)
+
+## [0.6.0] - 2026-12-25
+
+### Added
+- **Seven built-in themes**, each in light and dark: Passbook (the default), Graphite, Quartz, Glaze, Lime, Sodium and High contrast. Pick one from the **Theme** button or **Settings → Sync & Backups**. By [Vijay Singh](https://github.com/vijayksingh) (#248), with Graphite following a design by [ayush-that](https://github.com/ayush-that) (#205).
+- **Encrypted second backup folder:** set a passphrase in **Settings → Sync & Backups** and copies in that folder become encrypted full backups that restore on a new computer with only the passphrase.
+- **Update notice:** **Summary** says when a new version is out and shows how to update the way you installed Chavanni, including Docker and source installs. Docker and source installs now also ask GitHub about once a day; `CHAVANNI_NO_UPDATE_CHECK=1` turns that off.
+- **After an update,** a tab that was left open says so and offers **Reload**, from the update after this one.
+- **Mac app: update in one click.** Choose **Update and restart** from the menu bar icon, and Chavanni downloads the new version, closes and opens again. If you have 0.5.0, install this version by hand once.
+- **Original statements:** choose not to keep imported statement files, and delete the ones already saved.
+- **Duplicate** on a transaction in a holding opens a new entry with the same account and amounts, one month later. EPF, PPF and fixed deposit entries can repeat every month until a date you pick, so a year of contributions is one save.
+- **Sample data** shows more of the app: trades and a bonus wait in the Inbox to approve, reject or undo, with a fixed deposit, a plugin card and alerts.
+- **Settings → Sync & Backups** can change after how many days corporate-action announcements count as old.
+
+### Changed
+- **For apps that use REST or MCP:** `holdings`, `lots` and `events` now return `rows`, `total_count` and `truncated` instead of a plain list, so an app can tell when there is more. REST refuses misspelt names and wrong corporate-action filters instead of ignoring them, and its errors are always one `detail` text. In the corporate-action feed, `ex_date` is empty when NSE gave only a record date. An app written for 0.5.0 that reads these lists needs a small change.
 - Making and restoring encrypted full backups needs much less memory.
 
 ### Fixed
+- Data made with 0.1.0 or 0.2.0 can be upgraded and its backups restored. Before, Chavanni called it too new.
+- **Command line:** a busy database, a full disk or a read-only folder gives one clear line, and `mcp-token revoke` no longer says "not found" for a token that is still active. `chavanni --version` is new, and `chavanni import --source` lists what it accepts.
+- **Docker:** a second backup folder that is only inside the container is refused instead of shown as "Healthy", a data folder that can't be written is named with the setting to change, and the log shows the address you set up. **Diagnostics** now includes the lines of a separate scheduler.
+- **Mac:** `chavanni web` says that its port is in use instead of starting beside another program on the same port.
+- When another change keeps the database busy, the web app says to try again instead of "Internal Server Error", and a full disk or a read-only database is named.
+- When you are locked out, `chavanni auth create-session` prints a link that signs you in once. Scripts that need the session ID now use `--id`.
 - A PAN column in a mapped CSV or Excel file is no longer suggested as the account number.
 - Selling or moving every share after a consolidation such as 1:3 no longer leaves a sale of "0.0000" units without a cost.
 - The Tax page says which sales the estimate leaves out and which it counts unverified, and counts each sale once.
@@ -27,6 +133,46 @@ Notable, user-readable changes for each Chavanni release, newest first. Each ver
 - Portfolio TWR and XIRR say "Estimated" when a value you entered by hand isn't from near the dates they need.
 - **Look-through** leaves out bonds that a broker lists as shares, as the page says.
 - **MF Monthly Holdings (Look-through)** reads a fund's newest list of holdings when the fund house has printed the fund's name differently over the years. Such a fund could keep a list that was months or years old, and **Data Health** said "Disclosure too old" after every sync. It also tells apart funds whose names differ only in a word such as Quarterly or Annual. By [Sharath Patali](https://github.com/patali) (#286). It also finds the newest list when the feed puts a code before the name, as it now does for Groww's funds (#290). A dividend option named "Income Distribution cum capital withdrawal" instead of IDCW now gets its fund's holdings too (#293).
+- **Summary**, **Holdings**, **Inbox** and **Settings** open faster with a large ledger. After each change, Summary is ready about four times sooner with 5,000 transactions, and more with 20,000.
+- An AI app connected over MCP can no longer send something to your real Inbox while you are looking at sample data.
+- `chavanni export-openapi` describes the token, the errors and the file upload, so an app can be written from it.
+- Leaving the Inbox no longer throws away the import you were reviewing, and closing a panel asks first if you typed something in it.
+- **Reverse** in **Inbox → History** names the changes you made by hand that would be lost before you confirm.
+- A preview that expired is read again when you press Commit, instead of asking you to start over. If the connection drops during a commit, pressing Commit again shows what was added.
+- **Read this file again** also works in **Import**, for a file you added again and for people who don't keep statement files, and it is the place to add rows that were skipped as possible duplicates.
+- `chavanni import` names each row it skipped as a possible duplicate and how to add it.
+- **Mail fetcher** (`chavanni-imap-cas`) opens folders with spaces or other alphabets in their names, keeps running with `--watch` when the mail server or Chavanni drops the connection, and logs each check. A mistake in its config file, such as a misspelt setting, now stops it with a message instead of being ignored.
+- Approved changes to the same transaction, or to transactions of the same day, can be undone one after another in **To review**, newest first.
+- **Plugins:** cards update when you open Summary after your data changed, and an alert closes once it is no longer true or its plugin is off. A new version of your own plugin can be installed over the old one and keeps its settings, and removing one asks first. ZIP files made on a Mac install, a crash says what went wrong, and the preview shows proposals and logs.
+- **To review** no longer says that nothing is waiting when the list couldn't be loaded, stops offering an item that was handled in another tab, and shows the whole impact table on a laptop.
+- **Holdings** says when NPS couldn't be loaded, instead of "0 schemes".
+- Approving the last waiting item in the Inbox no longer jumps to **Alerts** and hides **Undo**, and **Import statements** always opens **Import**.
+- An alert about a corporate action closes when you approve or reject it, and the number on **Inbox** counts the two once. A dismissed alert returns if its problem goes away and comes back.
+- **Phone webhook:** `{link}` is a full address that a phone can open, when Chavanni knows its own (`CHAVANNI_ORIGIN`). If your template puts an address before `{link}`, remove it. A server on your own network can use a certificate from your own authority. **Send test** waits until your changes are saved.
+- Alert times are in IST and say so, and messages about a rule's settings use the names on the page.
+- **Sync feeds** and `chavanni run sync-all` carry on when one source fails, and name what wasn't updated. A scheduled sync that fails, for example before Wi-Fi is up, is tried again within minutes.
+- A share consolidation, capital reduction or merger that NSE lists with only a record date now appears in **To review** as "needs details". More of NSE's short forms, such as `CNSLDATN` for a consolidation, are recognised.
+- **Linux app:** its icon shows the coin instead of an empty square, it appears at once and opens Chavanni in about half the time, and its window comes back if the tray goes away. `install.sh --prefix` accepts an empty folder.
+- Connected apps can use `http://127.0.0.1:8765` with `chavanni start` and the desktop apps, because not every program on Linux finds `chavanni.localhost`. **Settings → Connected apps & AI** shows that address.
+- `chavanni start` and the desktop apps no longer take a port that another program uses. When 8765 is busy they take the next free one, so the address that connected apps saved is less likely to change.
+- **Mac app:** it starts faster, and so does each later **Open Chavanni**.
+- Quitting the Mac app while it starts works at once.
+- Opening a newly installed version while the old one is still running asks you to quit the old one first. Before, it could open the old version without saying so. For a source install, `chavanni --version` and **Diagnostics** also name the commit.
+- Checking for updates while offline, and a data folder that Chavanni has no permission for, give a plain message.
+- Restoring an encrypted backup on a second computer no longer makes both replace each other's copies in the second backup folder. After moving to a new computer, press **Use this folder for this installation** once in **Settings → Sync & Backups**.
+- `chavanni backup-encrypted --overwrite` replaces only an earlier encrypted backup, never the database or another file.
+- Partial copies left by a backup, upgrade or restore that was stopped are deleted.
+- **Holdings:** **Ledger events** lists every transaction instead of the newest 1,000, and its filter searches all of them. On a laptop screen the names, **P&L** and **XIRR** fit without scrolling. With sample data on, the ✕ of a holding is no longer hidden under **Leave**.
+- When your session ends, the page and what you typed are still there after you sign in again. The browser's Back button returns to the page you came from.
+- When Chavanni has stopped, pages say that it can't be reached instead of asking you to update.
+- **Tax pack:** the printable page writes amounts as ₹6,27,150.00, uses plain words instead of internal names, and prints a year with a few sales on about 4 pages instead of 13.
+- Units and amounts have Indian commas everywhere, and transactions, accounts and kinds of holding are named in plain words, such as "Opening lot" instead of `OPENING_LOT`. Files you export keep the codes.
+- **Asset Mix** and the **Dividends & Interest** chart no longer give two parts the same colour, removing a broker recipe asks first, and the browser tab has an icon.
+- **Accessibility:** the browser tab and screen readers name the page you are on, the chosen tab and switches stay visible with Windows high contrast, and controls in the header no longer cover each other on phones and tablets.
+- **Quick jump** (Cmd/Ctrl+K) finds imports, alerts, the phone webhook, plugins, recipes, tokens and each part of **Settings**.
+- **Enter cost & date** opens the form itself, from **Quality** and from the note beside a figure. "Price not from today" has a link to enter a newer value.
+- **Add transaction** finds shares by company name, and shares that were listed only by ticker get their name at the next price sync.
+- The warning about old statements shows in **Inbox** whichever page you came from, and messages use the page names in the menu.
 - Buttons, tabs and switches show the hand cursor in every theme, by [Karan Sharma](https://github.com/mr-karan) (#295).
 
 ## [0.5.0] - 2026-12-24

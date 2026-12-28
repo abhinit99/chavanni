@@ -14,9 +14,15 @@ from chavanni.core import file_lock
 from chavanni.core.config import Config
 from chavanni.core.data_mode import write_active_mode
 from chavanni.core.db.connect import connect_rw, write_tx
-from chavanni.core.db.migrate import migrate
 from chavanni.core.feeds.mf_portfolios import last_mf_sync_finished, mf_portfolios_need_sync
-from chavanni.core.jobs import clear_interrupted_job_runs, run_job
+from chavanni.core.jobs import (
+    US_PRICE_HISTORY_JOB,
+    clear_interrupted_job_runs,
+    latest_feed_run,
+    run_job,
+    run_us_price_history_job,
+    running_jobs,
+)
 from chavanni.core.scheduler import (
     IST,
     SCHEDULED_JOBS,
@@ -25,13 +31,7 @@ from chavanni.core.scheduler import (
     update_job_schedule,
 )
 from chavanni.web.app import create_app
-
-
-def _cfg(tmp_path: Path) -> Config:
-    cfg = Config.load(data_dir=tmp_path / "data", config_dir=tmp_path / "cfg")
-    cfg.ensure_dirs()
-    migrate(cfg.db_path)
-    return cfg
+from tests.support.app import fresh_config as _cfg
 
 
 def _held_fund(cfg: Config, isin: str = "INF000A99001") -> int:
@@ -315,18 +315,27 @@ def test_stale_running_job_rows_are_cleared_only_when_unlocked(tmp_path: Path) -
             "INSERT INTO job_runs (job_name, status, started_at) VALUES ('sync-bhavcopy', 'running', ?)",
             (now,),
         )
+        conn.execute(
+            "INSERT INTO job_runs (job_name, status, started_at) VALUES (?, 'running', ?)",
+            (US_PRICE_HISTORY_JOB, now),
+        )
     lock_fh = open_private_lock_file(cfg.locks_dir / "sync-bhavcopy.lock", "w")
     try:
         file_lock.acquire(lock_fh.fileno())
         with pytest.raises(RuntimeError, match="already running"):
             run_job(cfg, "sync-bhavcopy")
-        assert clear_interrupted_job_runs(conn, cfg) == 1
+        history_fh = open_private_lock_file(cfg.locks_dir / f"{US_PRICE_HISTORY_JOB}.lock", "w")
+        with history_fh:
+            file_lock.acquire(history_fh.fileno())
+            assert running_jobs(cfg) == ["sync-bhavcopy", US_PRICE_HISTORY_JOB]
+        assert clear_interrupted_job_runs(conn, cfg) == 2
         rows = {
             r["job_name"]: r
             for r in conn.execute(
-                "SELECT job_name, status, error FROM job_runs WHERE job_name IN ('sync-nav', 'sync-bhavcopy')"
+                "SELECT job_name, status, error FROM job_runs"
             )
         }
+        assert rows[US_PRICE_HISTORY_JOB]["status"] == "failed"
         assert rows["sync-nav"]["status"] == "failed"
         assert "Interrupted" in rows["sync-nav"]["error"]
         assert rows["sync-bhavcopy"]["status"] == "running"
@@ -334,6 +343,16 @@ def test_stale_running_job_rows_are_cleared_only_when_unlocked(tmp_path: Path) -
         file_lock.release(lock_fh.fileno())
         lock_fh.close()
     assert clear_interrupted_job_runs(conn, cfg) == 1
+
+    # The next run also clears a row that was left behind.
+    with write_tx(conn):
+        stale = conn.execute(
+            "INSERT INTO job_runs (job_name, status, started_at) VALUES (?, 'running', ?)",
+            (US_PRICE_HISTORY_JOB, now),
+        ).lastrowid
+    run_us_price_history_job(cfg, [])
+    row = conn.execute("SELECT status, error FROM job_runs WHERE id = ?", (stale,)).fetchone()
+    assert tuple(row) == ("failed", "Interrupted before this run")
     conn.close()
 
 
@@ -398,3 +417,87 @@ def test_sync_all_survives_mf_freshness_check_failure(tmp_path: Path) -> None:
     assert res.status == "ok"
     assert mf.called
     assert res.summary["sync_mf_portfolios"] == {"matched_schemes": 1}
+
+
+def _sync_all_with_fund_costs(cfg: Config) -> tuple[object, bool]:
+    with (
+        patch("chavanni.core.jobs.today_ist", return_value=date(2026, 12, 21)),
+        patch("chavanni.core.jobs.sync_amfi_nav", return_value={"prices_upserted": 1}),
+        patch("chavanni.core.jobs.sync_nse_bhavcopy", return_value={"prices_upserted": 1}),
+        patch("chavanni.core.jobs.sync_nifty_benchmark", return_value={"data_date": "2026-12-21"}),
+        patch("chavanni.core.jobs.sync_fund_costs", return_value={"data_date": "2026-12-21"}) as costs,
+    ):
+        return run_job(cfg, "sync-all"), costs.called
+
+
+@pytest.mark.parametrize(
+    ("last_download", "enabled", "downloads"),
+    [
+        (None, True, True),
+        ("2026-12-15", True, False),
+        ("2026-12-14", True, True),
+        (None, False, False),
+    ],
+)
+def test_sync_all_downloads_expense_ratios_weekly_without_looking_at_holdings(
+    tmp_path: Path, last_download: str | None, enabled: bool, downloads: bool
+) -> None:
+    cfg = _cfg(tmp_path)
+    conn = connect_rw(cfg.db_path)
+    if not enabled:
+        update_job_schedule(conn, "sync-fund-costs", enabled=False, cron="0 7 * * 0")
+    if last_download:
+        with write_tx(conn):
+            conn.execute(
+                "INSERT INTO job_runs (job_name, status, started_at, finished_at, summary) "
+                "VALUES ('sync-fund-costs', 'ok', ?, ?, ?)",
+                (last_download, last_download, f'{{"data_date": "{last_download}"}}'),
+            )
+    conn.close()
+
+    res, called = _sync_all_with_fund_costs(cfg)
+
+    assert called is downloads
+    assert ("sync_fund_costs" in res.summary) is downloads
+
+
+def test_sync_all_downloads_again_when_the_saved_ratios_came_without_exit_load_terms(
+    tmp_path: Path,
+) -> None:
+    cfg = _cfg(tmp_path)
+    conn = connect_rw(cfg.db_path)
+    with write_tx(conn):
+        conn.execute(
+            "INSERT INTO job_runs (job_name, status, started_at, finished_at, summary) "
+            "VALUES ('sync-fund-costs', 'ok', '2026-12-20', '2026-12-20', "
+            "'{\"data_date\": \"2026-12-20\"}')"
+        )
+        conn.execute(
+            "INSERT INTO fund_expense_ratios (scheme_code, fetched_at) VALUES ('1', '2026-12-20')"
+        )
+    conn.close()
+
+    assert _sync_all_with_fund_costs(cfg)[1] is True
+    conn = connect_rw(cfg.db_path)
+    with write_tx(conn):
+        conn.execute("UPDATE fund_expense_ratios SET exit_load_withheld = 0")
+    conn.close()
+    assert _sync_all_with_fund_costs(cfg)[1] is False
+
+
+def test_expense_ratios_are_not_downloaded_while_sample_data_is_showing(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path)
+    write_active_mode(cfg, "sample")
+
+    res, called = _sync_all_with_fund_costs(cfg)
+    assert called is False
+    assert "sync_fund_costs" not in res.summary
+
+    with patch("chavanni.core.jobs.sync_fund_costs") as costs:
+        with pytest.raises(RuntimeError, match="while sample data is showing"):
+            run_job(cfg, "sync-fund-costs")
+    assert costs.called is False
+    conn = connect_rw(cfg.db_path)
+    # No run is recorded, so this week's download is still due and an earlier failure still shows.
+    assert latest_feed_run(conn, "sync-fund-costs").status is None
+    conn.close()

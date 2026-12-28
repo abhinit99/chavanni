@@ -1,7 +1,8 @@
 import { ChevronDown, ChevronRight, Download, FileText, RefreshCw } from "../ui/icons";
 import React, { useCallback, useState } from "react";
 import type { components } from "../../api/schema";
-import { apiJson, dataModeHeaders } from "../../lib/api";
+import { apiFetch, apiJson, dataModeHeaders } from "../../lib/api";
+import { downloadBlob, filenameFromDisposition } from "../../lib/download";
 import { Button, Card } from "../ui";
 
 type DiagnosticsResponse = components["schemas"]["DiagnosticsResponse"];
@@ -41,7 +42,7 @@ export const DiagnosticsCard: React.FC = () => {
     setDownloading(true);
     setError(null);
     try {
-      const res = await fetch("/api/settings/diagnostics/download?lines=1000", {
+      const res = await apiFetch("/api/settings/diagnostics/download?lines=1000", {
         method: "GET",
         headers: { ...dataModeHeaders() },
       });
@@ -56,17 +57,11 @@ export const DiagnosticsCard: React.FC = () => {
         throw new Error(detail);
       }
       const blob = await res.blob();
-      const filename =
-        res.headers.get("Content-Disposition")?.match(/filename="([^"]+)"/)?.[1] ||
-        "chavanni-diagnostics.txt";
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
+      const filename = filenameFromDisposition(
+        res.headers.get("Content-Disposition"),
+        "chavanni-diagnostics.txt"
+      );
+      downloadBlob(blob, filename);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not download diagnostics");
     } finally {
@@ -168,6 +163,19 @@ export const DiagnosticsCard: React.FC = () => {
               {data.total_available === 1 ? "" : "s"}
               {data.truncated ? " (download diagnostics for up to 1,000 lines)" : ""}.
             </div>
+          )}
+
+          {data?.scheduler_lines && data.scheduler_lines.length > 0 && (
+            <>
+              <h3 className="text-sm font-semibold">Scheduler</h3>
+              <pre
+                tabIndex={0}
+                aria-label="Recent scheduler logs"
+                className="max-h-[300px] overflow-auto rounded-box border border-rule bg-surface-sunken p-3 font-mono-code text-xs leading-relaxed text-ink whitespace-pre-wrap break-words"
+              >
+                {data.scheduler_lines.join("\n")}
+              </pre>
+            </>
           )}
         </div>
       )}

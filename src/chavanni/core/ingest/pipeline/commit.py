@@ -19,12 +19,15 @@ from chavanni.core.db.connect import write_tx
 from chavanni.core.ingest.accounts import (
     PAN_RE,
     clean_account_overrides,
+    names_no_account,
     preferred_institution,
     resolve_account,
     validate_linked_account_pans,
 )
 from chavanni.core.ingest.conflicts import (
+    active_change_partners,
     active_ledger_fingerprint,
+    active_ledger_row,
     incoming_fingerprint,
     parsed_event_partners,
 )
@@ -127,7 +130,6 @@ def _upsert_account(
     source_kind: str | None = None,
     *,
     preview: bool = False,
-    account_warnings: list[str] | None = None,
     allow_conflict: bool = False,
     file_isins: object = None,
     inst_kind: str | None = None,
@@ -138,7 +140,6 @@ def _upsert_account(
         confirmed_pan,
         source_kind=source_kind,
         preview=preview,
-        account_warnings=account_warnings,
         allow_conflict=allow_conflict,
         file_isins=file_isins,
         inst_kind=inst_kind,
@@ -193,15 +194,56 @@ def _upsert_account(
 
 
 def _upsert_instrument(
-    conn: sqlite3.Connection, inst: ParsedInstrument, fd_account_id: int | None = None,
+    conn: sqlite3.Connection,
+    inst: ParsedInstrument,
+    fd_account_id: int | None = None,
+    *,
+    pinned_id: int | None = None,
+    populated_isins: dict[int, str] | None = None,
+    populated_tickers: dict[int, str] | None = None,
 ) -> int:
     wanted_kind = kind_for_isin(inst.kind, inst.isin)
     if wanted_kind != inst.kind:
         inst = replace(inst, kind=wanted_kind)
-    row = _find_existing_instrument(conn, inst, fd_account_id)
+    row = _find_existing_instrument(conn, inst, fd_account_id, pinned_id=pinned_id)
     if inst.fd_account_key is not None and row is None:
         return create_deposit(conn, inst.name, deposit_terms(inst.metadata))
     if row is not None:
+        if inst.isin and not str(row["isin"] or "").strip():
+            # An incoming ISIN confirmed for an existing ISIN-less holding saves the ISIN and
+            # records it on the commit so undo can clear it if no other import supports it (#327).
+            # Exception: during undo replay onto a dead row whose ISIN was released to another
+            # currency (`metadata.released_isin`), leave the live other-currency instrument's ISIN
+            # untouched so historical imports can still be undone cleanly (#330).
+            clean_in = inst.isin.strip().upper()
+            released_match = False
+            if pinned_id is not None and row["metadata"]:
+                try:
+                    row_meta = json.loads(str(row["metadata"]))
+                except (TypeError, ValueError):
+                    row_meta = {}
+                if (
+                    isinstance(row_meta, dict)
+                    and str(row_meta.get("released_isin") or "").strip().upper() == clean_in
+                ):
+                    released_match = True
+            if not released_match:
+                from chavanni.core.ingest.pipeline.common import (
+                    check_or_release_isin_currency_conflict,
+                )
+
+                check_or_release_isin_currency_conflict(conn, clean_in, inst.currency, release=True)
+                conflict = conn.execute(
+                    "SELECT id FROM instruments WHERE upper(trim(coalesce(isin, ''))) = ? AND id != ?",
+                    (clean_in, int(row["id"])),
+                ).fetchone()
+                if conflict is None:
+                    conn.execute(
+                        "UPDATE instruments SET isin = ? WHERE id = ?",
+                        (clean_in, int(row["id"])),
+                    )
+                    if populated_isins is not None:
+                        populated_isins[int(row["id"])] = clean_in
         stored_kind = str(row["kind"] or "")
         corrected = kind_for_isin(stored_kind, inst.isin or row["isin"])
         if corrected != stored_kind:
@@ -209,6 +251,23 @@ def _upsert_instrument(
                 "UPDATE instruments SET kind = ? WHERE id = ?",
                 (corrected, int(row["id"])),
             )
+        # Backfill ticker ONLY on an explicitly confirmed link from a tickered non-INR share onto
+        # a tickerless, ISIN-less non-INR row (e.g. BenefitHistory linked to an earlier Cash row),
+        # and record it so undo restores ticker=NULL cleanly.
+        if (
+            pinned_id is not None
+            and inst.ticker
+            and not str(row["ticker"] or "").strip()
+            and not str(row["isin"] or "").strip()
+            and str(row["currency"] or "INR").strip().upper() != "INR"
+        ):
+            clean_ticker = inst.ticker.strip()
+            conn.execute(
+                "UPDATE instruments SET ticker = ? WHERE id = ?",
+                (clean_ticker, int(row["id"])),
+            )
+            if populated_tickers is not None:
+                populated_tickers[int(row["id"])] = clean_ticker
         better_name = fuller_name(
             inst.kind, row["name"], inst.name, (row["ticker"], inst.ticker, row["isin"], inst.isin)
         )
@@ -248,6 +307,10 @@ def _upsert_instrument(
                     f"'{existing.asset_class or 'unknown'}'; the import's manager/class does not match."
                 )
         return int(row["id"])
+    if inst.isin:
+        from chavanni.core.ingest.pipeline.common import check_or_release_isin_currency_conflict
+
+        check_or_release_isin_currency_conflict(conn, inst.isin, inst.currency, release=True)
     cur = conn.execute(
         """
         INSERT INTO instruments (
@@ -306,7 +369,33 @@ def _append_import_event(
     values: dict[str, object],
     now: str,
     origin: str | None,
+    *,
+    inst_meta_cache: dict[int, tuple[str, str]] | None = None,
 ) -> int:
+    from chavanni.core.ledger.models import validate_event_currency_and_detail
+
+    cached_meta = inst_meta_cache.get(instrument_id) if inst_meta_cache is not None else None
+    if cached_meta is None:
+        inst_row = conn.execute(
+            "SELECT kind, currency FROM instruments WHERE id = ?",
+            (instrument_id,),
+        ).fetchone()
+        if inst_row is None:
+            raise IngestionError(f"Instrument {instrument_id} does not exist.")
+        cached_meta = (str(inst_row["kind"] or ""), str(inst_row["currency"] or "INR"))
+        if inst_meta_cache is not None:
+            inst_meta_cache[instrument_id] = cached_meta
+    inst_kind, inst_ccy = cached_meta
+    try:
+        clean_currency = validate_event_currency_and_detail(
+            event_currency=str(values.get("currency") or "INR"),
+            instrument_currency=inst_ccy,
+            instrument_kind=inst_kind,
+            detail=values.get("detail") if isinstance(values.get("detail"), Mapping) else None,
+        )
+    except ValueError as exc:
+        raise IngestionError(str(exc)) from exc
+    values = {**values, "currency": clean_currency}
     while conn.execute(
         """
         SELECT 1 FROM ledger_events
@@ -399,7 +488,6 @@ def prepare_commit(
     preview: ImportPreview,
     *,
     pan_confirmations: Mapping[str, str] | None = None,
-    include_conflicts: bool = False,
     conflict_resolutions: Mapping[int, str] | None = None,
     depository_answers: Mapping[str, str] | None = None,
     account_overrides: Mapping[str, int] | None = None,
@@ -465,7 +553,153 @@ def prepare_commit(
                 f"Invalid PAN format '{mask_pan(pan_val)}' for {acc_k}. "
                 "Enter a valid PAN, for example ABCDE1234F."
             )
+    if names_no_account(preview.source_kind):
+        # Without the previewed PAN the file would go to whoever holds the made-up account.
+        for u in preview.unconfirmed_accounts:
+            linked = u.account_key in overrides or u.account_key in preview.account_pins
+            # An unanswered question was previewed against the account's present owner.
+            shown = u.confirmed_pan or (u.existing_pan if u.owner_choice_required else None)
+            if linked or not shown:
+                continue
+            if confirmations.setdefault(u.account_key, shown) != shown:
+                raise PreviewOutdatedError(
+                    "This file was previewed for another person. Preview the file again."
+                )
     return resolutions, group_answers, overrides, confirmations
+
+
+def validate_commit_gates(
+    conn: sqlite3.Connection,
+    preview: ImportPreview,
+    *,
+    instrument_answers: Mapping[str, str] | None = None,
+    confirm_foreign_isin_rupees: bool = False,
+    pan_confirmations: Mapping[str, str] | None = None,
+    account_overrides: Mapping[str, int] | None = None,
+) -> dict[str, int]:
+    """Shared commit gate for instrument match answers and foreign-ISIN rupee confirmation (#327).
+
+    Used by both `commit_import` and `approve_review_item`. Any `use_existing:<id>` answer must
+    already have been previewed (present in `preview.instrument_pins`), otherwise duplicates and
+    conflicts wouldn't have been checked against that existing holding and `PreviewOutdatedError`
+    is raised.
+    """
+    preview_pins = dict(preview.instrument_pins or {})
+    pins = dict(preview_pins)
+    answered_different: set[str] = set()
+    question_keys = {q.instrument_key for q in preview.instrument_questions}
+    for raw_k, raw_ans in (instrument_answers or {}).items():
+        key = str(raw_k)
+        ans = str(raw_ans or "").strip()
+        if ans == "different_share":
+            if key in preview_pins:
+                raise PreviewOutdatedError(
+                    "An instrument choice changed since the preview. Preview the file again so "
+                    "duplicates and conflicts are checked."
+                )
+            answered_different.add(key)
+        elif ans.startswith("use_existing:"):
+            try:
+                target_id = int(ans.split(":", 1)[1])
+            except ValueError as exc:
+                raise IngestionError(f"Invalid instrument answer '{raw_ans}' for {key}.") from exc
+            if target_id < 1 or target_id > (1 << 63) - 1:
+                raise IngestionError(f"Invalid instrument id in answer '{raw_ans}' for {key}.")
+            exists = conn.execute("SELECT id FROM instruments WHERE id = ?", (target_id,)).fetchone()
+            if exists is None:
+                raise IngestionError(f"Chosen instrument #{target_id} no longer exists.")
+            if preview_pins.get(key) != target_id:
+                raise PreviewOutdatedError(
+                    "An instrument match was chosen after the preview. Preview the file again with "
+                    "that choice so duplicates and conflicts are checked."
+                )
+            pins[key] = target_id
+        else:
+            raise IngestionError(f"Unsupported instrument answer '{raw_ans}' for {key}.")
+
+    missing: list[str] = []
+    from chavanni.core.ingest.pipeline.common import usd_equity_candidates_for_owner
+
+    # Resolve the owner PAN for each account in the preview so Cash company-name candidate checks
+    # never leak another household member's USD holdings.
+    resolved_pan_by_acc: dict[str, str | None] = {}
+    clean_confs = {
+        str(k): str(v).strip().upper()
+        for k, v in (pan_confirmations or {}).items()
+        if str(v).strip()
+    }
+    clean_ov = {str(k): int(v) for k, v in (account_overrides or {}).items()}
+    for u in preview.unconfirmed_accounts:
+        pan_val = clean_confs.get(u.account_key)
+        if not pan_val and u.account_key in clean_ov:
+            arow = conn.execute(
+                "SELECT owner_pan FROM accounts WHERE id = ?", (clean_ov[u.account_key],)
+            ).fetchone()
+            if arow and arow["owner_pan"]:
+                pan_val = str(arow["owner_pan"]).strip().upper()
+        if not pan_val:
+            pan_val = (
+                str(u.confirmed_pan or u.existing_pan or u.detected_pan or "").strip().upper()
+                or None
+            )
+        resolved_pan_by_acc[u.account_key] = pan_val
+
+    owner_pan_by_inst: dict[str, str | None] = {}
+    for d in preview.diff_events:
+        if d.instrument_key not in owner_pan_by_inst:
+            owner_pan_by_inst[d.instrument_key] = resolved_pan_by_acc.get(d.account_key)
+    for snap in preview.snapshots:
+        if snap.instrument_key not in owner_pan_by_inst:
+            owner_pan_by_inst[snap.instrument_key] = resolved_pan_by_acc.get(snap.account_key)
+
+    for q in preview.instrument_questions:
+        if q.instrument_key in answered_different:
+            continue
+        if q.instrument_key in pins and (
+            not instrument_answers or q.instrument_key in instrument_answers
+        ):
+            continue
+        if q.instrument_key in preview_pins and q.instrument_key not in answered_different:
+            continue
+        q_owner_pan = owner_pan_by_inst.get(q.instrument_key)
+        if q.question_kind == "company_name_needs_holding":
+            if usd_equity_candidates_for_owner(
+                conn, owner_pan=q_owner_pan, company_name=q.incoming_name
+            ):
+                raise PreviewOutdatedError(
+                    f"A USD holding is now in the ledger for '{q.incoming_name}'. "
+                    "Preview this file again to link it."
+                )
+            missing.append(
+                f"Import BenefitHistory.xlsx first so '{q.incoming_name}' can link to its USD "
+                "holding, or choose 'Save as a separate share'."
+            )
+            continue
+        if q.question_kind == "company_name_matches_foreign_share" and not q.blocking:
+            now_cands = usd_equity_candidates_for_owner(
+                conn, owner_pan=q_owner_pan, company_name=q.incoming_name
+            )
+            prev_ids = {c.instrument_id for c in q.candidates}
+            if any(c.instrument_id not in prev_ids for c in now_cands):
+                raise PreviewOutdatedError(
+                    f"A new USD holding was added for '{q.incoming_name}'. "
+                    "Preview this file again to link it."
+                )
+        missing.append(q.prompt)
+
+    for key in list(preview_pins):
+        if key in question_keys and instrument_answers and key not in instrument_answers:
+            raise PreviewOutdatedError(
+                "An instrument choice changed since the preview. Preview the file again."
+            )
+
+    if preview.foreign_isin_rupee_confirmation_needed and not confirm_foreign_isin_rupees:
+        missing.append(
+            "Confirm that amounts for non-Indian ISIN holding(s) will be read as rupees (₹)."
+        )
+    if missing:
+        raise CommitBlockedError([redact_text_keep_example(m) for m in missing])
+    return pins
 
 
 def commit_import(
@@ -479,6 +713,8 @@ def commit_import(
     conflict_resolutions: Mapping[int, str] | None = None,
     depository_answers: Mapping[str, str] | None = None,
     account_overrides: Mapping[str, int] | None = None,
+    instrument_answers: Mapping[str, str] | None = None,
+    confirm_foreign_isin_rupees: bool = False,
     force_reparse: bool = False,
     extra_summary: Mapping[str, object] | None = None,
 ) -> ImportResult:
@@ -500,10 +736,17 @@ def commit_import(
         conn,
         preview,
         pan_confirmations=pan_confirmations,
-        include_conflicts=include_conflicts,
         conflict_resolutions=conflict_resolutions,
         depository_answers=depository_answers,
         account_overrides=account_overrides,
+    )
+    inst_pins = validate_commit_gates(
+        conn,
+        preview,
+        instrument_answers=instrument_answers,
+        confirm_foreign_isin_rupees=confirm_foreign_isin_rupees,
+        pan_confirmations=confirmations,
+        account_overrides=overrides,
     )
 
     # Imported here because the review queue itself imports this module.
@@ -520,6 +763,7 @@ def commit_import(
             resolutions=resolutions,
             group_answers=group_answers,
             account_overrides=overrides,
+            instrument_pins=inst_pins or None,
             force_reparse=force_reparse,
             extra_summary=extra_summary,
         )
@@ -543,6 +787,7 @@ def _import_transaction(
     group_answers: Mapping[str, str],
     account_overrides: Mapping[str, int],
     account_pins: Mapping[str, int] | None = None,
+    instrument_pins: Mapping[str, int] | None = None,
     force_reparse: bool,
     dry_run: bool = False,
     dry_run_answer: str | None = None,
@@ -616,7 +861,7 @@ def _import_transaction(
     pins = preview.account_pins if account_pins is None else account_pins
 
     existing_imp = conn.execute(
-        "SELECT id, status, summary FROM import_files WHERE sha256 = ? AND parser_version = ?",
+        "SELECT id, status, summary, imported_at FROM import_files WHERE sha256 = ? AND parser_version = ?",
         (preview.file_sha256, preview.parser_version),
     ).fetchone()
     if existing_imp is not None and existing_imp["status"] == "committed" and not force_reparse:
@@ -645,6 +890,9 @@ def _import_transaction(
         "warnings": preview.warnings,
         "ledger_id_floor": _ledger_id_floor(existing_imp, ledger_end),
     }
+    if rows_not_added := preview.source_facts.get("rows_not_added"):
+        # Kept apart from the warnings, which also hold advice that goes out of date.
+        summary["rows_not_added"] = rows_not_added
     if preview.transcribed_by_agent:
         summary["transcribed_by_agent"] = True
     if extra_summary:
@@ -652,6 +900,11 @@ def _import_transaction(
 
     if existing_imp is not None:
         import_file_id = int(existing_imp["id"])
+        # The same file can't have been downloaded later than this, however often it is read.
+        summary["first_imported_at"] = (
+            json.loads(existing_imp["summary"] or "{}").get("first_imported_at")
+            or existing_imp["imported_at"]
+        )
         conn.execute(
             "UPDATE import_files SET filename = ?, status = 'committed', imported_at = ?, summary = ? WHERE id = ?",
             (preview.filename, now, json.dumps(summary), import_file_id),
@@ -806,6 +1059,8 @@ def _import_transaction(
         )
 
     instrument_ids: dict[str, int] = {}
+    populated_isins: dict[int, str] = {}
+    populated_tickers: dict[int, str] = {}
     new_fd_ids: dict[tuple[int, str, str], tuple[int, str | None]] = {}
     problem_inst_keys = {
         d.instrument_key for d in preview.diff_events if d.status == "problem"
@@ -834,7 +1089,15 @@ def _import_transaction(
             new_fd_ids[identity] = (iid, terms.get("dedup_basis"))
             instrument_ids[inst_key] = iid
         else:
-            instrument_ids[inst_key] = _upsert_instrument(conn, inst, fd_account_id)
+            effective_inst_pins = instrument_pins if instrument_pins is not None else preview.instrument_pins
+            instrument_ids[inst_key] = _upsert_instrument(
+                conn,
+                inst,
+                fd_account_id,
+                pinned_id=effective_inst_pins.get(inst_key) if effective_inst_pins else None,
+                populated_isins=populated_isins,
+                populated_tickers=populated_tickers,
+            )
 
     active_count_cache: dict[tuple[str, int, str], int] = {}
     # Kept up to date with the rows written below.
@@ -852,7 +1115,7 @@ def _import_transaction(
             )
         return active_count_cache[ckey]
 
-    def _check_duplicate_is_held(diff: DiffEvent, acc_id: int, inst_id: int) -> None:
+    def _check_duplicate_is_held(diff: DiffEvent, acc_id: int) -> None:
         """Refuse a commit whose preview called a row a duplicate of a row that is gone now.
 
         When an equal row is still there (the PAN correction merged two blocks of the file into
@@ -884,9 +1147,7 @@ def _import_transaction(
         for diff in preview.diff_events:
             if diff.held_duplicate:
                 ev = diff.event
-                _check_duplicate_is_held(
-                    diff, account_ids[ev.account_key], instrument_ids[ev.instrument_key]
-                )
+                _check_duplicate_is_held(diff, account_ids[ev.account_key])
         _check_new_rows_are_still_new(conn, preview, account_ids, account_pans, instrument_ids)
 
     incoming_rows: list[IncomingRow] = []
@@ -895,40 +1156,6 @@ def _import_transaction(
         for diff in preview.diff_events
         if diff.status == "conflict"
     }
-
-    def _active_partner_id(event_id: int) -> int | None:
-        row = conn.execute(
-            "SELECT detail FROM ledger_events WHERE id = ? AND event_type != 'REVERSAL' "
-            "AND NOT EXISTS (SELECT 1 FROM ledger_events rev WHERE rev.event_type = 'REVERSAL' "
-            "AND rev.related_event_id = ledger_events.id)",
-            (event_id,),
-        ).fetchone()
-        if row is None:
-            return None
-        try:
-            detail = json.loads(str(row["detail"] or "{}"))
-        except (TypeError, ValueError):
-            return None
-        if not isinstance(detail, dict) or not detail.get("nps_scheme_change"):
-            return None
-        cid = str(detail.get("change_id") or "").strip()
-        if not cid:
-            return None
-        partners = conn.execute(
-            """
-            SELECT id FROM ledger_events
-            WHERE id != ? AND event_type != 'REVERSAL'
-              AND NOT EXISTS (
-                  SELECT 1 FROM ledger_events rev
-                  WHERE rev.event_type = 'REVERSAL' AND rev.related_event_id = ledger_events.id
-              )
-              AND json_extract(detail, '$.nps_scheme_change') = 1
-              AND json_extract(detail, '$.change_id') = ?
-            ORDER BY id
-            """,
-            (event_id, cid),
-        ).fetchall()
-        return int(partners[0]["id"]) if len(partners) == 1 else None
 
     event_partners = parsed_event_partners([d.event for d in preview.diff_events])
     diff_by_event = {id(d.event): d for d in preview.diff_events}
@@ -951,8 +1178,30 @@ def _import_transaction(
                 out.append(int(eid))
         return out
 
-    # Equal scheme-change out rows on one day all clash with the first old out row. Match each
-    # replacement to the old row whose scheme-change partner is the one its own partner replaces.
+    def _partner_candidates(diff: DiffEvent) -> set[int]:
+        if conflict_actions.get(diff.row_index) == "replace_existing":
+            return set(_replace_candidates(diff))
+        if diff.held_event_id is not None:
+            return {int(diff.held_event_id)}
+        if diff.conflicting_event_id is not None:
+            return {int(diff.conflicting_event_id)}
+        return set()
+
+    def _same_change(event_id: int, candidates: list[set[int]]) -> bool:
+        row = active_ledger_row(conn, event_id)
+        if row is None or not candidates:
+            return False
+        partners = {int(p["id"]) for p in active_change_partners(conn, row)}
+        # Each scheme occurs once. Each partner must identify a distinct stored row.
+        hits = [partners & choices for choices in candidates]
+        return (
+            len(partners) == len(hits)
+            and all(len(hit) == 1 for hit in hits)
+            and partners == set().union(*hits)
+        )
+
+    # Equal rows on one day can clash with the same old row. Prefer the change whose
+    # other rows are the ones their counterparts replace or keep.
     replace_targets: dict[int, int] = {}
     used_targets: set[int] = set()
     for diff in preview.diff_events:
@@ -969,19 +1218,18 @@ def _import_transaction(
             continue
         target = int(diff.conflicting_event_id) if diff.conflicting_event_id in candidates else candidates[0]
         if len(candidates) > 1:
-            partner_ev = event_partners.get(id(diff.event))
-            partner_diff = diff_by_event.get(id(partner_ev)) if partner_ev is not None else None
-            partner_candidates: set[int] = set()
-            if partner_diff is not None:
-                if conflict_actions.get(partner_diff.row_index) == "replace_existing":
-                    partner_candidates = set(_replace_candidates(partner_diff))
-                elif partner_diff.held_event_id is not None:
-                    partner_candidates = {int(partner_diff.held_event_id)}
-                elif partner_diff.conflicting_event_id is not None:
-                    partner_candidates = {int(partner_diff.conflicting_event_id)}
-            matched = [
-                cid for cid in candidates if _active_partner_id(cid) in partner_candidates
+            partners = [diff_by_event[id(p)] for p in event_partners.get(id(diff.event), ())]
+            # A "new" debit may be an old debit with a corrected date. Ignoring it
+            # could make a smaller, unrelated change look like the only exact match.
+            if diff.event.event_type == "TRANSFER_IN" and any(p.status == "new" for p in partners):
+                raise IngestionError(
+                    "More than one NPS scheme change could match this credit. "
+                    "Delete the change you want to correct and import it again. Nothing was saved."
+                )
+            partner_candidates = [
+                _partner_candidates(partner) for partner in partners if partner.status != "new"
             ]
+            matched = [cid for cid in candidates if _same_change(cid, partner_candidates)]
             free = [cid for cid in candidates if cid not in used_targets]
             if matched:
                 target = next((cid for cid in matched if cid not in used_targets), matched[0])
@@ -1055,6 +1303,68 @@ def _import_transaction(
                 instrument_kind=preview.instruments[ev.instrument_key].kind,
             )
         )
+
+    # Re-validate cross-file RSU integrity inside the commit transaction after owner PANs and
+    # instruments are resolved, so concurrent previews or commit-time PAN picks cannot slip past.
+    # Iterates `preview.diff_events` directly (not `incoming_rows`, which filters by BROKER_EVENT_TYPES
+    # and excludes RSU_VEST).
+    if not force_reparse and not dry_run:
+        from chavanni.core.rsu import (
+            rsu_linked_vest_key,
+            rsu_vest_key,
+            validate_rsu_cross_file_event,
+        )
+
+        excl_rsu_ids = set(replaced_ids)
+        for diff in preview.diff_events:
+            ev = diff.event
+            if ev.event_type == "SELL":
+                if not rsu_linked_vest_key(ev.detail):
+                    continue
+            elif ev.event_type == "RSU_VEST":
+                if not rsu_vest_key(ev.detail):
+                    continue
+            else:
+                continue
+            if diff.status == "problem":
+                continue
+            if diff.status == "duplicate" and not _duplicate_row_is_now_new(diff):
+                continue
+            if diff.status == "conflict":
+                action = conflict_actions.get(diff.row_index, resolutions.get(diff.row_index))
+                if action == "skip":
+                    continue
+            else:
+                action = None
+            acc_id = account_ids.get(ev.account_key)
+            inst_id_chk = instrument_ids.get(ev.instrument_key)
+            if acc_id is None or inst_id_chk is None:
+                continue
+            if action != "keep_both":
+                held = _occurrences_held(acc_id, ev)
+                if replaced_ids and ev.occurrence_index < held:
+                    held -= sum(
+                        r["id"] in replaced_ids
+                        for r in _active_events_for_dedup(
+                            conn, preview.source_kind, acc_id, ev.dedup_key,
+                        )
+                    )
+                if ev.occurrence_index < held:
+                    continue
+            try:
+                validate_rsu_cross_file_event(
+                    conn,
+                    instrument_id=int(inst_id_chk),
+                    owner_pan=account_pans.get(ev.account_key),
+                    event_type=ev.event_type,
+                    trade_date=ev.trade_date,
+                    detail=ev.detail,
+                    exclude_event_ids=excl_rsu_ids,
+                )
+            except ValueError as exc:
+                if preview.source_kind in ("etrade_gl", "etrade_benefit_history"):
+                    raise PreviewOutdatedError(str(exc)) from exc
+                raise IngestionError(str(exc)) from exc
 
     instrument_id_list = sorted(
         {int(row.instrument_id) for row in incoming_rows if row.instrument_id is not None}
@@ -1252,9 +1562,9 @@ def _import_transaction(
 
     inserted_event_ids: dict[int, int] = {}
     replaced_here: set[int] = set()
+    inst_meta_cache: dict[int, tuple[str, str]] = {}
     for diff in preview.diff_events:
         if diff.status == "problem":
-            skipped_dups += 1
             continue
         if diff.status == "duplicate" and not _duplicate_row_is_now_new(diff):
             continue
@@ -1371,6 +1681,7 @@ def _import_transaction(
             conn, import_file_id, preview.source_kind, acc_id, inst_id,
             ev.dedup_key, ev.occurrence_index, _import_event_values(ev, detail), now,
             origin_of(diff.row_index) if origin_of is not None else None,
+            inst_meta_cache=inst_meta_cache,
         )
         inserted_event_ids[diff.row_index] = eid
         active_count_cache[ckey] = held + 1
@@ -1528,6 +1839,8 @@ def _import_transaction(
                 if expected_by_current[gkey].question_kind is not None
             },
             force_reparse=force_reparse,
+            populated_isins=populated_isins,
+            populated_tickers=populated_tickers,
         )
         is_recipe_import = preview.recipe is not None or (
             isinstance(preview.column_mapping, dict)
@@ -1578,7 +1891,7 @@ def _validate_committed_nps(
         SELECT le.id, le.event_type, le.quantity, le.price, le.amount, le.fees,
                le.trade_date, le.detail, le.account_id, le.instrument_id,
                i.kind AS instrument_kind, i.metadata AS instrument_metadata,
-               a.kind AS account_kind, a.owner_pan
+               a.kind AS account_kind, a.owner_pan, a.external_id AS pran
         FROM ledger_events le
         JOIN accounts a ON a.id = le.account_id
         JOIN instruments i ON i.id = le.instrument_id
@@ -1651,6 +1964,7 @@ def _validate_committed_nps(
                 "account_id": r["account_id"],
                 "instrument_id": r["instrument_id"],
                 "owner_pan": r["owner_pan"],
+                "pran": r["pran"],
                 "tier": tier,
                 "kind": "nps"
                 if (r["instrument_kind"] == "nps" or r["account_kind"] == "nps")
@@ -1663,10 +1977,8 @@ def _validate_committed_nps(
         message = str(exc)
         if "scheme change" in message.lower():
             message += (
-                " Both rows of every NPS scheme change must stay whole together: to keep the "
-                "existing change choose skip for the conflicting row, or to replace it choose "
-                "replace for both of its rows (or delete the existing change and import both rows "
-                "together)."
+                " Keep the whole change together. Skip the conflicting rows or replace all "
+                "rows of the change (both rows for a pair)."
             )
         raise IngestionError(f"Import refused: {message} Nothing was saved.") from exc
 
@@ -1739,7 +2051,7 @@ def _store_skipped_conflict_decisions(
         ev = diff.event
         kind, institution, external_id = account_identities[ev.account_key]
         pan = account_pans.get(ev.account_key) or ""
-        incoming_fp = incoming_fingerprint(ev, partner=event_partners.get(id(ev)))
+        incoming_fp = incoming_fingerprint(ev, partners=event_partners.get(id(ev), ()))
         action = conflict_actions.get(diff.row_index, "skip")
         if action == "skip":
             if diff.conflicting_event_id is not None:
@@ -1816,6 +2128,8 @@ def _store_commit(
     account_overrides: Mapping[str, int],
     answers: Mapping[str, str],
     force_reparse: bool,
+    populated_isins: Mapping[int, str] | None = None,
+    populated_tickers: Mapping[int, str] | None = None,
 ) -> None:
     """Save the parsed statement and every choice needed to commit it again (`import_commits`).
 
@@ -1892,6 +2206,7 @@ def _store_commit(
             preview.snapshots,
             transcribed_by_agent=preview.transcribed_by_agent,
             cancelled=preview.cancelled,
+            source_facts=preview.source_facts,
         ),
         "mapping": preview.column_mapping,
         "account_ids": dict(account_ids),
@@ -1909,6 +2224,21 @@ def _store_commit(
         "held": held,
         "ignored": list_ignored_instruments(conn),
         "force_reparse": force_reparse,
+        "populated_isins": {str(iid): isin for iid, isin in (populated_isins or {}).items()},
+        **(
+            {"populated_tickers": {str(iid): t for iid, t in populated_tickers.items()}}
+            if populated_tickers
+            else {}
+        ),
+        **(
+            {
+                "skipped_problems": sorted(
+                    d.row_index for d in preview.diff_events if d.status == "problem"
+                )
+            }
+            if any(d.status == "problem" for d in preview.diff_events)
+            else {}
+        ),
     }
     assert seq == next_seq(conn, "import_commits")
     instruments = json.dumps(sorted(set(instrument_ids.values())))

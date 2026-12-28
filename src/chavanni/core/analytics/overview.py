@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
@@ -16,9 +17,11 @@ from chavanni.core.analytics.returns import (
     INFLOW_TYPES,
     OUTFLOW_TYPES,
     day_change_summary,
+    dividend_cash_received,
     family_gift_match,
     gift_cashflow_outside,
     internal_return_event_ids,
+    merge_twr_period_exclusions,
     own_moves_with_uncounted_money,
     portfolio_totals,
     returns_left_out,
@@ -35,6 +38,7 @@ from chavanni.core.ledger.engine import (
     has_scope_events,
     replay_lots,
     scheme_class_on,
+    statement_balance_adds_nothing,
 )
 from chavanni.core.ledger.models import (
     HUNDRED,
@@ -53,12 +57,14 @@ from chavanni.core.ledger.quality import (
     RETURN_LEFT_OUT_LABELS,
     TWR_LEFT_OUT_REASONS,
     UNITS_MISMATCH,
+    UNRECORDED_US_SPLIT,
     figure_quality,
     holding_quality,
     mismatch_reasons,
     provenance_dates,
     reasons_except,
     returns_quality,
+    split_date_left_out_note,
 )
 from chavanni.core.log_redaction import redact_text
 from chavanni.core.pans import pan_ids
@@ -91,6 +97,7 @@ class AllocationRowData:
     cost_unknown_count: int
     cost_unknown_value: str | None
     unpriced_count: int
+    rate_missing_count: int
     quality: Any
 
 
@@ -167,6 +174,7 @@ class OverviewData:
     market_cap_mix: list[BreakdownSliceData]
     market_cap_eligible_count: int
     market_cap_unpriced_count: int
+    market_cap_rate_missing_count: int
     sector_mix: list[BreakdownSliceData]
     top_holdings: list[OverviewHoldingData]
     top_gainers: list[OverviewHoldingData]
@@ -176,17 +184,19 @@ class OverviewData:
     cost_unknown_value: str | None
     fd_snapshot_value: str | None
     unpriced_count: int
+    rate_missing_count: int
     xirr_excluded_count: int
     pending_bonus_note: str | None
     twr_excluded_count: int
     returns_left_out: list[tuple[str, str, int, bool]]
+    # (instrument id, name) of shares this period's TWR leaves out until a split date is checked.
+    twr_split_date_shares: list[tuple[int, str]]
     net_worth_quality: Any
     day_change_quality: Any
     invested_quality: Any
     gain_quality: Any
     xirr_quality: Any
     twr_quality: Any
-    quality_pan_id: str | None
     price_dates: list[str]
     statement_dates: dict[str, Any]
     import_dates: dict[str, Any]
@@ -200,21 +210,8 @@ def _s(v: Decimal | None, places: int = 2) -> str | None:
         return f"{v:.4f}"
     if places == 1:
         return f"{v:.1f}"
+    # Money on every screen uses the same paisa rounding as tax and holdings.
     return f"{to_paisa(v):.2f}"
-
-
-def _pan_id_for(ledger: Ledger, pan: str | None) -> str | None:
-    if not pan:
-        return None
-    info = ledger.pans.get(pan)
-    return info.pan_id if info and info.pan_id else None
-
-
-def _owner_pan_id(ledger: Ledger, owner_pans) -> str | None:
-    pans = [p for p in (owner_pans or ()) if p]
-    if len(pans) != 1:
-        return None
-    return _pan_id_for(ledger, pans[0])
 
 
 def bucket_label(bucket: str) -> str:
@@ -273,257 +270,17 @@ def _map_overview_holding(h: HoldingSummary, total_market_value: Decimal) -> Ove
     )
 
 
-def compute_overview(
+def freshness_chips(
     ledger: Ledger,
     conn: sqlite3.Connection,
-    cfg: Config,
     *,
-    pan: str | None,
-    bucket: str,
-    period: str,
     today: date,
-    replay: ReplayResult | None = None,
-) -> OverviewData:
-    """Compute every figure the Overview page and API show for one scope and period."""
-    rep = replay if replay is not None else replay_lots(ledger)
-    holdings_list = compute_holdings(ledger, rep, pan=pan or None, bucket=bucket)
+    staleness: Mapping[str, int],
+) -> list[FreshnessChipData]:
+    """How old each kind of statement and price feed is, against the limits in Settings.
 
-    # Invested, gain and XIRR leave out holdings whose cost or purchase date is unknown
-    # (core/ledger/quality.py); net worth still includes their market value.
-    totals = portfolio_totals(ledger, holdings_list, pan=pan or None, bucket=bucket, replay=rep)
-    net_worth_opt = totals.net_worth
-    total_gain = totals.gain
-    total_gain_pct = totals.gain_pct
-    day_summary = day_change_summary(holdings_list)
-    day_change = day_summary.change
-    day_chg_pct = day_summary.change_pct
-
-    start_d = period_start(period.upper(), today)
-    twr_res = twr_and_series(
-        ledger,
-        start_d,
-        today,
-        pan=pan or None,
-        bucket=bucket,
-        max_points=_MAX_CHART_POINTS,
-        replay=rep,
-    )
-    xirr_res = totals.xirr
-
-    staleness = effective_staleness_days(conn, cfg)
-    reconcile_rows_ov = compute_reconcile(ledger, pan=pan or None, bucket=bucket)
-    hq_by_inst = {
-        h.instrument_id: holding_quality(
-            ledger,
-            h,
-            replay=rep,
-            reconcile_rows=reconcile_rows_ov,
-            pan=pan or None,
-            bucket=bucket,
-            pan_id=_pan_id_for(ledger, pan) or _owner_pan_id(ledger, h.owner_pans),
-            staleness_days=staleness,
-        )
-        for h in holdings_list
-    }
-    ov_pid = _pan_id_for(ledger, pan)
-    has_events_ov = has_scope_events(ledger, pan=pan or None, bucket=bucket)
-    scope_mismatches = mismatch_reasons(ledger, reconcile_rows_ov, pan=pan or None)
-    is_empty_ov = not holdings_list and not has_events_ov and not scope_mismatches
-    total_parts = reasons_except(hq_by_inst.values(), {UNITS_MISMATCH}) + scope_mismatches
-    net_quality = figure_quality(
-        "net_worth",
-        total_parts,
-        figure_known=net_worth_opt is not None,
-        empty=is_empty_ov,
-        pan_id=ov_pid,
-    )
-    day_quality = figure_quality(
-        "day_change",
-        total_parts,
-        figure_known=day_change is not None,
-        empty=is_empty_ov,
-        pan_id=ov_pid,
-    )
-    invested_quality = figure_quality(
-        "invested",
-        hq_by_inst.values(),
-        figure_known=totals.invested is not None,
-        empty=is_empty_ov,
-        pan_id=ov_pid,
-    )
-    gain_quality = figure_quality(
-        "unrealized_gain",
-        total_parts,
-        figure_known=total_gain is not None,
-        empty=is_empty_ov,
-        pan_id=ov_pid,
-    )
-    ov_left_out = returns_left_out(ledger, rep, pan=pan or None, bucket=bucket)
-    xirr_quality = returns_quality(
-        ov_left_out,
-        holdings_list,
-        hq_by_inst,
-        ledger=ledger,
-        reconcile_rows=reconcile_rows_ov,
-        pan=pan or None,
-        mode="xirr",
-        figure_known=xirr_res.rate_pct is not None,
-        empty=is_empty_ov,
-        pan_id=ov_pid,
-        has_events=has_events_ov,
-    )
-    twr_quality = returns_quality(
-        ov_left_out,
-        holdings_list,
-        hq_by_inst,
-        ledger=ledger,
-        reconcile_rows=reconcile_rows_ov,
-        pan=pan or None,
-        mode="twr",
-        figure_known=twr_res.twr_pct is not None,
-        empty=is_empty_ov,
-        pan_id=ov_pid,
-        has_events=has_events_ov,
-        old_price_ids=twr_res.old_price_ids,
-    )
-    provenance = provenance_dates(ledger, holdings_list, pan=pan or None)
-
-    scope_label = (
-        f"PAN {redact_text(ledger.pans[pan].label)}" if pan and pan in ledger.pans else "Family"
-    )
-    if bucket != "all":
-        scope_label = f"{scope_label} · {bucket_label(bucket)}"
-
-    if is_empty_ov:
-        lead = f"{scope_label} has no holdings yet."
-    elif net_worth_opt is None:
-        lead = f"{scope_label} has no priced holdings yet. Sync AMFI NAVs or NSE Bhavcopy to value positions."
-    else:
-        twr_txt = (
-            f"{twr_res.twr_pct:.1f}%{' p.a.' if twr_res.annualised else ''}"
-            if twr_res.twr_pct is not None
-            else "—"
-        )
-        xirr_txt = (
-            f"{xirr_res.rate_pct:.1f}%{' p.a.' if xirr_res.annualised else ''}"
-            if xirr_res.rate_pct is not None
-            else "—"
-        )
-        if total_gain_pct is not None:
-            gain_word = "up" if total_gain_pct >= ZERO else "down"
-            cost_txt = f"{gain_word} {abs(total_gain_pct):.1f}% on cost"
-        elif total_gain is not None:
-            cost_txt = f"gain is {format_inr_lead(total_gain)}"
-        elif holdings_list and all(h.balance_only for h in holdings_list):
-            cost_txt = "gain is unavailable for FD snapshots"
-        else:
-            cost_txt = "gain unknown until costs are entered"
-        lead = (
-            f"{scope_label} net worth is {format_inr_lead(net_worth_opt)}, {cost_txt}. "
-            f"TWR · portfolio is {twr_txt}; XIRR · your money is {xirr_txt}"
-        )
-        if not lead.endswith("."):
-            lead += "."
-    if totals.cost_unknown_count:
-        unknown_cost = [
-            h for h in holdings_list if h.market_value is not None and h.cost_basis is None and not h.balance_only
-        ]
-        left_out_unknown = sum(
-            1 for h in unknown_cost if ov_left_out.reasons.get(h.instrument_id)
-        )
-        included_unknown = max(0, len(unknown_cost) - left_out_unknown)
-        if included_unknown == 0:
-            n_unknown = totals.cost_unknown_count
-            lead += (
-                f" {n_unknown} holding{'s' if n_unknown != 1 else ''} with an unknown cost "
-                f"{'are' if n_unknown != 1 else 'is'} left out of invested, gain and XIRR."
-            )
-        elif left_out_unknown == 0:
-            lead += (
-                f" {included_unknown} holding{'s' if included_unknown != 1 else ''} with an "
-                f"unknown cost {'are' if included_unknown != 1 else 'is'} left out of invested "
-                "and gain."
-            )
-        else:
-            lead += (
-                f" {left_out_unknown} holding{'s' if left_out_unknown != 1 else ''} with an "
-                f"unknown cost {'are' if left_out_unknown != 1 else 'is'} left out of invested, "
-                f"gain and XIRR; {included_unknown} more "
-                f"{'are' if included_unknown != 1 else 'is'} left out of invested and gain."
-            )
-    if totals.unpriced_count:
-        n_unpriced = totals.unpriced_count
-        lead += (
-            f" {n_unpriced} holding{'s' if n_unpriced != 1 else ''} with no price "
-            f"{'are' if n_unpriced != 1 else 'is'} left out of invested and gain."
-        )
-    # Holdings whose open lots have a known cost but whose history does not (issue #84 review).
-    # Count what the family/person return actually leaves out, not a holding's own return: a linked
-    # merger's single-fund return is left out, while the portfolio return includes it.
-    portfolio_left = ov_left_out.reasons
-    n_date_only = sum(
-        1
-        for h in holdings_list
-        if h.cost_basis is not None
-        and PURCHASE_DATE_UNKNOWN in portfolio_left.get(h.instrument_id, ())
-    )
-    n_sold_cost = sum(
-        1
-        for h in holdings_list
-        if h.cost_basis is not None
-        and COST_UNKNOWN in portfolio_left.get(h.instrument_id, ())
-        and PURCHASE_DATE_UNKNOWN not in portfolio_left.get(h.instrument_id, ())
-    )
-    if n_date_only > 0:
-        lead += (
-            f" XIRR also leaves out {n_date_only} holding{'s' if n_date_only != 1 else ''} "
-            "with an unknown purchase date."
-        )
-    if n_sold_cost > 0:
-        lead += (
-            f" XIRR also leaves out {n_sold_cost} holding{'s' if n_sold_cost != 1 else ''} "
-            "with an unknown cost for units already sold."
-        )
-    n_price_missing = sum(n for code, n in totals.left_out_counts if code == "price_missing")
-    n_provident = sum(
-        n for code, n in totals.left_out_counts if code == "provident_invested_unknown"
-    )
-    n_gift_ambiguous = sum(
-        n for code, n in totals.left_out_counts if code == GIFT_MATCH_AMBIGUOUS
-    )
-    n_fd_excluded = sum(
-        FD_SNAPSHOT_ONLY in codes or FD_BALANCE_ESTIMATED in codes
-        for codes in ov_left_out.twr_reasons.values()
-    )
-    n_sales = max(
-        0,
-        totals.twr_excluded_count - n_price_missing - n_provident - n_gift_ambiguous - n_fd_excluded,
-    )
-    if n_sales > 0:
-        lead += (
-            f" XIRR and TWR leave out {n_sales} instrument{'s' if n_sales != 1 else ''} "
-            "with a sale or transfer out whose price, value or earlier purchase is unknown."
-        )
-    if n_provident > 0:
-        lead += (
-            f" XIRR and TWR also leave out {n_provident} provident fund holding"
-            f"{'s' if n_provident != 1 else ''} whose stated balance does not match the rows."
-        )
-    if n_gift_ambiguous > 0:
-        lead += (
-            f" XIRR and TWR also leave out {n_gift_ambiguous} instrument"
-            f"{'s' if n_gift_ambiguous != 1 else ''} whose transfers between family members "
-            "could not be matched clearly."
-        )
-    if n_price_missing > 0:
-        lead += (
-            f" XIRR and TWR also leave out {n_price_missing} instrument"
-            f"{'s' if n_price_missing != 1 else ''} with no price."
-        )
-    if any(h.balance_only for h in holdings_list):
-        lead += " FD snapshot balances count toward net worth. Invested, gain, XIRR and TWR omit them."
-
-    # Freshness chips (honoring effective staleness limits)
+    Always for the whole family, whatever the person filter.
+    """
     nav_thresh = int(staleness.get("amfi_nav", 3))
     bhav_thresh = int(staleness.get("nse_bhavcopy", 4))
 
@@ -615,6 +372,311 @@ def compute_overview(
                 last_checked_at=latest_feed_check(conn, "sync-benchmark").last_checked_at,
             )
         )
+    return chips
+
+
+def compute_overview(
+    ledger: Ledger,
+    conn: sqlite3.Connection,
+    cfg: Config,
+    *,
+    pan: str | None,
+    bucket: str,
+    period: str,
+    today: date,
+    replay: ReplayResult | None = None,
+) -> OverviewData:
+    """Compute every figure the Overview page and API show for one scope and period."""
+    from chavanni.core.ledger.models import require_rupee_ledger
+
+    require_rupee_ledger(ledger, "compute_overview")
+    rep = replay if replay is not None else replay_lots(ledger)
+    holdings_list = compute_holdings(ledger, rep, pan=pan or None, bucket=bucket)
+
+    # Invested, gain and XIRR leave out holdings whose cost or purchase date is unknown
+    # (core/ledger/quality.py); net worth still includes their market value.
+    totals = portfolio_totals(ledger, holdings_list, pan=pan or None, bucket=bucket, replay=rep)
+    net_worth_opt = totals.net_worth
+    total_gain = totals.gain
+    total_gain_pct = totals.gain_pct
+    day_summary = day_change_summary(holdings_list)
+    day_change = day_summary.change
+    day_chg_pct = day_summary.change_pct
+
+    start_d = period_start(period.upper(), today)
+    twr_res = twr_and_series(
+        ledger,
+        start_d,
+        today,
+        pan=pan or None,
+        bucket=bucket,
+        max_points=_MAX_CHART_POINTS,
+        replay=rep,
+    )
+    xirr_res = totals.xirr
+
+    staleness = effective_staleness_days(conn, cfg)
+    reconcile_rows_ov = compute_reconcile(ledger, pan=pan or None, bucket=bucket)
+    ov_left_out = returns_left_out(ledger, rep, pan=pan or None, bucket=bucket)
+    hq_by_inst = {
+        h.instrument_id: holding_quality(
+            ledger,
+            h,
+            replay=rep,
+            reconcile_rows=reconcile_rows_ov,
+            pan=pan or None,
+            bucket=bucket,
+            staleness_days=staleness,
+            left_out=ov_left_out,
+        )
+        for h in holdings_list
+    }
+    has_events_ov = has_scope_events(ledger, pan=pan or None, bucket=bucket)
+    scope_mismatches = mismatch_reasons(ledger, reconcile_rows_ov, pan=pan or None)
+    is_empty_ov = not holdings_list and not has_events_ov and not scope_mismatches
+    total_parts = reasons_except(hq_by_inst.values(), {UNITS_MISMATCH}) + scope_mismatches
+    net_quality = figure_quality(
+        "net_worth",
+        total_parts,
+        figure_known=net_worth_opt is not None,
+        empty=is_empty_ov,
+    )
+    day_quality = figure_quality(
+        "day_change",
+        total_parts,
+        figure_known=day_change is not None,
+        empty=is_empty_ov,
+    )
+    invested_quality = figure_quality(
+        "invested",
+        hq_by_inst.values(),
+        figure_known=totals.invested is not None,
+        empty=is_empty_ov,
+    )
+    gain_quality = figure_quality(
+        "unrealized_gain",
+        total_parts,
+        figure_known=total_gain is not None,
+        empty=is_empty_ov,
+    )
+    xirr_quality = returns_quality(
+        ov_left_out,
+        holdings_list,
+        hq_by_inst,
+        ledger=ledger,
+        reconcile_rows=reconcile_rows_ov,
+        pan=pan or None,
+        mode="xirr",
+        figure_known=xirr_res.rate_pct is not None,
+        empty=is_empty_ov,
+    )
+    twr_quality = returns_quality(
+        ov_left_out,
+        holdings_list,
+        hq_by_inst,
+        ledger=ledger,
+        reconcile_rows=reconcile_rows_ov,
+        pan=pan or None,
+        mode="twr",
+        figure_known=twr_res.twr_pct is not None,
+        empty=is_empty_ov,
+        old_price_ids=twr_res.old_price_ids,
+        extra_fx_excluded_dates=twr_res.fx_missing_dates,
+        extra_split_excluded_ids=twr_res.split_excluded_ids,
+        extra_split_date_ids=twr_res.split_date_ids,
+    )
+    provenance = provenance_dates(ledger, holdings_list, pan=pan or None)
+
+    scope_label = (
+        f"PAN {redact_text(ledger.pans[pan].label)}" if pan and pan in ledger.pans else "Family"
+    )
+    if bucket != "all":
+        scope_label = f"{scope_label} · {bucket_label(bucket)}"
+
+    if is_empty_ov:
+        lead = f"{scope_label} has no holdings yet."
+    elif net_worth_opt is None and totals.unpriced_count == totals.rate_missing_count:
+        lead = (
+            f"{scope_label} has no holdings with a value yet. Enter the missing exchange rates in "
+            "Settings to value positions."
+        )
+    elif net_worth_opt is None and totals.rate_missing_count:
+        lead = (
+            f"{scope_label} has no holdings with a value yet. Sync prices, and enter the missing "
+            "exchange rates in Settings, to value positions."
+        )
+    elif net_worth_opt is None:
+        lead = f"{scope_label} has no priced holdings yet. Sync AMFI NAVs or NSE Bhavcopy to value positions."
+    else:
+        twr_txt = (
+            f"{twr_res.twr_pct:.1f}%{' p.a.' if twr_res.annualised else ''}"
+            if twr_res.twr_pct is not None
+            else "—"
+        )
+        xirr_txt = (
+            f"{xirr_res.rate_pct:.1f}%{' p.a.' if xirr_res.annualised else ''}"
+            if xirr_res.rate_pct is not None
+            else "—"
+        )
+        if total_gain_pct is not None:
+            gain_word = "up" if total_gain_pct >= ZERO else "down"
+            cost_txt = f"{gain_word} {abs(total_gain_pct):.1f}% on cost"
+        elif total_gain is not None:
+            cost_txt = f"gain is {format_inr_lead(total_gain)}"
+        elif holdings_list and all(h.balance_only for h in holdings_list):
+            cost_txt = "gain is unavailable for FD snapshots"
+        else:
+            from chavanni.core.ledger.quality import FX_RATE_MISSING
+
+            gain_codes = {r.code for r in gain_quality.reasons}
+            if FX_RATE_MISSING in gain_codes and COST_UNKNOWN not in gain_codes:
+                cost_txt = "gain unknown until missing exchange rates are available"
+            elif FX_RATE_MISSING in gain_codes and COST_UNKNOWN in gain_codes:
+                cost_txt = "gain unknown until costs and exchange rates are available"
+            else:
+                cost_txt = "gain unknown until costs are entered"
+        lead = (
+            f"{scope_label} net worth is {format_inr_lead(net_worth_opt)}, {cost_txt}. "
+            f"TWR · portfolio is {twr_txt}; XIRR · your money is {xirr_txt}"
+        )
+        if not lead.endswith("."):
+            lead += "."
+    if totals.cost_unknown_count:
+        unknown_cost = [
+            h for h in holdings_list if h.market_value is not None and h.cost_basis is None and not h.balance_only
+        ]
+        left_out_unknown = sum(
+            1 for h in unknown_cost if ov_left_out.reasons.get(h.instrument_id)
+        )
+        included_unknown = max(0, len(unknown_cost) - left_out_unknown)
+        if included_unknown == 0:
+            n_unknown = totals.cost_unknown_count
+            lead += (
+                f" {n_unknown} holding{'s' if n_unknown != 1 else ''} with an unknown cost "
+                f"{'are' if n_unknown != 1 else 'is'} left out of invested, gain and XIRR."
+            )
+        elif left_out_unknown == 0:
+            lead += (
+                f" {included_unknown} holding{'s' if included_unknown != 1 else ''} with an "
+                f"unknown cost {'are' if included_unknown != 1 else 'is'} left out of invested "
+                "and gain."
+            )
+        else:
+            lead += (
+                f" {left_out_unknown} holding{'s' if left_out_unknown != 1 else ''} with an "
+                f"unknown cost {'are' if left_out_unknown != 1 else 'is'} left out of invested, "
+                f"gain and XIRR; {included_unknown} more "
+                f"{'are' if included_unknown != 1 else 'is'} left out of invested and gain."
+            )
+    for n_unvalued, missing in (
+        (totals.unpriced_count - totals.rate_missing_count, "price"),
+        (totals.rate_missing_count, "exchange rate"),
+    ):
+        if n_unvalued:
+            lead += (
+                f" {n_unvalued} holding{'s' if n_unvalued != 1 else ''} with no {missing} "
+                f"{'are' if n_unvalued != 1 else 'is'} left out of invested and gain."
+            )
+    # Holdings whose open lots have a known cost but whose history does not (issue #84 review).
+    # Count what the family/person return actually leaves out, not a holding's own return: a linked
+    # merger's single-fund return is left out, while the portfolio return includes it.
+    portfolio_left = ov_left_out.reasons
+    n_date_only = sum(
+        1
+        for h in holdings_list
+        if h.cost_basis is not None
+        and PURCHASE_DATE_UNKNOWN in portfolio_left.get(h.instrument_id, ())
+    )
+    n_sold_cost = sum(
+        1
+        for h in holdings_list
+        if h.cost_basis is not None
+        and COST_UNKNOWN in portfolio_left.get(h.instrument_id, ())
+        and PURCHASE_DATE_UNKNOWN not in portfolio_left.get(h.instrument_id, ())
+    )
+    if n_date_only > 0:
+        lead += (
+            f" XIRR also leaves out {n_date_only} holding{'s' if n_date_only != 1 else ''} "
+            "with an unknown purchase date."
+        )
+    if n_sold_cost > 0:
+        lead += (
+            f" XIRR also leaves out {n_sold_cost} holding{'s' if n_sold_cost != 1 else ''} "
+            "with an unknown cost for units already sold."
+        )
+    n_price_missing = sum(n for code, n in totals.left_out_counts if code == "price_missing")
+    n_provident = sum(
+        n for code, n in totals.left_out_counts if code == "provident_invested_unknown"
+    )
+    n_gift_ambiguous = sum(
+        n for code, n in totals.left_out_counts if code == GIFT_MATCH_AMBIGUOUS
+    )
+    from chavanni.core.ledger.quality import FX_RATE_MISSING
+
+    n_fx_excluded = sum(
+        FX_RATE_MISSING in codes for codes in ov_left_out.twr_reasons.values()
+    )
+    n_fd_excluded = sum(
+        FD_SNAPSHOT_ONLY in codes or FD_BALANCE_ESTIMATED in codes
+        for codes in ov_left_out.twr_reasons.values()
+    )
+    xirr_split = {i for i, codes in portfolio_left.items() if UNRECORDED_US_SPLIT in codes}
+    all_periods_split = {
+        i for i, codes in ov_left_out.twr_reasons.items() if UNRECORDED_US_SPLIT in codes
+    }
+    twr_split = all_periods_split | twr_res.split_excluded_ids
+    n_sales = max(
+        0,
+        totals.twr_excluded_count
+        - n_price_missing
+        - n_provident
+        - n_gift_ambiguous
+        - n_fd_excluded
+        - n_fx_excluded
+        - len(all_periods_split),
+    )
+    if n_sales > 0:
+        lead += (
+            f" XIRR and TWR leave out {n_sales} instrument{'s' if n_sales != 1 else ''} "
+            "with a sale or transfer out whose price, value or earlier purchase is unknown."
+        )
+    if n_fx_excluded > 0:
+        lead += (
+            f" XIRR and TWR also leave out {n_fx_excluded} instrument"
+            f"{'s' if n_fx_excluded != 1 else ''} with a missing exchange rate."
+        )
+    for who, split_ids in (
+        ("XIRR and TWR also leave", xirr_split & twr_split),
+        ("XIRR also leaves", xirr_split - twr_split),
+        ("TWR also leaves", twr_split - xirr_split),
+    ):
+        if split_ids:
+            lead += (
+                f" {who} out {len(split_ids)} instrument{'s' if len(split_ids) != 1 else ''} "
+                "with a split that isn't recorded."
+            )
+    if twr_res.split_date_ids:
+        lead += f" {split_date_left_out_note(ledger, twr_res.split_date_ids)}"
+    if n_provident > 0:
+        lead += (
+            f" XIRR and TWR also leave out {n_provident} provident fund holding"
+            f"{'s' if n_provident != 1 else ''} whose stated balance does not match the rows."
+        )
+    if n_gift_ambiguous > 0:
+        lead += (
+            f" XIRR and TWR also leave out {n_gift_ambiguous} instrument"
+            f"{'s' if n_gift_ambiguous != 1 else ''} whose transfers between family members "
+            "could not be matched clearly."
+        )
+    if n_price_missing > 0:
+        lead += (
+            f" XIRR and TWR also leave out {n_price_missing} instrument"
+            f"{'s' if n_price_missing != 1 else ''} with no price."
+        )
+    if any(h.balance_only for h in holdings_list):
+        lead += " FD snapshot balances count toward net worth. Invested, gain, XIRR and TWR omit them."
+
+    chips = freshness_chips(ledger, conn, today=today, staleness=staleness)
 
     # Allocation table and look-through coverage
     lt = compute_look_through(
@@ -634,6 +696,7 @@ def compute_overview(
             lbl = classify_asset_label(
                 hm.kind,
                 hm.scheme_basis,
+                isin=hm.isin,
                 name=hm.name,
                 category=hm.category,
                 sub_category=hm.sub_category,
@@ -644,8 +707,9 @@ def compute_overview(
             if inst is None:
                 continue
             lbl = classify_asset_label(
-                inst.kind,
+                inst.effective_kind,
                 scheme_class_on(ledger, inst.id, ledger.as_of).basis,
+                isin=inst.isin,
                 name=inst.name,
                 category=inst.category,
                 sub_category=inst.sub_category,
@@ -660,6 +724,7 @@ def compute_overview(
         lbl = classify_asset_label(
             h.kind,
             h.scheme_basis,
+            isin=h.isin,
             name=h.name,
             category=h.category,
             sub_category=h.sub_category,
@@ -679,6 +744,7 @@ def compute_overview(
                 "unknown": ZERO,
                 "unknown_val": ZERO,
                 "unpriced": ZERO,
+                "rate_missing": ZERO,
                 "priced": ZERO,
                 "day_has": ZERO,
             },
@@ -686,6 +752,8 @@ def compute_overview(
         if h.market_value is None:
             # A holding with no price counts only as unpriced, whatever its cost.
             entry["unpriced"] += Decimal("1")
+            if h.fx_missing_date is not None:
+                entry["rate_missing"] += Decimal("1")
         else:
             entry["priced"] += Decimal("1")
             entry["val"] += h.market_value
@@ -721,7 +789,6 @@ def compute_overview(
             + scope_mismatches_by_label.get(lbl, []),
             figure_known=bool(alloc_holdings.get(lbl))
             and any(h.market_value is not None for h in alloc_holdings.get(lbl, ())),
-            pan_id=ov_pid,
         )
         alloc_rows.append(
             AllocationRowData(
@@ -736,6 +803,7 @@ def compute_overview(
                 cost_unknown_count=int(d["unknown"]),
                 cost_unknown_value=_s(d["unknown_val"]) if d["unknown"] > ZERO else None,
                 unpriced_count=int(d["unpriced"]),
+                rate_missing_count=int(d["rate_missing"]),
                 quality=row_quality,
             )
         )
@@ -805,6 +873,7 @@ def compute_overview(
         mk: {"in": ZERO, "out": ZERO} for _, _, mk, _ in month_keys
     }
     first_month_start = date(month_keys[0][0], month_keys[0][1], 1)
+    from chavanni.core.labels import join_notes as _join_notes
     from chavanni.core.ledger.engine import acquisition_date
 
     internal_ids = internal_return_event_ids(
@@ -814,8 +883,9 @@ def compute_overview(
     gift_inside = gift_match.inside_units if gift_match is not None else {}
     gift_unclear = gift_match.unclear_event_ids if gift_match is not None else frozenset()
     unclear_months: set[str] = set()
+    fx_unclear_months: set[str] = set()
     for ev in ledger.events:
-        if ev.id in internal_ids:
+        if ev.id in internal_ids or statement_balance_adds_nothing(ev):
             continue
         acc = ledger.accounts.get(ev.account_id)
         if acc is None or acc.status == "superseded":
@@ -829,6 +899,16 @@ def compute_overview(
             mk_unclear = f"{ev.trade_date.year:04d}-{ev.trade_date.month:02d}"
             if mk_unclear in cf_map:
                 unclear_months.add(mk_unclear)
+            continue
+        if getattr(ev, "fx_missing_date", None) is not None and (
+            ev.event_type in INFLOW_TYPES
+            or ev.event_type in OUTFLOW_TYPES
+            or (ev.event_type == "INTEREST" and inst.kind not in CASH_LEDGER_KINDS)
+        ):
+            flow_date_fx = acquisition_date(ev) if ev.event_type in INFLOW_TYPES else ev.trade_date
+            mk_fx = f"{flow_date_fx.year:04d}-{flow_date_fx.month:02d}"
+            if mk_fx in cf_map:
+                fx_unclear_months.add(mk_fx)
             continue
         inflow_details = event_facts(ledger, ev) if ev.event_type in INFLOW_TYPES else None
         if inflow_details is not None:
@@ -852,7 +932,7 @@ def compute_overview(
                 gift_cashflow_outside(amount, ev, inside) if inside > ZERO else amount
             )
         elif ev.event_type in OUTFLOW_TYPES:
-            amount = max(ZERO, ev.amount - ev.fees)
+            amount = dividend_cash_received(ev)
             cf_map[mk]["out"] += (
                 gift_cashflow_outside(amount, ev, inside) if inside > ZERO else amount
             )
@@ -866,11 +946,18 @@ def compute_overview(
             inflow=_s(cf_map[mk]["in"]) or "0.00",
             outflow=_s(cf_map[mk]["out"]) or "0.00",
             net=_s(cf_map[mk]["in"] - cf_map[mk]["out"]) or "0.00",
-            unclear=mk in unclear_months,
-            note=(
-                "Transfers between family members in this month could not be matched; their amounts are left out."
-                if mk in unclear_months
-                else None
+            unclear=(mk in unclear_months or mk in fx_unclear_months),
+            note=_join_notes(
+                (
+                    "Transfers between family members in this month could not be matched; their amounts are left out."
+                    if mk in unclear_months
+                    else None
+                ),
+                (
+                    "An exchange rate is missing for a foreign transaction in this month; its amount is left out."
+                    if mk in fx_unclear_months
+                    else None
+                ),
             ),
         )
         for _, _, mk, lbl in month_keys
@@ -887,8 +974,14 @@ def compute_overview(
             if r.market_value is not None and r.pct is not None
         ]
 
-    market_cap_eligible_count, market_cap_unpriced_count = equity_market_cap_eligibility(
-        ledger, holdings_list
+    market_cap_eligible_count, market_cap_unpriced_count, market_cap_rate_missing_count = (
+        equity_market_cap_eligibility(ledger, holdings_list)
+    )
+
+    combined_twr_excluded_count, combined_left_out_counts = merge_twr_period_exclusions(
+        ov_left_out,
+        totals.left_out_counts,
+        twr_res,
     )
 
     return OverviewData(
@@ -933,6 +1026,7 @@ def compute_overview(
         ],
         market_cap_eligible_count=market_cap_eligible_count,
         market_cap_unpriced_count=market_cap_unpriced_count,
+        market_cap_rate_missing_count=market_cap_rate_missing_count,
         sector_mix=[
             BreakdownSliceData(label=s.label, value=_s(s.value) or "0.00", pct=f"{s.pct:.1f}")
             for s in lt.sector_allocation[:8]
@@ -945,14 +1039,19 @@ def compute_overview(
         cost_unknown_value=_s(totals.cost_unknown_value) if totals.cost_unknown_count else None,
         fd_snapshot_value=_s(totals.fd_snapshot_value),
         unpriced_count=totals.unpriced_count,
+        rate_missing_count=totals.rate_missing_count,
         xirr_excluded_count=totals.xirr_excluded_count,
         pending_bonus_note=(
             " ".join(h.pending_bonus_note for h in holdings_list if h.pending_bonus_note) or None
         ),
-        twr_excluded_count=totals.twr_excluded_count,
+        twr_excluded_count=combined_twr_excluded_count,
+        twr_split_date_shares=sorted(
+            ((i, redact_text(ledger.instruments[i].name)) for i in twr_res.split_date_ids),
+            key=lambda share: share[1],
+        ),
         returns_left_out=[
             (code, RETURN_LEFT_OUT_LABELS[code], n, code in TWR_LEFT_OUT_REASONS)
-            for code, n in totals.left_out_counts
+            for code, n in combined_left_out_counts
         ],
         net_worth_quality=net_quality,
         day_change_quality=day_quality,
@@ -960,7 +1059,6 @@ def compute_overview(
         gain_quality=gain_quality,
         xirr_quality=xirr_quality,
         twr_quality=twr_quality,
-        quality_pan_id=ov_pid,
         price_dates=list(provenance["price_dates"]),
         statement_dates=dict(provenance["statement_dates"]),
         import_dates=dict(provenance["import_dates"]),

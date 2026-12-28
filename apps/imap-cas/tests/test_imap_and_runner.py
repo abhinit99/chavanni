@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import imaplib
 import json
 import logging
 from dataclasses import replace
@@ -10,9 +11,11 @@ from typing import Any
 import dkim
 import httpx
 import pytest
+from chavanni_imap_cas import imap_client
 from chavanni_imap_cas.config import ImapCasConfig
 from chavanni_imap_cas.dkim_verify import DkimDnsLookupError
-from chavanni_imap_cas.runner import CycleSummary, run_once
+from chavanni_imap_cas.imap_client import imap_mailbox_name
+from chavanni_imap_cas.runner import CycleSummary, run_once, run_watch
 from chavanni_imap_cas.submitter import deterministic_retry_key
 from pytest import LogCaptureFixture
 from test_dkim import _GMAIL_TWO_DKIM_PASSES, _build_mime_email, _generate_rsa_pair, _sign_email
@@ -140,6 +143,7 @@ def test_runner_end_to_end_readonly_imap_idempotent_and_app_runs() -> None:
         transport=transport,
         sleep_fn=lambda _: None,
     )
+    assert ("select", '"INBOX"', True) in fake_imap2.calls
     assert res2.submitted == 0
     assert res2.deduplicated == 1
     assert res2.errors == ()
@@ -435,6 +439,239 @@ def test_runner_preserves_dns_error_and_reports_dkim_rejections(
     assert result.submitted == 0
     assert result.skipped_dkim_failed == 1
     assert result.errors == ("dkim_dns_error",)
-    assert caplog.messages == [
+    assert caplog.messages[:-1] == [
         "DKIM skipped messages by reason: dkim_dns_error=1, dkim_domain_unaligned=1"
     ]
+
+
+@pytest.mark.parametrize(
+    ("folder", "sent"),
+    [
+        ("INBOX", '"INBOX"'),
+        ("[Gmail]/All Mail", '"[Gmail]/All Mail"'),
+        ('"[Gmail]/All Mail"', '"[Gmail]/All Mail"'),
+        ('CAS "old"', '"CAS \\"old\\""'),
+        ("R&D", '"R&-D"'),
+        ('"Entwürfe"', '"Entw&APw-rfe"'),
+        ("&AOk-t&AOk-", '"&AOk-t&AOk-"'),  # already in IMAP's own spelling
+        ("été & CAS", '"&AOk-t&AOk- &- CAS"'),
+        ("~peter/mail/台北/日本語", '"~peter/mail/&U,BTFw-/&ZeVnLIqe-"'),  # RFC 3501
+    ],
+)
+def test_folder_name_is_sent_as_one_imap_argument(folder: str, sent: str) -> None:
+    assert imap_mailbox_name(folder) == sent
+
+
+def _refuse_at_greeting(*_a: Any, **_kw: Any) -> Any:
+    raise imaplib.IMAP4.error("* BYE Too many simultaneous connections")
+
+
+class _LoginFails(FakeImapClient):
+    def __init__(self, error: Exception) -> None:
+        super().__init__({})
+        self.error = error
+
+    def login(self, user: str, password: str):
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    ("connect", "code"),
+    [
+        (_refuse_at_greeting, "imap_connect_failed"),
+        (lambda *a, **kw: _LoginFails(imaplib.IMAP4.abort("EOF")), "imap_connect_failed"),
+        (lambda *a, **kw: _LoginFails(imaplib.IMAP4.error("[AUTH] no")), "imap_auth_failed"),
+        (lambda *a, **kw: _LoginFails(RuntimeError("app-password")), "imap_auth_failed"),
+        (lambda *a, **kw: 1 / 0, "unknown_error"),
+    ],
+)
+def test_watch_reports_and_logs_a_failed_check_and_goes_on(
+    connect: Any, code: str, monkeypatch: pytest.MonkeyPatch, caplog: LogCaptureFixture
+) -> None:
+    reported: list[list[str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        reported.append(json.loads(request.read())["errors"])
+        return httpx.Response(200, json={"recorded": True})
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kw: client(**{**kw, "transport": httpx.MockTransport(handler)})
+    )
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", connect)
+    waits: list[float] = []
+    with caplog.at_level(logging.INFO, logger="chavanni_imap_cas"):
+        run_watch(_cfg(), poll_seconds=900, max_cycles=2, sleep_fn=waits.append)
+
+    assert reported == [[code], [code]]
+    assert waits == [900.0]
+    assert sum(f"errors={code}" in m for m in caplog.messages) == 2
+    assert "app-password" not in caplog.text
+
+
+def test_one_malformed_mail_does_not_hide_the_others(monkeypatch: pytest.MonkeyPatch) -> None:
+    priv, txt = _generate_rsa_pair()
+    good = _sign_email(
+        _build_mime_email("donotreply@camsonline.com"), priv_pem=priv, domain=b"camsonline.com"
+    )
+    extract = imap_client.extract_attachments
+
+    def fail_on_the_bad_one(raw: bytes, **kwargs: Any) -> Any:
+        if raw.startswith(b"X-Bad: 1"):
+            raise IndexError("a bug of the email parser")
+        return extract(raw, **kwargs)
+
+    monkeypatch.setattr(imap_client, "extract_attachments", fail_on_the_bad_one)
+    result = run_once(
+        _cfg(),
+        imap_factory=lambda *a, **kw: FakeImapClient({"1": b"X-Bad: 1\r\n" + good, "2": good}),
+        dnsfunc=lambda name, timeout=5.0: txt,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"submission_id": 1, "state": "queued"})
+        ),
+        sleep_fn=lambda _: None,
+    )
+    assert (result.submitted, result.errors) == (1, ("unknown_error",))
+
+
+@pytest.mark.parametrize("answer", ["dropped", "garbled", "a page of another site"])
+def test_a_bad_answer_from_chavanni_is_an_error_of_the_check(answer: str) -> None:
+    priv, txt = _generate_rsa_pair()
+    signed = _sign_email(
+        _build_mime_email("donotreply@camsonline.com"), priv_pem=priv, domain=b"camsonline.com"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if answer == "dropped":  # Chavanni restarted during the request
+            raise httpx.RemoteProtocolError("Server disconnected", request=request)
+        if answer == "garbled":
+            raise httpx.DecodingError("not gzip", request=request)
+        return httpx.Response(200, text="<html></html>")
+
+    result = run_once(
+        _cfg(),
+        imap_factory=lambda *a, **kw: FakeImapClient({"1": signed}),
+        dnsfunc=lambda name, timeout=5.0: txt,
+        transport=httpx.MockTransport(handler),
+        sleep_fn=lambda _: None,
+    )
+    code = "submit_http_error" if answer == "a page of another site" else "submit_network_error"
+    assert result.errors == (code,)
+
+
+@pytest.mark.parametrize("status_code", [429, 500, 502, 503, 504])
+def test_submitter_retries_transient_statuses_and_exhausts_bounded_attempts(status_code: int) -> None:
+    priv, txt = _generate_rsa_pair()
+    pdf = b"%PDF-1.4\n%retry-cas\n"
+    signed = _GMAIL_TWO_DKIM_PASSES + _sign_email(
+        _sign_email(
+            _build_mime_email("donotreply@camsonline.com", pdf_bytes=pdf),
+            priv_pem=priv,
+            domain=b"camsonline.com",
+            selector=b"s2",
+        ),
+        priv_pem=priv,
+        domain=b"camsonline.com",
+    )
+    dns_map = {b"s2._domainkey.camsonline.com.": txt}
+    expected_key = deterministic_retry_key(pdf).encode("ascii")
+
+    # 1. Fails twice with status_code, succeeds on 3rd attempt with identical retry_key and [1.0, 2.0] backoff.
+    submit_tries: list[bytes] = []
+    sleeps: list[float] = []
+
+    def recover_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/ext/submit/file":
+            body = request.read()
+            submit_tries.append(body)
+            assert expected_key in body
+            if len(submit_tries) < 3:
+                return httpx.Response(status_code, json={"detail": "transient"})
+            return httpx.Response(200, json={"submission_id": 7, "state": "queued", "deduplicated": False})
+        return httpx.Response(200, json={"recorded": True})
+
+    res_ok = run_once(
+        _cfg(),
+        imap_factory=lambda *a, **kw: FakeImapClient({"1": signed}),
+        dnsfunc=lambda name, timeout=5.0: dns_map.get(name),
+        transport=httpx.MockTransport(recover_handler),
+        sleep_fn=sleeps.append,
+    )
+    assert res_ok.submitted == 1
+    assert res_ok.errors == ()
+    assert len(submit_tries) == 3
+    assert sleeps == [1.0, 2.0]
+
+    # 2. Fails all 3 attempts -> stops after 3 tries with status-specific error code.
+    fail_tries = 0
+    fail_sleeps: list[float] = []
+
+    def fail_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal fail_tries
+        if request.url.path == "/api/ext/submit/file":
+            fail_tries += 1
+            return httpx.Response(status_code, json={"detail": "still down"})
+        return httpx.Response(200, json={"recorded": True})
+
+    res_fail = run_once(
+        _cfg(),
+        imap_factory=lambda *a, **kw: FakeImapClient({"1": signed}),
+        dnsfunc=lambda name, timeout=5.0: dns_map.get(name),
+        transport=httpx.MockTransport(fail_handler),
+        sleep_fn=fail_sleeps.append,
+    )
+    expected_code = "submit_rate_limited" if status_code == 429 else "submit_http_error"
+    assert res_fail.submitted == 0
+    assert fail_tries == 3
+    assert fail_sleeps == [1.0, 2.0]
+    assert expected_code in res_fail.errors
+
+
+def test_attachment_size_and_per_message_count_limits() -> None:
+    from email import policy
+    from email.message import EmailMessage
+
+    priv, txt = _generate_rsa_pair()
+    msg = EmailMessage(policy=policy.SMTP)
+    msg["From"] = "donotreply@camsonline.com"
+    msg["To"] = "investor@example.com"
+    msg["Subject"] = "Multi CAS"
+    msg.set_content("Attached.")
+    # Oversized attachment first (must not consume max_attachments_per_message),
+    # then two valid attachments (kept up to limit=2), then a 3rd oversized attachment past the limit.
+    msg.add_attachment(b"%PDF-1.4\n" + b"A" * 500, maintype="application", subtype="pdf", filename="big1.pdf")
+    msg.add_attachment(b"%PDF-1.4\n%one\n", maintype="application", subtype="pdf", filename="ok1.pdf")
+    msg.add_attachment(b"%PDF-1.4\n%two\n", maintype="application", subtype="pdf", filename="ok2.pdf")
+    msg.add_attachment(b"%PDF-1.4\n" + b"B" * 500, maintype="application", subtype="pdf", filename="big_after_cap.pdf")
+    raw = msg.as_bytes()
+    signed = _GMAIL_TWO_DKIM_PASSES + _sign_email(
+        _sign_email(raw, priv_pem=priv, domain=b"camsonline.com", selector=b"s2"),
+        priv_pem=priv,
+        domain=b"camsonline.com",
+    )
+    dns_map = {b"s2._domainkey.camsonline.com.": txt}
+
+    submitted_filenames: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/ext/submit/file":
+            body = request.read()
+            for name in ("big1.pdf", "ok1.pdf", "ok2.pdf", "big_after_cap.pdf"):
+                if f'filename="{name}"'.encode("ascii") in body:
+                    submitted_filenames.append(name)
+            return httpx.Response(200, json={"submission_id": len(submitted_filenames), "state": "queued"})
+        return httpx.Response(200, json={"recorded": True})
+
+    cfg = replace(_cfg(), max_attachment_bytes=200, max_attachments_per_message=2)
+    res = run_once(
+        cfg,
+        imap_factory=lambda *a, **kw: FakeImapClient({"1": signed}),
+        dnsfunc=lambda name, timeout=5.0: dns_map.get(name),
+        transport=httpx.MockTransport(handler),
+        sleep_fn=lambda _: None,
+    )
+    assert submitted_filenames == ["ok1.pdf", "ok2.pdf"]
+    assert res.attachments_found == 2
+    assert res.submitted == 2
+    assert res.skipped_too_large == 1
+    assert "attachment_too_large" in res.errors

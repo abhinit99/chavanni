@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ApiError } from "../../lib/api";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { components } from "../../api/schema";
-import { ManualEventPanel } from "./ManualEventPanel";
+import { ManualEventPanel, type ManualPayload } from "./ManualEventPanel";
 
 type PanDto = components["schemas"]["PanDto"];
 
@@ -14,7 +14,7 @@ const pans = [
 describe("ManualEventPanel", () => {
   it("says which account the entry was saved in using the API answer", async () => {
     const onAddManualEvent = vi.fn(
-      async (_payload: Record<string, string | boolean>) => ({
+      async (_payload: ManualPayload) => ({
         account_label: "Zerodha · HOME-1-111Q",
         account_external_id: "HOME-1-111Q",
       })
@@ -536,7 +536,7 @@ describe("ManualEventPanel edge cases", () => {
     props: Partial<Parameters<typeof ManualEventPanel>[0]> = {}
   ) => {
     const onAddManualEvent = vi.fn(
-      async (_payload: Record<string, string | boolean>) => ({
+      async (_payload: ManualPayload) => ({
         account_label: "Manual · HOME-1",
       })
     );
@@ -624,5 +624,309 @@ describe("ManualEventPanel edge cases", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+/** An ISO date, written without a literal that looks like a financial year. */
+const on = (y: number, m: number, d: number) =>
+  [y, String(m).padStart(2, "0"), String(d).padStart(2, "0")].join("-");
+
+describe("duplicating an entry", () => {
+  const accounts = [
+    { id: 7, kind: "fixed_income", institution: "EPFO", external_id: "EPF-1", owner_pan: "QQQQQ1111Q" },
+  ] as unknown as components["schemas"]["AccountDto"][];
+
+  it("adds it every month except where it is already entered or left out", async () => {
+    const save = vi.fn(async (_payload: ManualPayload) => undefined);
+    render(
+      <ManualEventPanel
+        open
+        pans={pans}
+        accounts={accounts}
+        prefill={{
+          kind: "epf", name: "My EPF", isin: "", ticker: "", price: "",
+          duplicate: {
+            pan: "QQQQQ1111Q", account_id: "7", kind: "epf", name: "My EPF",
+            event_type: "CONTRIBUTION", trade_date: on(2025, 1, 31), amount: "7200",
+          },
+          takenDates: [on(2025, 3, 31)],
+        }}
+        onClose={vi.fn()}
+        onAddManualEvent={save}
+      />
+    );
+    fireEvent.change(screen.getByLabelText(/Repeat every month until/), {
+      target: { value: on(2025, 5, 31) },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^Leave out 30 Apr/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Save 3 transactions" }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save.mock.calls[0][0]).toMatchObject({
+      pan: "QQQQQ1111Q", account_id: "7", trade_date: on(2025, 1, 31), amount: "7200",
+      more_dates: [on(2025, 2, 28), on(2025, 5, 31)],
+    });
+  });
+
+  it("refuses a run that is too long instead of cutting it short", () => {
+    render(
+      <ManualEventPanel
+        open
+        pans={pans}
+        prefill={{
+          kind: "ppf", name: "PPF", isin: "", ticker: "", price: "",
+          duplicate: { kind: "ppf", name: "PPF", event_type: "CONTRIBUTION", trade_date: on(2010, 1, 5), amount: "500" },
+        }}
+        onClose={vi.fn()}
+        onAddManualEvent={vi.fn()}
+      />
+    );
+    const until = screen.getByLabelText(/Repeat every month until/);
+    fireEvent.change(until, { target: { value: on(2020, 1, 5) } });
+    expect((screen.getByRole("button", { name: /^Save/ }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(until, { target: { value: on(2019, 12, 5) } });
+    expect((screen.getByRole("button", { name: "Save 120 transactions" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("keeps the type of an SGB interest payment", async () => {
+    const save = vi.fn(async (_payload: ManualPayload) => undefined);
+    render(
+      <ManualEventPanel
+        open
+        pans={pans}
+        prefill={{
+          kind: "sgb", name: "SGB", isin: "", ticker: "", price: "",
+          duplicate: { kind: "sgb", name: "SGB", event_type: "INTEREST", amount: "625" },
+        }}
+        onClose={vi.fn()}
+        onAddManualEvent={save}
+      />
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save transaction" }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save.mock.calls[0][0]).toMatchObject({ event_type: "INTEREST", amount: "625" });
+    expect(save.mock.calls[0][0]).not.toHaveProperty("more_dates");
+  });
+});
+
+describe("ManualEventPanel foreign currency and dividend fields", () => {
+  it("hides Indian catalog search for USD and sends currency and foreign dividend fields", async () => {
+    const save = vi.fn(async (_payload: ManualPayload) => ({ account_label: "Manual · US" }));
+    render(
+      <ManualEventPanel
+        open
+        pans={pans}
+        accounts={[]}
+        onClose={vi.fn()}
+        onAddManualEvent={save}
+      />
+    );
+    expect(screen.getByLabelText(/Search NSE \/ AMFI catalog/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Currency"), { target: { value: "USD" } });
+    expect(screen.queryByLabelText(/Search NSE \/ AMFI catalog/)).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("Event type"), { target: { value: "DIVIDEND" } });
+    expect(screen.getByLabelText("Payment date")).toBeTruthy();
+    expect(screen.getByLabelText("Dividend amount ($)")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Instrument name"), {
+      target: { value: "Apple Inc" },
+    });
+    fireEvent.change(screen.getByLabelText("Ticker (optional)"), {
+      target: { value: "AAPL" },
+    });
+    fireEvent.change(screen.getByLabelText("Dividend amount ($)"), {
+      target: { value: "25.50" },
+    });
+    fireEvent.change(screen.getByLabelText("Tax withheld ($)"), {
+      target: { value: "6.38" },
+    });
+    fireEvent.change(screen.getByLabelText("Tax date"), {
+      target: { value: on(2025, 8, 15) },
+    });
+    fireEvent.change(screen.getByLabelText("Tax country"), {
+      target: { value: "US" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save transaction" }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save.mock.calls[0][0]).toMatchObject({
+      currency: "USD",
+      event_type: "DIVIDEND",
+      amount: "25.50",
+      foreign_tax_withheld: "6.38",
+      dividend_tax_date: on(2025, 8, 15),
+      dividend_tax_country: "US",
+    });
+  });
+
+  it("locks the currency picker to INR for INR-only kinds", () => {
+    render(
+      <ManualEventPanel
+        open
+        pans={pans}
+        accounts={[]}
+        onClose={vi.fn()}
+        onAddManualEvent={vi.fn()}
+      />
+    );
+    const currency = screen.getByLabelText("Currency") as HTMLSelectElement;
+    expect(currency.disabled).toBe(false);
+    fireEvent.change(currency, { target: { value: "USD" } });
+    expect(currency.value).toBe("USD");
+    fireEvent.change(screen.getByLabelText("Asset kind"), { target: { value: "epf" } });
+    expect(currency.disabled).toBe(true);
+    expect(currency.value).toBe("INR");
+  });
+
+  it("displays USD symbol for foreign search results and preserves USD currency on select", async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      json: async () => [
+        {
+          id: 99,
+          kind: "equity",
+          isin: "US0378331005",
+          amfi_code: null,
+          ticker: "AAPL",
+          exchange: "NASDAQ",
+          name: "Apple Inc",
+          plan_type: null,
+          currency: "USD",
+          latest_price: "231.50",
+        },
+      ],
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      render(
+        <ManualEventPanel
+          open
+          pans={pans}
+          accounts={[]}
+          onClose={vi.fn()}
+          onAddManualEvent={vi.fn()}
+        />
+      );
+      fireEvent.change(screen.getByLabelText(/Search NSE \/ AMFI catalog/), {
+        target: { value: "AAPL" },
+      });
+      const resultBtn = await screen.findByRole("button", { name: /Apple Inc/ });
+      expect(resultBtn.textContent).toContain("$231.50");
+      expect(resultBtn.textContent).not.toContain("₹231.50");
+      fireEvent.click(resultBtn);
+      expect((screen.getByLabelText("Currency") as HTMLSelectElement).value).toBe("USD");
+      expect((screen.getByLabelText("Price / NAV") as HTMLInputElement).value).toBe("231.50");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("ManualEventPanel employee purchase", () => {
+  it("sends the employer's rupee value with a foreign purchase and never with a rupee one", async () => {
+    const onAddManualEvent = vi.fn(async () => ({}));
+    render(
+      <ManualEventPanel
+        open
+        pans={pans}
+        accounts={[]}
+        onClose={vi.fn()}
+        onAddManualEvent={onAddManualEvent}
+      />
+    );
+    const fill = () => {
+      fireEvent.change(screen.getByLabelText("Instrument name"), { target: { value: "Acme Corp" } });
+      fireEvent.change(screen.getByLabelText("Quantity"), { target: { value: "20" } });
+      fireEvent.change(screen.getByLabelText("Price / NAV"), { target: { value: "85" } });
+    };
+    expect(screen.queryByLabelText(/Full market value per share/)).toBeNull();
+    fireEvent.change(screen.getByLabelText("Currency"), { target: { value: "USD" } });
+    fill();
+    fireEvent.change(screen.getByLabelText(/Full market value per share/), {
+      target: { value: "8620" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save transaction" }));
+    await waitFor(() => expect(onAddManualEvent).toHaveBeenCalledTimes(1));
+    const sent = (n: number) =>
+      (onAddManualEvent.mock.calls[n] as unknown as [Record<string, unknown>])[0];
+    expect(sent(0)).toMatchObject({
+      event_type: "BUY",
+      currency: "USD",
+      quantity: "20",
+      price: "85",
+      employer_tax_inr_per_share: "8620",
+    });
+
+    // The next purchase must not inherit the last one's value.
+    const next = screen.getByLabelText(/Full market value per share/) as HTMLInputElement;
+    await waitFor(() => expect(next.value).toBe(""));
+    fireEvent.change(next, { target: { value: "8620" } });
+    fireEvent.change(screen.getByLabelText("Currency"), { target: { value: "INR" } });
+    fill();
+    fireEvent.click(screen.getByRole("button", { name: "Save transaction" }));
+    await waitFor(() => expect(onAddManualEvent).toHaveBeenCalledTimes(2));
+    expect(sent(1)).not.toHaveProperty("employer_tax_inr_per_share");
+  });
+});
+
+describe("ManualEventPanel RSU vest form", () => {
+  it("submits net-share withheld and sell-to-cover USD RSU vests without JS-computed amount", async () => {
+    const onAddManualEvent = vi.fn(async () => ({}));
+    render(
+      <ManualEventPanel
+        open
+        pans={pans}
+        accounts={[]}
+        onClose={vi.fn()}
+        onAddManualEvent={onAddManualEvent}
+      />
+    );
+    fireEvent.change(screen.getByLabelText("Event type"), { target: { value: "RSU_VEST" } });
+    fireEvent.change(screen.getByLabelText("Currency"), { target: { value: "USD" } });
+    fireEvent.change(screen.getByLabelText("Instrument name"), { target: { value: "Acme Corp" } });
+    fireEvent.change(screen.getByLabelText("Shares vested"), { target: { value: "40" } });
+    fireEvent.change(screen.getByLabelText("Market value per share ($)"), {
+      target: { value: "100.00" },
+    });
+    fireEvent.change(screen.getByLabelText(/Employer rupee value/), {
+      target: { value: "8500.00" },
+    });
+    fireEvent.change(screen.getByLabelText("Tax at vest"), { target: { value: "withheld" } });
+    fireEvent.change(screen.getByLabelText("Shares withheld for tax"), {
+      target: { value: "14" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save transaction" }));
+    await waitFor(() => expect(onAddManualEvent).toHaveBeenCalledTimes(1));
+    const withheldPayload = (
+      onAddManualEvent.mock.calls[0] as unknown as [Record<string, unknown>]
+    )[0];
+    expect(withheldPayload.event_type).toBe("RSU_VEST");
+    expect(withheldPayload.currency).toBe("USD");
+    expect(withheldPayload.vested_shares).toBe("40");
+    expect(withheldPayload.withheld_shares).toBe("14");
+    expect(withheldPayload.employer_tax_inr_per_share).toBe("8500.00");
+    expect(withheldPayload.amount).toBeUndefined();
+    expect(withheldPayload.quantity).toBeUndefined();
+
+    // After save, RSU fields reset cleanly; fill out a sell-to-cover vest next
+    expect((screen.getByLabelText("Tax at vest") as HTMLSelectElement).value).toBe("none");
+    fireEvent.change(screen.getByLabelText("Instrument name"), { target: { value: "Acme Corp" } });
+    fireEvent.change(screen.getByLabelText("Shares vested"), { target: { value: "40" } });
+    fireEvent.change(screen.getByLabelText("Market value per share ($)"), {
+      target: { value: "100.00" },
+    });
+    fireEvent.change(screen.getByLabelText("Tax at vest"), { target: { value: "sell_to_cover" } });
+    fireEvent.change(screen.getByLabelText("Shares sold to cover"), { target: { value: "14" } });
+    fireEvent.change(screen.getByLabelText("Cover sale price ($)"), {
+      target: { value: "102.50" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save transaction" }));
+    await waitFor(() => expect(onAddManualEvent).toHaveBeenCalledTimes(2));
+    const coverPayload = (
+      onAddManualEvent.mock.calls[1] as unknown as [Record<string, unknown>]
+    )[0];
+    expect(coverPayload.vested_shares).toBe("40");
+    expect(coverPayload.withheld_shares).toBeUndefined();
+    expect(coverPayload.cover_sale_shares).toBe("14");
+    expect(coverPayload.cover_sale_price).toBe("102.50");
+    expect(coverPayload.cover_sale_date).toBeTruthy();
   });
 });

@@ -7,6 +7,7 @@ import hmac
 import json
 import logging
 import secrets
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from threading import Lock
 from typing import Annotated
@@ -20,6 +21,7 @@ from fastapi import (
     UploadFile,
 )
 
+from chavanni.core.config import Config
 from chavanni.core.db.connect import write_tx
 from chavanni.core.ingest.file_guidance import UnknownFileError, build_unknown_file_info
 from chavanni.core.ingest.models import (
@@ -50,17 +52,16 @@ from chavanni.core.ingest.pipeline.common import (
     pan_confirmation_required,
     pan_required_message,
 )
+from chavanni.core.ingest.pipeline.reread import edits_lost_by_undo
 from chavanni.core.ingest.recipes.contribute import build_contribution_for_import
 from chavanni.core.ledger.fixed_deposits import deposit_terms, masked_reference
-from chavanni.core.ledger.quality import (
-    plain_units,
-)
 from chavanni.core.log_redaction import (
     mask_pans_in_filename,
     mask_pans_in_filename_keep_example,
     redact_text,
     redact_text_keep_example,
 )
+from chavanni.core.number_format import plain_decimal, unit_change_texts
 from chavanni.core.permissions import (
     harden_permissions,
 )
@@ -76,6 +77,7 @@ from chavanni.web.routes.common import (
     get_config,
     schedule_corporate_action_catchup_if_needed,
     schedule_price_refresh_if_needed,
+    track_import,
 )
 from chavanni.web.schemas import (
     AppliedRecipeDto,
@@ -90,6 +92,8 @@ from chavanni.web.schemas import (
     ImportFileDto,
     ImportPreviewErrorResponse,
     ImportPreviewResponse,
+    InstrumentMatchCandidateDto,
+    InstrumentMatchQuestionDto,
     LostEditDto,
     OwnerConflictDto,
     PreviewOutdatedDto,
@@ -112,12 +116,17 @@ router = APIRouter()
 _PREVIEW_CACHE: dict[str, tuple[ImportPreview, bytes, datetime, str, int, RereadContext | None]] = {}
 _PREVIEW_LOCK = Lock()
 _MAX_PREVIEW_CACHE = 128
+# Commits that succeeded, by preview token, with the request that made them. A client that lost the
+# answer asks again and gets the same one. The lock makes a retry wait for a commit still running.
+_DONE_COMMITS: dict[str, tuple[CommitImportRequest, ImportCommitResponse, str, int]] = {}
+_COMMIT_LOCK = Lock()
 
 
 def clear_preview_cache() -> None:
     """Drop all cached import previews (called after an in-app backup restore)."""
     with _PREVIEW_LOCK:
         _PREVIEW_CACHE.clear()
+        _DONE_COMMITS.clear()
 _MAX_IMPORT_BYTES = 50 * 1024 * 1024
 _GROUP_KEY_SECRET = secrets.token_bytes(32)
 _ACCOUNT_KEY_SECRET = secrets.token_bytes(32)
@@ -290,8 +299,60 @@ def _public_depository_group_keys(groups: list) -> tuple[dict[str, str], dict[st
     return public_by_internal, internal_by_public
 
 
+def _undo_decision_dtos(decisions, known: list[str]) -> list[UndoDecisionDto]:
+    return [
+        UndoDecisionDto(
+            import_file_id=d.import_file_id,
+            filename=_file_text(d.filename, known),
+            instrument=_file_text(d.instrument, known),
+            kind=d.kind,
+            what_was_done=_file_text(d.what_was_done, known),
+            if_wrong=_file_text(d.if_wrong, known),
+        )
+        for d in decisions
+    ]
+
+
+def depository_group_dtos(groups, key_fn) -> list[DepositoryGroupDto]:
+    return [
+        DepositoryGroupDto(
+            group_key=key_fn(g.group_key),
+            pan=mask_pan(g.pan) if g.pan else None,
+            instrument_key=g.instrument_key,
+            instrument_name=g.instrument_name,
+            isin=g.isin,
+            row_indices=list(g.row_indices),
+            add_units=f"{g.add_units:.4f}",
+            skip_units=f"{g.skip_units:.4f}",
+            question_kind=g.question_kind,
+            needs_answer=g.needs_answer,
+            reason=redact_text(g.reason),
+            has_broker_trades=g.has_broker_trades,
+            question_prompt=group_question_prompt(g) if g.needs_answer else None,
+            suggested_answer=g.suggested_answer,
+            add_keeps_cost=g.add_keeps_cost,
+        )
+        for g in groups
+    ]
+
+
+def settled_depository_dtos(rows, *, redact_reason: bool = False) -> list[SettledDepositoryRowDto]:
+    return [
+        SettledDepositoryRowDto(
+            event_id=r.event_id,
+            account_label=r.account_label,
+            event_type=r.event_type,
+            trade_date=r.trade_date.isoformat(),
+            quantity=f"{r.quantity:.4f}",
+            settled_quantity=f"{r.settled_quantity:.4f}",
+            remainder=f"{r.remainder:.4f}",
+            reason=redact_text(r.reason) if redact_reason else r.reason,
+        )
+        for r in rows
+    ]
+
+
 def _reread_dto(
-    prev: ImportPreview,
     context: RereadContext,
     public_by_internal: dict[str, str],
     public_accounts: dict[str, str],
@@ -305,17 +366,7 @@ def _reread_dto(
     }
     return RereadPreviewDto(
         import_file_id=context.import_file_id,
-        undo_decisions=[
-            UndoDecisionDto(
-                import_file_id=d.import_file_id,
-                filename=_file_text(d.filename, known),
-                instrument=_file_text(d.instrument, known),
-                kind=d.kind,
-                what_was_done=_file_text(d.what_was_done, known),
-                if_wrong=_file_text(d.if_wrong, known),
-            )
-            for d in context.undo_decisions
-        ],
+        undo_decisions=_undo_decision_dtos(context.undo_decisions, known),
         lost_edits=[
             LostEditDto(
                 kind=edit.kind,
@@ -330,10 +381,12 @@ def _reread_dto(
                 person=change.person,
                 account=change.account,
                 name=change.name,
-                units_before=plain_units(change.units_before),
-                units_after=plain_units(change.units_after),
+                instrument_kind=change.instrument_kind,
+                units_before=before,
+                units_after=after,
             )
             for change in (() if context.unanswered else context.holding_changes)
+            for before, after, _delta in [unit_change_texts(change.units_before, change.units_after)]
         ],
         nothing_changes=context.nothing_changes and not context.unanswered,
         unanswered=context.unanswered,
@@ -443,6 +496,7 @@ def _cache_preview_response(
                 instrument_key=fd_previews.get(d.instrument_key, (d.instrument_key, None))[0],
                 fd_reference_masked=fd_previews.get(d.instrument_key, (d.instrument_key, None))[1],
                 instrument_name=d.instrument_name,
+                instrument_kind=d.instrument_kind,
                 isin=d.isin,
                 event_type=d.event_type,
                 trade_date=d.trade_date.isoformat(),
@@ -450,6 +504,87 @@ def _cache_preview_response(
                 price=_s(d.price) or "0.00",
                 amount=_s(d.amount) or "0.00",
                 fees=_s(d.fees) or "0.00",
+                currency=d.currency,
+                fx_rate=format(d.fx_rate, "f") if d.fx_rate is not None else None,
+                fx_date=d.fx_date.isoformat() if d.fx_date is not None else None,
+                fx_source=d.fx_source,
+                inr_amount=_s(d.inr_amount),
+                fx_missing_date=(
+                    d.fx_missing_date.isoformat() if d.fx_missing_date is not None else None
+                ),
+                fx_not_fetched=d.fx_not_fetched,
+                foreign_tax_withheld=(
+                    str(d.event.detail["foreign_tax_withheld"])
+                    if isinstance(d.event.detail, dict)
+                    and d.event.detail.get("foreign_tax_withheld") not in (None, "")
+                    else None
+                ),
+                dividend_tax_date=(
+                    str(d.event.detail["dividend_tax_date"])
+                    if isinstance(d.event.detail, dict)
+                    and d.event.detail.get("dividend_tax_date") not in (None, "")
+                    else None
+                ),
+                dividend_tax_country=(
+                    str(d.event.detail["dividend_tax_country"])
+                    if isinstance(d.event.detail, dict)
+                    and d.event.detail.get("dividend_tax_country") not in (None, "")
+                    else None
+                ),
+                rsu_vest_key=(
+                    redact_text(str(d.event.detail["rsu_vest_key"]))
+                    if isinstance(d.event.detail, dict)
+                    and d.event.detail.get("rsu_vest_key") not in (None, "")
+                    else None
+                ),
+                linked_vest_key=(
+                    redact_text(str(d.event.detail["linked_vest_key"]))
+                    if isinstance(d.event.detail, dict)
+                    and d.event.detail.get("linked_vest_key") not in (None, "")
+                    else None
+                ),
+                vested_shares=(
+                    str(d.event.detail["vested_shares"])
+                    if isinstance(d.event.detail, dict)
+                    and d.event.detail.get("vested_shares") not in (None, "")
+                    else None
+                ),
+                withheld_shares=(
+                    str(d.event.detail["withheld_shares"])
+                    if isinstance(d.event.detail, dict)
+                    and d.event.detail.get("withheld_shares") not in (None, "")
+                    else None
+                ),
+                salary_tax_withheld=(
+                    str(d.event.detail["salary_tax_withheld"])
+                    if isinstance(d.event.detail, dict)
+                    and d.event.detail.get("salary_tax_withheld") not in (None, "")
+                    else None
+                ),
+                employer_tax_inr_per_share=(
+                    str(d.event.detail["employer_tax_inr_per_share"])
+                    if isinstance(d.event.detail, dict)
+                    and d.event.detail.get("employer_tax_inr_per_share") not in (None, "")
+                    else None
+                ),
+                grant_number=(
+                    redact_text(str(d.event.detail["grant_number"]))
+                    if isinstance(d.event.detail, dict)
+                    and d.event.detail.get("grant_number") not in (None, "")
+                    else None
+                ),
+                vest_date=(
+                    str(d.event.detail["vest_date"])
+                    if isinstance(d.event.detail, dict)
+                    and d.event.detail.get("vest_date") not in (None, "")
+                    else None
+                ),
+                vest_period=(
+                    redact_text(str(d.event.detail["vest_period"]))
+                    if isinstance(d.event.detail, dict)
+                    and d.event.detail.get("vest_period") not in (None, "")
+                    else None
+                ),
                 settled_quantity=f"{d.settled_quantity:.4f}",
                 question_kind=d.question_kind,
                 group_key=(
@@ -458,47 +593,49 @@ def _cache_preview_response(
                     else None
                 ),
                 statement_units=(
-                    plain_units(d.statement_units) if d.statement_units is not None else None
+                    plain_decimal(d.statement_units) if d.statement_units is not None else None
                 ),
                 statement_explained=(
-                    plain_units(d.statement_explained) if d.statement_explained is not None else None
+                    plain_decimal(d.statement_explained) if d.statement_explained is not None else None
                 ),
             )
             for d in prev.diff_events
         ],
-        depository_groups=[
-            DepositoryGroupDto(
-                group_key=public_by_internal[g.group_key],
-                pan=mask_pan(g.pan) if g.pan else None,
-                instrument_key=g.instrument_key,
-                instrument_name=g.instrument_name,
-                isin=g.isin,
-                row_indices=list(g.row_indices),
-                add_units=f"{g.add_units:.4f}",
-                skip_units=f"{g.skip_units:.4f}",
-                question_kind=g.question_kind,
-                needs_answer=g.needs_answer,
-                reason=redact_text(g.reason),
-                has_broker_trades=g.has_broker_trades,
-                question_prompt=group_question_prompt(g) if g.needs_answer else None,
-                suggested_answer=g.suggested_answer,
-                add_keeps_cost=g.add_keeps_cost,
+        depository_groups=depository_group_dtos(
+            prev.depository_groups, public_by_internal.__getitem__
+        ),
+        settled_depository=settled_depository_dtos(prev.settled_depository),
+        instrument_questions=[
+            InstrumentMatchQuestionDto(
+                instrument_key=q.instrument_key,
+                ticker=q.ticker,
+                incoming_name=q.incoming_name,
+                incoming_isin=q.incoming_isin,
+                kind=q.kind,
+                question_kind=q.question_kind,
+                prompt=q.prompt,
+                candidate_instrument_id=q.candidate_instrument_id,
+                candidate_name=q.candidate_name,
+                candidate_isin=q.candidate_isin,
+                candidate_exchange=q.candidate_exchange,
+                candidates=[
+                    InstrumentMatchCandidateDto(
+                        instrument_id=c.instrument_id,
+                        name=c.name,
+                        ticker=c.ticker,
+                        isin=c.isin,
+                        exchange=c.exchange,
+                        currency=c.currency,
+                    )
+                    for c in q.candidates
+                ],
+                blocking=q.blocking,
+                row_count=q.row_count,
             )
-            for g in prev.depository_groups
+            for q in prev.instrument_questions
         ],
-        settled_depository=[
-            SettledDepositoryRowDto(
-                event_id=r.event_id,
-                account_label=r.account_label,
-                event_type=r.event_type,
-                trade_date=r.trade_date.isoformat(),
-                quantity=f"{r.quantity:.4f}",
-                settled_quantity=f"{r.settled_quantity:.4f}",
-                remainder=f"{r.remainder:.4f}",
-                reason=r.reason,
-            )
-            for r in prev.settled_depository
-        ],
+        foreign_isin_rupee_confirmation_needed=prev.foreign_isin_rupee_confirmation_needed,
+        foreign_isin_instruments=list(prev.foreign_isin_instruments),
         warnings=[_file_text(w, known) for w in prev.warnings],
         used_saved_mapping=prev.used_saved_mapping,
         column_mapping=prev.column_mapping,
@@ -515,7 +652,7 @@ def _cache_preview_response(
             else None
         ),
         reread=(
-            _reread_dto(prev, context, public_by_internal, public_accounts, known)
+            _reread_dto(context, public_by_internal, public_accounts, known)
             if context is not None
             else None
         ),
@@ -537,6 +674,7 @@ def api_import_preview(
     force_reparse: Annotated[bool, Form()] = False,
     pan_confirmations: Annotated[str | None, Form()] = None,
     account_overrides: Annotated[str | None, Form()] = None,
+    instrument_answers: Annotated[str | None, Form()] = None,
     mapping: Annotated[str | None, Form()] = None,
     recipe_id: Annotated[str | None, Form()] = None,
 ) -> ImportPreviewResponse:
@@ -544,6 +682,11 @@ def api_import_preview(
     require_full_session(request, conn, cfg)
     parsed_confirmations = _parse_confirmations(pan_confirmations)
     parsed_overrides = _parse_account_overrides(account_overrides)
+    parsed_instrument_answers = {
+        k: str(v)
+        for k, v in _parse_form_object(instrument_answers, "instrument_answers").items()
+        if str(v).strip()
+    }
     parsed_mapping = _parse_form_object(mapping, "mapping") if mapping else None
     raw = file.file.read(_MAX_IMPORT_BYTES + 1)
     if len(raw) > _MAX_IMPORT_BYTES:
@@ -563,6 +706,7 @@ def api_import_preview(
             force_reparse=force_reparse,
             pan_confirmations=parsed_confirmations,
             account_overrides=parsed_overrides,
+            instrument_answers=parsed_instrument_answers or None,
             mapping=parsed_mapping or None,
             recipe_id=recipe_id or None,
         )
@@ -728,9 +872,16 @@ def api_reread_import(
     conflict_resolutions: Annotated[str | None, Form()] = None,
     depository_answers: Annotated[str | None, Form()] = None,
     use_saved_choices: Annotated[bool, Form()] = True,
+    file: Annotated[UploadFile | None, File()] = None,
 ) -> ImportPreviewResponse:
     cfg = get_config(request)
     require_full_session(request, conn, cfg)
+    uploaded = file.file.read(_MAX_IMPORT_BYTES + 1) if file is not None else None
+    if uploaded is not None and len(uploaded) > _MAX_IMPORT_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Uploaded statement exceeds 50 MB size limit.",
+        )
     parsed_confirmations = _parse_confirmations(pan_confirmations)
     parsed_overrides = _parse_account_overrides(account_overrides)
     parsed_resolutions = _parse_conflict_resolutions(conflict_resolutions)
@@ -750,6 +901,7 @@ def api_reread_import(
             depository_answers=parsed_answers,
             answer_key=_public_group_key,
             use_saved_choices=use_saved_choices,
+            file_bytes=uploaded,
         )
     except (IngestionError, ValueError) as exc:
         raise _preview_error(exc, _known_pans(conn)) from exc
@@ -760,18 +912,65 @@ def api_reread_import(
 def api_import_commit(
     body: CommitImportRequest, request: Request, conn: DbDep
 ) -> ImportCommitResponse:
+    """Add a previewed file to the ledger. Sending the same request again repeats the answer."""
     cfg = get_config(request)
     require_full_session(request, conn, cfg)
+    data_ctx = getattr(request.state, "data_context", None)
+    current_mode = data_ctx.mode if data_ctx is not None else "real"
+    current_generation = data_ctx.generation if data_ctx is not None else 0
+    token = body.preview_token
+    with _COMMIT_LOCK:
+        with _PREVIEW_LOCK:
+            done = _DONE_COMMITS.get(token)
+        if (
+            done is not None
+            and done[2:] == (current_mode, current_generation)
+            # Undone since: the answer is no longer true, so the file must be previewed again.
+            and conn.execute(
+                "SELECT 1 FROM import_files WHERE id = ? AND status = 'committed'",
+                (done[1].import_file_id,),
+            ).fetchone()
+        ):
+            first_body, response = done[:2]
+            if body == first_body:
+                return response
+            return response.model_copy(
+                update={
+                    "already_imported": True,
+                    "inserted_events": 0,
+                    "skipped_duplicates": 0,
+                    "inserted_snapshots": 0,
+                    "settled_events": 0,
+                    "settled_stored_rows": 0,
+                }
+            )
+        response = _commit_preview(body, request, conn, cfg, current_mode, current_generation)
+        with _PREVIEW_LOCK:
+            _PREVIEW_CACHE.pop(token, None)
+            while len(_DONE_COMMITS) >= _MAX_PREVIEW_CACHE:
+                _DONE_COMMITS.pop(next(iter(_DONE_COMMITS)))
+            _DONE_COMMITS[token] = (body, response, current_mode, current_generation)
+        return response
+
+
+def _commit_preview(
+    body: CommitImportRequest,
+    request: Request,
+    conn: sqlite3.Connection,
+    cfg: Config,
+    current_mode: str,
+    current_generation: int,
+) -> ImportCommitResponse:
     with _PREVIEW_LOCK:
         entry = _PREVIEW_CACHE.get(body.preview_token)
     if entry is None:
         raise HTTPException(
-            status_code=400, detail="Import preview expired. Please upload the file again."
+            status_code=400,
+            detail=PreviewOutdatedDto(
+                message="This preview has expired. Preview the file again."
+            ).model_dump(),
         )
     prev, raw, _ts, preview_mode, preview_generation, context = entry
-    data_ctx = getattr(request.state, "data_context", None)
-    current_mode = data_ctx.mode if data_ctx is not None else "real"
-    current_generation = data_ctx.generation if data_ctx is not None else 0
     if preview_mode != current_mode or preview_generation != current_generation:
         raise HTTPException(
             status_code=400,
@@ -811,37 +1010,8 @@ def api_import_commit(
     depository_answers = {
         internal_by_public[k]: v for k, v in body.depository_answers.items()
     }
-    coordinator = getattr(request.app.state, "restore_coordinator", None)
     try:
-        if coordinator is not None:
-            with coordinator.track_import():
-                if context is not None:
-                    res = commit_reread_import(
-                        conn,
-                        cfg,
-                        prev,
-                        raw,
-                        context,
-                        pan_confirmations=pan_confirmations,
-                        include_conflicts=body.include_conflicts,
-                        conflict_resolutions=body.conflict_resolutions,
-                        depository_answers=depository_answers,
-                        account_overrides=account_overrides,
-                        confirm_lost_edits=body.confirm_lost_edits,
-                    )
-                else:
-                    res = commit_import(
-                        conn,
-                        cfg,
-                        prev,
-                        raw,
-                        pan_confirmations=pan_confirmations,
-                        include_conflicts=body.include_conflicts,
-                        conflict_resolutions=body.conflict_resolutions,
-                        depository_answers=depository_answers,
-                        account_overrides=account_overrides,
-                    )
-        else:
+        with track_import(request):
             if context is not None:
                 res = commit_reread_import(
                     conn,
@@ -867,6 +1037,8 @@ def api_import_commit(
                     conflict_resolutions=body.conflict_resolutions,
                     depository_answers=depository_answers,
                     account_overrides=account_overrides,
+                    instrument_answers=body.instrument_answers or None,
+                    confirm_foreign_isin_rupees=body.confirm_foreign_isin_rupees,
                 )
     except CommitBlockedError as exc:
         raise HTTPException(
@@ -903,8 +1075,7 @@ def api_import_commit(
             )
         except Exception:
             log.warning("Could not schedule corporate-action catch-up after import", exc_info=True)
-    with _PREVIEW_LOCK:
-        _PREVIEW_CACHE.pop(body.preview_token, None)
+    info_set = set(prev.info_notes)
     return ImportCommitResponse(
         import_file_id=res.import_file_id,
         file_sha256=res.file_sha256,
@@ -914,7 +1085,7 @@ def api_import_commit(
         inserted_snapshots=res.inserted_snapshots,
         settled_events=res.settled_events,
         settled_stored_rows=res.settled_stored_rows,
-        warnings=res.warnings,
+        warnings=[w for w in res.warnings if w not in info_set],
     )
 
 
@@ -928,6 +1099,7 @@ def list_imports(request: Request, conn: DbDep) -> list[ImportFileDto]:
                COALESCE(json_extract(f.summary, '$.transcribed_by_agent'), 0) AS transcribed_by_agent,
                COALESCE(json_extract(f.summary, '$.auto_applied'), 0) AS auto_applied,
                json_extract(f.summary, '$.producer_label') AS producer_label,
+               json_extract(f.summary, '$.rows_not_added') AS rows_not_added,
                (SELECT count(*) FROM ledger_events le WHERE le.import_file_id = f.id AND le.event_type != 'REVERSAL'
                 AND NOT EXISTS (SELECT 1 FROM ledger_events r WHERE r.event_type = 'REVERSAL' AND r.related_event_id = le.id)) AS cnt
         FROM import_files f
@@ -951,8 +1123,35 @@ def list_imports(request: Request, conn: DbDep) -> list[ImportFileDto]:
                 if r["producer_label"] is not None
                 else None
             ),
+            rows_not_added=[
+                _file_text(text, known) for text in json.loads(r["rows_not_added"] or "[]")
+            ],
         )
         for r in rows
+    ]
+
+
+@router.get(
+    "/api/imports/{import_file_id}/lost-edits", response_model=list[LostEditDto], tags=["imports"]
+)
+def api_edits_lost_by_reverse(
+    import_file_id: SqliteId, request: Request, conn: DbDep
+) -> list[LostEditDto]:
+    """The changes made by hand that reversing this import would lose. Nothing is changed."""
+    require_full_session(request, conn, get_config(request))
+    known = _known_pans(conn)
+    try:
+        lost = edits_lost_by_undo(conn, import_file_id)
+    except IngestionError as exc:
+        raise HTTPException(status_code=400, detail=_file_error_text(str(exc), known)) from exc
+    return [
+        LostEditDto(
+            kind=edit.kind,
+            instrument=_file_text(edit.instrument, known),
+            account=_file_text(edit.account, known),
+            message=_file_text(edit.message, known),
+        )
+        for edit in lost
     ]
 
 
@@ -977,15 +1176,5 @@ def api_reverse_import(
         import_file_id=import_file_id,
         reversed_events=res.reversed_events,
         restored_events=res.restored_events,
-        decisions=[
-            UndoDecisionDto(
-                import_file_id=d.import_file_id,
-                filename=_file_text(d.filename, known),
-                instrument=_file_text(d.instrument, known),
-                kind=d.kind,
-                what_was_done=_file_text(d.what_was_done, known),
-                if_wrong=_file_text(d.if_wrong, known),
-            )
-            for d in res.decisions
-        ],
+        decisions=_undo_decision_dtos(res.decisions, known),
     )

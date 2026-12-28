@@ -74,7 +74,6 @@ function mockResponses(overrides: { holdings?: (url: string) => Promise<unknown>
     if (url.startsWith("/api/unmatched-sales")) return [];
     if (url.startsWith("/api/overview")) return { net_worth: "1" };
     if (url === "/api/imports") return [];
-    if (url === "/api/jobs") return [];
     if (url === "/api/settings/summary") return {};
     throw new Error(`Unhandled ${url}`);
   });
@@ -83,6 +82,54 @@ function mockResponses(overrides: { holdings?: (url: string) => Promise<unknown>
 
 beforeEach(() => {
   apiJsonMock.mockReset();
+});
+
+describe("plugin cards older than the ledger", () => {
+  const overviewTab = { tab: "overview" as const };
+
+  it("asks for one new run and then shows the new cards", async () => {
+    const posts: string[] = [];
+    let token: string | null = "ledger-2";
+    mockResponses();
+    const base = apiJsonMock.getMockImplementation()!;
+    apiJsonMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === "/api/extensions/plugins/refresh") {
+        posts.push(init?.method ?? "GET");
+        token = null;
+        return { ran: 1, ok: 1, failed: 0 };
+      }
+      if (url.startsWith("/api/overview")) return { net_worth: "1", plugins_refresh_token: token };
+      return base(url);
+    });
+    const seen: Array<string | null> = [];
+    const { result } = renderHook(() => {
+      const value = useLedgerData(params(overviewTab));
+      seen.push(value.pluginsRefresh);
+      return value;
+    });
+    await waitFor(() => expect(seen).toContain("updating"));
+    await waitFor(() => expect(result.current.pluginsRefresh).toBeNull());
+    expect(posts).toEqual(["POST"]);
+  });
+
+  it("does not ask again for the same data after an error", async () => {
+    let posts = 0;
+    mockResponses();
+    const base = apiJsonMock.getMockImplementation()!;
+    apiJsonMock.mockImplementation(async (url: string) => {
+      if (url === "/api/extensions/plugins/refresh") {
+        posts += 1;
+        throw new ApiError(500, "No", null, null);
+      }
+      if (url.startsWith("/api/overview")) return { net_worth: "1", plugins_refresh_token: "ledger-2" };
+      return base(url);
+    });
+    const { result } = renderHook(() => useLedgerData(params(overviewTab)));
+    await waitFor(() => expect(result.current.pluginsRefresh).toBe("failed"));
+    await act(() => result.current.refreshData());
+    expect(result.current.pluginsRefresh).toBe("failed");
+    expect(posts).toBe(1);
+  });
 });
 
 describe("useLedgerData scoped cache", () => {
@@ -239,6 +286,10 @@ describe("useLedgerData scoped cache", () => {
 
     mode = "sample";
     rerender(params({ auth: { ...auth, data_mode: "sample" } as Auth }));
+    expect(result.current.meta).toBeNull();
+    expect(result.current.dataHealth).toBeNull();
+    expect(result.current.holdings).toHaveLength(0);
+    expect(Object.values(result.current.loadedTabs).some(Boolean)).toBe(false);
     await waitFor(() => expect(result.current.holdings).toHaveLength(0));
     await act(async () => {
       sample.resolve([holding(9, "Sample Fund")]);
@@ -259,7 +310,6 @@ describe("useLedgerData scoped cache", () => {
         importsCall += 1;
         return importsCall === 1 ? [] : pending.promise;
       }
-      if (url === "/api/jobs") return [];
       if (url === "/api/settings/summary") return {};
       throw new Error(`Unhandled ${url}`);
     });
@@ -892,7 +942,6 @@ describe("useLedgerData epoch invalidation", () => {
         return healthCall === 1 ? emptyHealth : nextHealth.promise;
       }
       if (url === "/api/imports") return [];
-      if (url === "/api/jobs") return [];
       if (url === "/api/settings/summary") return {};
       if (url.startsWith("/api/overview")) return { net_worth: "100" };
       if (url === "/api/data-mode") return { data_mode: "real", ledger_version: "v2" };
@@ -986,7 +1035,6 @@ describe("useLedgerData epoch invalidation", () => {
         return lookThroughCall === 1 ? emptyLookThrough : nextLookThrough.promise;
       }
       if (url === "/api/imports") return [];
-      if (url === "/api/jobs") return [];
       if (url === "/api/settings/summary") return {};
       if (url.startsWith("/api/overview")) return { net_worth: "500000" };
       if (url === "/api/data-mode") return { data_mode: "real", ledger_version: "v2" };
@@ -1061,7 +1109,6 @@ describe("useLedgerData epoch invalidation", () => {
       if (url.startsWith("/api/events")) return [];
       if (url.startsWith("/api/unmatched-sales")) return [];
       if (url === "/api/imports") return [];
-      if (url === "/api/jobs") return [];
       if (url === "/api/settings/summary") return {};
       if (url.startsWith("/api/overview")) return { net_worth: "100" };
       if (url === "/api/data-mode") return { data_mode: "real", ledger_version: "v2" };
@@ -1134,7 +1181,6 @@ describe("useLedgerData epoch invalidation", () => {
         return lookThroughCall === 1 ? slowEpoch0.promise : fastEpoch1.promise;
       }
       if (url === "/api/imports") return [];
-      if (url === "/api/jobs") return [];
       if (url === "/api/settings/summary") return {};
       if (url.startsWith("/api/overview")) return { net_worth: "1" };
       if (url === "/api/data-mode") return { data_mode: "real", ledger_version: "v2" };
@@ -1209,7 +1255,6 @@ describe("useLedgerData epoch invalidation", () => {
         return healthCall === 1 ? slowEpoch0.promise : fastEpoch1.promise;
       }
       if (url === "/api/imports") return [];
-      if (url === "/api/jobs") return [];
       if (url === "/api/settings/summary") return {};
       if (url.startsWith("/api/overview")) return { net_worth: "1" };
       if (url === "/api/data-mode") return { data_mode: "real", ledger_version: "v2" };
@@ -1274,7 +1319,6 @@ describe("useLedgerData epoch invalidation", () => {
       if (url.startsWith("/api/events")) return [];
       if (url.startsWith("/api/unmatched-sales")) return [];
       if (url === "/api/imports") return [];
-      if (url === "/api/jobs") return [];
       if (url === "/api/settings/summary") return {};
       throw new Error(`Unhandled ${url}`);
     });
@@ -1323,7 +1367,6 @@ describe("useLedgerData epoch invalidation", () => {
         return { net_worth: "12345" };
       }
       if (url === "/api/imports") return [];
-      if (url === "/api/jobs") return [];
       if (url === "/api/settings/summary") return {};
       if (url === "/api/data-mode") return { data_mode: "real", ledger_version: "v2" };
       throw new Error(`Unhandled ${url}`);
@@ -1410,7 +1453,6 @@ describe("useLedgerData epoch invalidation", () => {
         return epoch2LookThrough.promise;
       }
       if (url === "/api/imports") return [];
-      if (url === "/api/jobs") return [];
       if (url === "/api/settings/summary") return {};
       if (url.startsWith("/api/overview")) return { net_worth: "500000" };
       if (url === "/api/data-mode") return { data_mode: "real", ledger_version: "v2" };
@@ -1510,7 +1552,6 @@ describe("useLedgerData epoch invalidation", () => {
         return epoch2LookThrough.promise;
       }
       if (url === "/api/imports") return [];
-      if (url === "/api/jobs") return [];
       if (url === "/api/settings/summary") return {};
       if (url.startsWith("/api/overview")) return { net_worth: "500000" };
       if (url === "/api/data-mode") return { data_mode: "real", ledger_version: "v2" };
@@ -1605,7 +1646,6 @@ describe("useLedgerData epoch invalidation", () => {
         return lookThroughCall === 1 ? emptyLookThrough : epoch1LookThrough.promise;
       }
       if (url === "/api/imports") return [];
-      if (url === "/api/jobs") return [];
       if (url === "/api/settings/summary") return {};
       if (url.startsWith("/api/overview")) return { net_worth: "500000" };
       if (url === "/api/data-mode") return { data_mode: "real", ledger_version: "v2" };

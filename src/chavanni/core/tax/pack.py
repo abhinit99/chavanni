@@ -33,9 +33,19 @@ from chavanni.core.analytics.income import (
     IncomeReport,
 )
 from chavanni.core.clock import IST, now_ist
-from chavanni.core.ledger.models import ZERO, Ledger
+from chavanni.core.fx import FxRateLookup
+from chavanni.core.labels import (
+    account_kind_label,
+    event_type_label,
+    instrument_kind_label,
+    without_rule_refs,
+)
+from chavanni.core.ledger.models import EMPLOYEE_COST_EMPLOYER_VALUE, ZERO, Ledger
 from chavanni.core.ledger.quality import (
     FMV_2018_MISSING,
+    FOREIGN_BY_HAND_RULE_ID,
+    FOREIGN_KIND_NOT_KNOWN,
+    RESIDENCY_NOT_KNOWN,
     gains_report_quality,
     realized_row_quality,
     reason_spec,
@@ -46,13 +56,30 @@ from chavanni.core.log_redaction import (
     mask_pans_in_text,
     masking_known_pans,
 )
+from chavanni.core.number_format import format_inr, format_units
 from chavanni.core.rounding import to_paisa
 from chavanni.core.secrets import mask_pan
+from chavanni.core.tax.foreign import (
+    COST_AT_MARKET_RATE,
+    FOREIGN_TAX_DISCLAIMER,
+    NO_FOREIGN_TAX_CREDIT_NOTE,
+    rate_request,
+)
+from chavanni.core.tax.foreign_assets import (
+    ACCOUNTANT_NOTES,
+    NOT_DUE,
+    AssetFigure,
+    AssetPayment,
+    ForeignAssetsWorksheet,
+    ForeignTaxWorksheet,
+    foreign_tax_worksheet,
+)
 from chavanni.core.tax.gains import (
     MERGER_FRACTION_NOTE,
     SPECULATIVE_NOTE,
     GainSectionTotal,
     GainsReport,
+    IncompleteGainRow,
     RealizedGainRow,
     _csv_safe,
     _row_status,
@@ -88,8 +115,13 @@ SALES_LEFT_OUT_CSV = "sales_left_out.csv"
 ACCOUNTS_AND_STATEMENTS_CSV = "accounts_and_statements.csv"
 RULES_CSV = "rules.csv"
 TAX_TOTALS_CSV = "tax_totals.csv"
+FOREIGN_SALES_CSV = "foreign_sales.csv"
+FOREIGN_DIVIDENDS_CSV = "foreign_dividends.csv"
+SCHEDULE_FA_CSV = "schedule_fa.csv"
+FOREIGN_TAX_CSV = "foreign_tax.csv"
 
-PACK_FILES = (
+# In every pack. The four foreign files are added only when the year has something to put in them.
+PACK_FILES = (  # noqa: V107 -- tests hold every pack to this list
     SUMMARY_HTML,
     CAPITAL_GAINS_CSV,
     CAPITAL_GAINS_TOTALS_CSV,
@@ -115,6 +147,11 @@ _SOURCE_LABELS = {
     "zerodha_tradebook": "Zerodha tradebook",
     "cdsl_dpc9": "CDSL Easi transaction file",
     "chavanni_csv": "Chavanni CSV",
+    "etrade_benefit_history": "E*TRADE Benefit History",
+    "etrade_gl": "E*TRADE Gains & Losses",
+    "etrade_cash_transactions": "E*TRADE Cash Transactions",
+    "schwab_awards_transactions": "Schwab Equity Awards transactions",
+    "schwab_brokerage": "Schwab brokerage history",
 }
 
 _WHAT_TO_ENTER = {
@@ -133,19 +170,22 @@ _WHAT_TO_ENTER = {
         "Enter the Sovereign Gold Bond's issue date, maturity date, series and cost of acquisition."
     ),
     "needs_fmv_2018": "Enter the 31-Jan-2018 value for this holding in Holdings.",
+    "needs_fx_rate": "Enter the missing exchange rate in Settings.",
     "nps_tax_unsupported": "NPS tax is not supported by Chavanni; work this entry out by hand.",
-    "work_this_out_by_hand": "Work this sale out by hand; the app has no tax rule for custom assets or bonds.",
 }
 
 _STATUS_LABELS = {
     "needs_fmv_2018": "Needs 31-Jan-2018 value",
     "needs_earlier_purchase": "Needs earlier purchase",
+    "needs_earlier_sales": "Needs earlier sales",
+    "sale_not_recorded": "Sale not recorded",
     "needs_sale_price": "Needs sale price",
     "needs_cost": "Needs cost",
     "needs_purchase_date": "Needs purchase date",
     "needs_cost_and_purchase_date": "Needs cost and purchase date",
     "needs_sgb_details": "Needs SGB details",
     "needs_sgb_details_and_cost": "Needs cost and SGB details",
+    "needs_fx_rate": "Needs exchange rate",
     "nps_tax_unsupported": "NPS tax not supported",
     "work_this_out_by_hand": "Work this out by hand",
 }
@@ -164,16 +204,6 @@ class TaxPackMissing:
     status: str
     detail: str | None = None
 
-    def as_text(self) -> str:
-        bits = [self.instrument_name]
-        if self.sell_date is not None:
-            bits.append(f"sale on {self.sell_date.isoformat()}" if self.kind == "sale" else f"interest on {self.sell_date.isoformat()}")
-        if self.units is not None:
-            bits.append(f"{self.units:.4f} units")
-        if self.amount is not None:
-            bits.append(f"₹{self.amount:.2f}")
-        return " — ".join(bits) + f": {self.what_to_enter}"
-
 
 @dataclass(frozen=True, slots=True)
 class TaxPackResult:
@@ -189,8 +219,33 @@ class TaxPackResult:
 
 def _what_to_enter_for_row(row: Any) -> str:
     status = row.status
+    if "listing_not_known" in tuple(getattr(row, "reasons", ()) or ()):
+        return "Answer whether this share or ETF is listed in India (in Quality or Holdings), or work this sale out by hand."
+    if row.status == "work_this_out_by_hand" and FOREIGN_BY_HAND_RULE_ID in row.rule_ids:
+        if FOREIGN_KIND_NOT_KNOWN in row.reasons:
+            return (
+                "Answer whether this is a company share, or an ETF or fund (in Quality), or work "
+                "this sale out by hand."
+            )
+        if RESIDENCY_NOT_KNOWN in row.reasons:
+            return (
+                "Answer the residency question for this tax year on the Tax page, or work this "
+                "sale out by hand."
+            )
+        return "Work this sale out by hand; the note says why."
+    if status == "work_this_out_by_hand":
+        return row.unsupported_note
+    if row.missing_sales_request is not None:
+        return row.missing_sales_request
+    if row.employer_value_request is not None:
+        if status == "needs_fx_rate":
+            asked = rate_request(row.fx_missing_currency, row.fx_missing_date)
+            return f"{row.employer_value_request} This sale also needs a rate. {asked}"
+        return row.employer_value_request
     if status == "needs_sale_price" and getattr(row, "sale_price_note", None) == MERGER_FRACTION_NOTE:
         return "Enter the cash received for the fraction (if any)."
+    if status == "needs_fx_rate" and row.fx_missing_date is not None:
+        return rate_request(row.fx_missing_currency, row.fx_missing_date)
     return _WHAT_TO_ENTER.get(status, "Enter the missing details for this sale.")
 
 
@@ -220,7 +275,7 @@ def missing_items(
     income: IncomeReport,
     *,
     tax_quality: Any | None = None,
-    gains_quality: Any | None = None,
+    foreign_assets: ForeignAssetsWorksheet | None = None,
 ) -> tuple[TaxPackMissing, ...]:
     """Everything missing from the reports, the one list behind the API, page and pack cover."""
     out: list[TaxPackMissing] = []
@@ -234,7 +289,7 @@ def missing_items(
                 amount=row.sale_consideration,
                 what_to_enter=_what_to_enter_for_row(row),
                 status=row.status,
-                detail=mask_pans_in_text(row.note) if row.note else None,
+                detail=mask_pans_in_text(_left_out_note(row)) or None,
             )
         )
     # A complete row whose 31-Jan-2018 value is missing is still counted (without the step-up),
@@ -262,6 +317,52 @@ def missing_items(
             )
         )
     for ev in income.events:
+        if ev.amount_request is not None:
+            out.append(
+                TaxPackMissing(
+                    kind="foreign_income",
+                    instrument_name=mask_pans_in_text(ev.instrument_name),
+                    sell_date=ev.trade_date,
+                    units=None,
+                    amount=None,
+                    what_to_enter=ev.amount_request,
+                    status="needs_amount",
+                )
+            )
+            continue
+        if ev.tax_bucket == "manual_foreign_income":
+            out.append(
+                TaxPackMissing(
+                    kind="foreign_income",
+                    instrument_name=mask_pans_in_text(ev.instrument_name),
+                    sell_date=ev.trade_date,
+                    units=None,
+                    amount=ev.amount,
+                    what_to_enter=(
+                        "Work out Indian tax (and any Foreign Tax Credit) for this "
+                        "foreign-currency payout by hand; it is left out of tax totals."
+                    ),
+                    status="foreign_income_by_hand",
+                    detail=mask_pans_in_text(ev.quality.note) if ev.quality is not None else None,
+                )
+            )
+            continue
+        if ev.foreign is not None:
+            missing = (ev.foreign.gross_missing_for, ev.foreign.foreign_tax_missing_for)
+            if rate_days := [day for day in missing if day is not None]:
+                out.append(
+                    TaxPackMissing(
+                        kind="foreign_income",
+                        instrument_name=mask_pans_in_text(ev.instrument_name),
+                        sell_date=ev.trade_date,
+                        units=None,
+                        amount=ev.amount,
+                        what_to_enter=rate_request(ev.currency, *rate_days),
+                        status="needs_fx_rate",
+                        detail=mask_pans_in_text(ev.quality.note) if ev.quality.note else None,
+                    )
+                )
+            continue
         if ev.kind != "epf" or ev.event_type != "INTEREST":
             continue
         if ev.taxable_amount is None or ev.exempt_amount is None:
@@ -296,6 +397,8 @@ def missing_items(
                 detail=None,
             )
         )
+    if foreign_assets is not None:
+        out.extend(_missing_foreign_assets(foreign_assets))
     if tax_quality is not None and tax_quality.state in ("incomplete", "unknown") and not out:
         # Safety net: any page reason that says Incomplete/Unknown must never leave the cover
         # saying Complete. It should be covered above; name it in words if not.
@@ -316,6 +419,41 @@ def missing_items(
                 )
             )
     return tuple(out)
+
+
+def _missing_foreign_assets(sheet: ForeignAssetsWorksheet) -> list[TaxPackMissing]:
+    period = f"Schedule FA, {sheet.start.isoformat()} to {sheet.end.isoformat()}"
+    if sheet.residency == "unknown":
+        return [
+            TaxPackMissing(
+                kind="foreign_assets",
+                instrument_name="Schedule FA",
+                sell_date=None,
+                units=None,
+                amount=None,
+                what_to_enter="Answer the residency question for this tax year on the Tax page.",
+                status="needs_residency",
+                detail=period,
+            )
+        ]
+    return [
+        TaxPackMissing(
+            kind="foreign_assets",
+            instrument_name=mask_pans_in_text(item.instrument_name),
+            sell_date=None,
+            units=None,
+            amount=None,
+            what_to_enter=mask_pans_in_text(item.what_to_do),
+            status=f"needs_{item.kind}",
+            detail=f"{period}. {_some_days(item.dates)}".strip(),
+        )
+        for item in sheet.missing
+    ]
+
+
+def _some_days(days: tuple[date, ...], shown: int = 5) -> str:
+    text = ", ".join(d.isoformat() for d in days[:shown])
+    return f"{text} and {len(days) - shown} more days" if len(days) > shown else text
 
 
 def _unverified_figures(ledger: Ledger, gains: GainsReport, income: IncomeReport) -> tuple[str, ...]:
@@ -417,15 +555,13 @@ def _fmv_text(
     acq_date: date | None,
     split_date: date | None,
     *,
-    complete: bool,
+    section: str,
 ) -> str:
     if value is not None:
         return _money(value)
-    if complete and acq_date is not None and not grandfathering_applies(acq_date, split_date):
-        return "not applicable"
-    if complete and acq_date is not None and grandfathering_applies(acq_date, split_date):
+    if section == "112A" and acq_date is not None and grandfathering_applies(acq_date, split_date):
         return "unknown"
-    return "unknown" if not complete else "not applicable"
+    return "not applicable"
 
 
 def _yes_no(value: bool) -> str:
@@ -440,7 +576,7 @@ def _masked_label(label: str) -> str:
     return masked
 
 
-def _safe_label(label: str, pan: str) -> str:
+def _safe_label(label: str) -> str:
     """A plain-ASCII file-name part for the person's label; never the full PAN."""
     masked = _masked_label(label)
     text = masked.encode("ascii", "ignore").decode("ascii") if masked.isascii() else unicodedata.normalize(
@@ -457,7 +593,7 @@ def _safe_label(label: str, pan: str) -> str:
 def tax_pack_filename(fy: str, label: str, pan: str) -> str:
     """chavanni-tax-pack-<FY>-<safe label>-<last 4>.zip; never contains the full PAN."""
     last4 = re.sub(r"[^A-Za-z0-9]", "", pan.upper())[-4:] or "PAN"
-    safe = _safe_label(label, pan)
+    safe = _safe_label(label)
     parts = ["chavanni-tax-pack", fy]
     if safe:
         parts.append(safe)
@@ -485,7 +621,11 @@ def _rule_ids_gains(
         for row in gains.incomplete_rows:
             if (
                 not include_work_by_hand
-                and "custom_asset_tax_by_hand" in row.rule_ids
+                and (
+                    "custom_asset_tax_by_hand" in row.rule_ids
+                    or "listing_not_known_by_hand" in row.rule_ids
+                    or FOREIGN_BY_HAND_RULE_ID in row.rule_ids
+                )
             ):
                 # A custom asset sale is left out of every total, so its by-hand rule is not a
                 # rule behind a section total's counted figure.
@@ -516,7 +656,9 @@ def _rule_ids_income(
     return _unique_ids(ids)
 
 
-def _all_used_rule_ids(gains: GainsReport, income: IncomeReport) -> list[str]:
+def _all_used_rule_ids(
+    gains: GainsReport, income: IncomeReport, worksheet_rule_ids: Iterable[str]
+) -> list[str]:
     return _unique_ids(
         [
             *_rule_ids_gains(
@@ -529,6 +671,7 @@ def _all_used_rule_ids(gains: GainsReport, income: IncomeReport) -> list[str]:
             ),
             *_rule_ids_income(income, include_notes=True),
             *income.dividend_period_rule_ids,
+            *worksheet_rule_ids,
         ]
     )
 
@@ -572,7 +715,8 @@ def _csv_text(
     for row in rows:
         writer.writerow(row)
     for comment in extra_comments:
-        buf.write(f"# {comment}\n")
+        # A share's name can hold a line break, which would start a new CSV row.
+        buf.write(f"# {' '.join(mask_pans_in_text(comment).split())}\n")
     unverified = _unverified_entries(rule_ids, fy)
     if unverified:
         buf.write("# Unverified rules this file relies on:\n")
@@ -632,7 +776,10 @@ def _statement_rows(ledger: Ledger, pan: str) -> list[dict[str, object]]:
                 key=lambda c: (c.coverage_start or date.min, c.coverage_end or date.min),
             )
             source_snaps = [s for s in snaps if s.source_kind == source_kind]
-            statement_date = max((s.as_of for s in source_snaps), default=None)
+            # Each file's own latest date: an account can have many statements from one source.
+            statement_dates: dict[int | None, date] = {
+                s.import_file_id: s.as_of for s in sorted(source_snaps, key=lambda s: s.as_of)
+            }
             if not source_covs:
                 rows.append(
                     {
@@ -647,7 +794,7 @@ def _statement_rows(ledger: Ledger, pan: str) -> list[dict[str, object]]:
                         ),
                         "coverage_start": None,
                         "coverage_end": None,
-                        "statement_date": statement_date,
+                        "statement_date": max(statement_dates.values(), default=None),
                         "imported_date": None,
                     }
                 )
@@ -666,7 +813,7 @@ def _statement_rows(ledger: Ledger, pan: str) -> list[dict[str, object]]:
                         ),
                         "coverage_start": cov.coverage_start,
                         "coverage_end": cov.coverage_end,
-                        "statement_date": statement_date or cov.coverage_end,
+                        "statement_date": statement_dates.get(cov.import_file_id, cov.coverage_end),
                         "imported_date": cov.import_date,
                     }
                 )
@@ -1089,34 +1236,71 @@ def _build_dividends_by_quarter_csv(income: IncomeReport, complete: bool, missin
     )
 
 
+_INCOME_CSV_HEADER: list[str] = [
+    "PAN",
+    "FY",
+    "Row Type",
+    "Event ID",
+    "Date",
+    "Event Type",
+    "Account",
+    "Instrument",
+    "ISIN",
+    "Kind",
+    "Amount",
+    "Taxable Amount",
+    "Exempt Amount",
+    "Tax Classification",
+    "Rule Section",
+    "Rule Status",
+    "Rule IDs",
+    "Rule Evidence",
+    "Rule Version",
+    "Cost Source",
+    "Assumptions",
+    "Rule Explanation",
+    "Status",
+]
+
+
+def _income_total_row(
+    income: IncomeReport,
+    label: str,
+    value: Decimal | None,
+    rule_ids_text: str,
+    assumption: str,
+) -> list[object]:
+    return [
+        _text(income.pan or ""),
+        _text(income.fy),
+        "total",
+        _text(""),
+        _text(""),
+        _text(label),
+        _text(""),
+        _text(""),
+        _text(""),
+        _text(""),
+        _money(value),
+        _text(""),
+        _text(""),
+        _text(""),
+        _text(""),
+        _text(""),
+        _text(rule_ids_text),
+        _text(""),
+        _text(RULE_VERSION),
+        _text("not applicable (income)"),
+        _text(assumption),
+        _text(""),
+        _text(""),
+    ]
+
+
 def _build_other_income_csv(income: IncomeReport, complete: bool, missing_count: int) -> str:
     # A separate total row per report figure, so the file carries every total without adding here.
-    header = [
-        "PAN",
-        "FY",
-        "Row Type",
-        "Event ID",
-        "Date",
-        "Event Type",
-        "Account",
-        "Instrument",
-        "ISIN",
-        "Kind",
-        "Amount",
-        "Taxable Amount",
-        "Exempt Amount",
-        "Tax Classification",
-        "Rule Section",
-        "Rule Status",
-        "Rule IDs",
-        "Rule Evidence",
-        "Rule Version",
-        "Cost Source",
-        "Assumptions",
-        "Rule Explanation",
-        "Status",
-    ]
     base_rows, ids = _income_event_rows(income, income.events)
+    rule_ids_text = "; ".join(ids)
     totals = [
         ("Total income", income.total_income),
         ("Total taxable dividend", income.taxable_dividend),
@@ -1135,34 +1319,16 @@ def _build_other_income_csv(income: IncomeReport, complete: bool, missing_count:
     ]
     for label, value in totals:
         base_rows.append(
-            [
-                _text(income.pan or ""),
-                _text(income.fy),
-                "total",
-                _text(""),
-                _text(""),
-                _text(label),
-                _text(""),
-                _text(""),
-                _text(""),
-                _text(""),
-                _money(value),
-                _text(""),
-                _text(""),
-                _text(""),
-                _text(""),
-                _text(""),
-                _text("; ".join(ids)),
-                _text(""),
-                _text(RULE_VERSION),
-                _text("not applicable (income)"),
-                _text("Sum of the events above, from the same income report."),
-                _text(""),
-                _text(""),
-            ]
+            _income_total_row(
+                income,
+                label,
+                value,
+                rule_ids_text,
+                "Sum of the events above, from the same income report.",
+            )
         )
     return _csv_text(
-        header,
+        _INCOME_CSV_HEADER,
         base_rows,
         fy=income.fy,
         complete=complete,
@@ -1173,32 +1339,8 @@ def _build_other_income_csv(income: IncomeReport, complete: bool, missing_count:
 
 def _build_interest_csv(income: IncomeReport, complete: bool, missing_count: int) -> str:
     events = [e for e in income.events if e.event_type == "INTEREST"]
-    header = [
-        "PAN",
-        "FY",
-        "Row Type",
-        "Event ID",
-        "Date",
-        "Event Type",
-        "Account",
-        "Instrument",
-        "ISIN",
-        "Kind",
-        "Amount",
-        "Taxable Amount",
-        "Exempt Amount",
-        "Tax Classification",
-        "Rule Section",
-        "Rule Status",
-        "Rule IDs",
-        "Rule Evidence",
-        "Rule Version",
-        "Cost Source",
-        "Assumptions",
-        "Rule Explanation",
-        "Status",
-    ]
     rows, ids = _income_event_rows(income, events)
+    rule_ids_text = "; ".join(ids)
     totals = [
         ("Total gross interest", income.gross_interest),
         ("Total taxable interest", income.taxable_interest),
@@ -1207,34 +1349,16 @@ def _build_interest_csv(income: IncomeReport, complete: bool, missing_count: int
     ]
     for label, value in totals:
         rows.append(
-            [
-                _text(income.pan or ""),
-                _text(income.fy),
-                "total",
-                _text(""),
-                _text(""),
-                _text(label),
-                _text(""),
-                _text(""),
-                _text(""),
-                _text(""),
-                _money(value),
-                _text(""),
-                _text(""),
-                _text(""),
-                _text(""),
-                _text(""),
-                _text("; ".join(ids)),
-                _text(""),
-                _text(RULE_VERSION),
-                _text("not applicable (income)"),
-                _text("Sum of the interest events above with known amounts."),
-                _text(""),
-                _text(""),
-            ]
+            _income_total_row(
+                income,
+                label,
+                value,
+                rule_ids_text,
+                "Sum of the interest events above with known amounts.",
+            )
         )
     return _csv_text(
-        header,
+        _INCOME_CSV_HEADER,
         rows,
         fy=income.fy,
         complete=complete,
@@ -1245,61 +1369,18 @@ def _build_interest_csv(income: IncomeReport, complete: bool, missing_count: int
 
 def _build_sgb_coupons_csv(income: IncomeReport, complete: bool, missing_count: int) -> str:
     events = [e for e in income.events if e.event_type == "INTEREST" and e.kind == "sgb"]
-    header = [
-        "PAN",
-        "FY",
-        "Row Type",
-        "Event ID",
-        "Date",
-        "Event Type",
-        "Account",
-        "Instrument",
-        "ISIN",
-        "Kind",
-        "Amount",
-        "Taxable Amount",
-        "Exempt Amount",
-        "Tax Classification",
-        "Rule Section",
-        "Rule Status",
-        "Rule IDs",
-        "Rule Evidence",
-        "Rule Version",
-        "Cost Source",
-        "Assumptions",
-        "Rule Explanation",
-        "Status",
-    ]
     rows, ids = _income_event_rows(income, events)
     rows.append(
-        [
-            _text(income.pan or ""),
-            _text(income.fy),
-            "total",
-            _text(""),
-            _text(""),
-            _text("Total SGB coupon interest"),
-            _text(""),
-            _text(""),
-            _text(""),
-            _text(""),
-            _money(income.sgb_interest),
-            _text(""),
-            _text(""),
-            _text(""),
-            _text(""),
-            _text(""),
-            _text("; ".join(ids)),
-            _text(""),
-            _text(RULE_VERSION),
-            _text("not applicable (income)"),
-            _text("SGB interest is taxable; the report's sgb_interest total."),
-            _text(""),
-            _text(""),
-        ]
+        _income_total_row(
+            income,
+            "Total SGB coupon interest",
+            income.sgb_interest,
+            "; ".join(ids),
+            "SGB interest is taxable; the report's sgb_interest total.",
+        )
     )
     return _csv_text(
-        header,
+        _INCOME_CSV_HEADER,
         rows,
         fy=income.fy,
         complete=complete,
@@ -1310,32 +1391,9 @@ def _build_sgb_coupons_csv(income: IncomeReport, complete: bool, missing_count: 
 
 def _build_epf_interest_csv(income: IncomeReport, complete: bool, missing_count: int) -> str:
     events = [e for e in income.events if e.event_type == "INTEREST" and e.kind == "epf"]
-    header = [
-        "PAN",
-        "FY",
-        "Row Type",
-        "Event ID",
-        "Date",
-        "Event Type",
-        "Account",
-        "Instrument",
-        "ISIN",
-        "Kind",
-        "Amount",
-        "Taxable Amount",
-        "Exempt Amount",
-        "Tax Classification",
-        "Rule Section",
-        "Rule Status",
-        "Rule IDs",
-        "Rule Evidence",
-        "Rule Version",
-        "Cost Source",
-        "Assumptions",
-        "Rule Explanation",
-        "Status",
-    ]
     rows, ids = _income_event_rows(income, events)
+    all_rule_ids = _unique_ids([*ids, *_rule_ids_income(income, include_notes=True)])
+    rule_ids_text = "; ".join(all_rule_ids)
     totals = [
         ("Total EPF taxable interest", income.epf_taxable_interest),
         ("Total EPF exempt interest", income.epf_exempt_interest),
@@ -1343,40 +1401,26 @@ def _build_epf_interest_csv(income: IncomeReport, complete: bool, missing_count:
     ]
     for label, value in totals:
         rows.append(
-            [
-                _text(income.pan or ""),
-                _text(income.fy),
-                "total",
-                _text(""),
-                _text(""),
-                _text(label),
-                _text(""),
-                _text(""),
-                _text(""),
-                _text(""),
-                _money(value),
-                _text(""),
-                _text(""),
-                _text(""),
-                _text(""),
-                _text(""),
-                _text("; ".join(_unique_ids([*ids, *_rule_ids_income(income, include_notes=True)]))),
-                _text(""),
-                _text(RULE_VERSION),
-                _text("not applicable (income)"),
-                _text("From the income report's EPF totals; unknown stays unknown."),
-                _text(""),
-                _text(""),
-            ]
+            _income_total_row(
+                income,
+                label,
+                value,
+                rule_ids_text,
+                "From the income report's EPF totals; unknown stays unknown.",
+            )
         )
     return _csv_text(
-        header,
+        _INCOME_CSV_HEADER,
         rows,
         fy=income.fy,
         complete=complete,
         missing_count=missing_count,
-        rule_ids=_unique_ids([*ids, *_rule_ids_income(income, include_notes=True)]),
+        rule_ids=all_rule_ids,
     )
+
+
+def _left_out_note(row: IncompleteGainRow) -> str:
+    return " ".join(filter(None, (row.note, row.figures_note)))
 
 
 def _build_sales_left_out_csv(gains: GainsReport, complete: bool, missing_count: int) -> str:
@@ -1418,7 +1462,7 @@ def _build_sales_left_out_csv(gains: GainsReport, complete: bool, missing_count:
                 _text(gains.fy),
                 _text(r.sell_date.isoformat()),
                 _account_text(r.account_label),
-                str(r.sell_event_id),
+                "" if r.sell_event_id < 0 else str(r.sell_event_id),
                 _text("" if r.lot_id is None else r.lot_id),
                 _name_text(r.instrument_name),
                 _text(r.isin or ""),
@@ -1441,7 +1485,7 @@ def _build_sales_left_out_csv(gains: GainsReport, complete: bool, missing_count:
                 _text(_status_label_for_row(r)),
                 _text("; ".join(r.reasons)),
                 _text(_what_to_enter_for_row(r)),
-                _text(r.note or ""),
+                _text(_left_out_note(r)),
             ]
         )
     return _csv_text(
@@ -1452,6 +1496,535 @@ def _build_sales_left_out_csv(gains: GainsReport, complete: bool, missing_count:
         missing_count=missing_count,
         rule_ids=_rule_ids_gains(gains, include_incomplete=True),
     )
+
+
+def _fx_text(rate: Decimal | None, published: date | None, needed_for: date | None) -> list[object]:
+    """A rate, the date it was published and the month-end it stands for."""
+    if rate is None:
+        return ["unknown", "unknown", _date(needed_for)]
+    return [format(rate, "f"), _date(published), _date(needed_for)]
+
+
+def _lookup_text(fx: FxRateLookup | None, missing_for: date | None) -> list[object]:
+    if fx is None:
+        return _fx_text(None, None, missing_for)
+    return _fx_text(fx.rate, fx.as_of, fx.requested_date)
+
+
+def _build_foreign_sales_csv(gains: GainsReport, complete: bool, missing_count: int) -> str:
+    header = [
+        "PAN",
+        "FY",
+        "Row Type",
+        "Sell Event ID",
+        "Lot ID",
+        "Account",
+        "Instrument",
+        "Units",
+        "Purchase Date",
+        "Sale Date",
+        "Currency",
+        "Cost (Currency)",
+        "Purchase Fees (Currency)",
+        "Purchase Rate",
+        "Purchase Rate Date",
+        "Purchase Rate For",
+        "Cost",
+        "Cost Source",
+        "Sale Consideration (Currency)",
+        "Sale Expenses (Currency)",
+        "Sale Rate",
+        "Sale Rate Date",
+        "Sale Rate For",
+        "Sale Consideration",
+        "Sale Expenses",
+        "Gain",
+        "Term",
+        "Other Method Gain",
+        "Other Method Term",
+        "Other Method Note",
+        "Evidence",
+        "Note",
+    ]
+    rows: list[list[object]] = []
+    for r in gains.rows:
+        f = r.foreign
+        if f is None:
+            continue
+        rows.append(
+            [
+                _text(gains.pan),
+                _text(gains.fy),
+                "sale",
+                str(r.sell_event_id),
+                str(r.lot_id),
+                _account_text(r.account_label),
+                _name_text(r.instrument_name),
+                _units(r.units),
+                _date(r.acq_date),
+                _date(r.sell_date),
+                _text(f.currency),
+                (
+                    "not applicable"
+                    if f.cost_basis == EMPLOYEE_COST_EMPLOYER_VALUE
+                    else _money(f.native_cost)
+                ),
+                _money(f.native_purchase_fees),
+                *(
+                    ["not applicable"] * 3
+                    if f.purchase_rate is None and f.native_purchase_fees == ZERO
+                    else _fx_text(f.purchase_rate, f.purchase_rate_date, f.purchase_rate_for)
+                ),
+                _money(r.cost_of_acquisition),
+                _text(r.cost_source),
+                _money(f.native_sale),
+                _money(f.native_sale_fees),
+                *_fx_text(f.sale_rate, f.sale_rate_date, f.sale_rate_for),
+                _money(r.sale_consideration),
+                _money(r.transfer_expenses),
+                _money(r.gain),
+                _text(r.term),
+                _money(f.other_gain) if f.cost_basis == COST_AT_MARKET_RATE else "not applicable",
+                _text(f.other_term or ""),
+                _text(f.other_note or ""),
+                _text(_evidence_text(r.rule_evidence)),
+                _text(r.rule_note or ""),
+            ]
+        )
+    other = gains.other_method
+    if other is not None:
+        gain_at, term_at = header.index("Gain"), header.index("Term")
+        other_at = header.index("Other Method Gain")
+        for term, other_total in (("STCG", other.short_gain), ("LTCG", other.long_gain)):
+            total: list[object] = [""] * len(header)
+            total[:3] = [_text(gains.pan), _text(gains.fy), "total"]
+            total[gain_at] = _money(_foreign_gain_total(gains, term))
+            total[term_at] = term
+            total[other_at] = _money(other_total)
+            total[other_at + 1] = term
+            total[header.index("Evidence")] = "Not verified"
+            rows.append(total)
+    return _csv_text(
+        header,
+        rows,
+        fy=gains.fy,
+        complete=complete,
+        missing_count=missing_count,
+        rule_ids=_rule_ids_gains(gains, rows=[r for r in gains.rows if r.foreign is not None]),
+        extra_comments=[
+            FOREIGN_TAX_DISCLAIMER,
+            *([f"Other method totals: {other.note_naming_sales}"] if other and other.note else []),
+        ],
+    )
+
+
+def _build_foreign_dividends_csv(income: IncomeReport, complete: bool, missing_count: int) -> str:
+    header = [
+        "PAN",
+        "FY",
+        "Event ID",
+        "Date",
+        "Account",
+        "Instrument",
+        "Currency",
+        "Dividend (Currency)",
+        "Dividend Rate",
+        "Dividend Rate Date",
+        "Dividend Rate For",
+        "Dividend",
+        "Foreign Tax (Currency)",
+        "Foreign Tax Date",
+        "Foreign Tax Country",
+        "Foreign Tax Rate",
+        "Foreign Tax Rate Date",
+        "Foreign Tax Rate For",
+        "Foreign Tax",
+        "Evidence",
+    ]
+    rows: list[list[object]] = []
+    events = [e for e in income.events if e.foreign is not None]
+    for e in events:
+        f = e.foreign
+        assert f is not None
+        rows.append(
+            [
+                _text(income.pan or ""),
+                _text(income.fy),
+                str(e.event_id),
+                _date(e.trade_date),
+                _account_text(e.account_label),
+                _name_text(e.instrument_name),
+                _text(e.currency),
+                _money(e.native_amount),
+                *_lookup_text(f.gross_rate, f.gross_missing_for),
+                _money(f.gross),
+                *(
+                    ["not recorded"] * 7
+                    if e.foreign_tax_withheld is None
+                    else [
+                        _money(e.foreign_tax_withheld),
+                        _text(e.dividend_tax_date or e.trade_date.isoformat()),
+                        _text(e.dividend_tax_country or ""),
+                        *_lookup_text(f.foreign_tax_rate, f.foreign_tax_missing_for),
+                        _money(f.foreign_tax),
+                    ]
+                ),
+                "Not verified",
+            ]
+        )
+    return _csv_text(
+        header,
+        rows,
+        fy=income.fy,
+        complete=complete,
+        missing_count=missing_count,
+        rule_ids=_rule_ids_income(income, events=events),
+        extra_comments=[FOREIGN_TAX_DISCLAIMER, NO_FOREIGN_TAX_CREDIT_NOTE],
+    )
+
+
+SCHEDULE_FA_RULE_IDS = (
+    "schedule_fa_rates",
+    "schedule_fa_income_rate",
+    "schedule_fa_highest_value",
+)
+FOREIGN_TAX_RULE_IDS = ("foreign_dividend_rate", "foreign_dividend_payment_date", "foreign_tax_rate")
+
+
+def _has_foreign_tax_rows(tax: ForeignTaxWorksheet | None) -> bool:
+    return tax is not None and bool(tax.rows or tax.left_out)
+
+
+def _worksheet_rule_ids(
+    assets: ForeignAssetsWorksheet | None, tax: ForeignTaxWorksheet | None
+) -> tuple[str, ...]:
+    ids: list[str] = []
+    if assets is not None and assets.rows:
+        ids.extend(SCHEDULE_FA_RULE_IDS)
+    if tax is not None and _has_foreign_tax_rows(tax):
+        ids.extend(_foreign_tax_rule_ids(tax))
+    return tuple(ids)
+
+
+def _foreign_tax_rule_ids(sheet: ForeignTaxWorksheet) -> tuple[str, ...]:
+    if sheet.accountant is None:
+        return FOREIGN_TAX_RULE_IDS
+    return (*FOREIGN_TAX_RULE_IDS, "foreign_tax_accountant")
+
+
+def _figure_money(figure: AssetFigure, value: Decimal | None) -> str:
+    if value is None and figure.state == NOT_DUE:
+        return "not due yet"
+    return _money(value)
+
+
+def _figure_cells(figure: AssetFigure, *, priced: bool = False) -> list[object]:
+    cells: list[object] = [
+        _figure_money(figure, figure.native),
+        _rate(figure.rate) if figure.rate is not None else "",
+        figure.rate_date.isoformat() if figure.rate_date else "",
+        _figure_money(figure, figure.amount),
+    ]
+    if priced:
+        cells.append(figure.on.isoformat() if figure.on else "")
+        cells.append(figure.price_date.isoformat() if figure.price_date else "")
+    return cells
+
+
+def _own_day_total(figure: AssetFigure, payments: tuple[AssetPayment, ...]) -> str:
+    amounts = [p.own_day_amount for p in payments]
+    if figure.native is None or any(a is None for a in amounts):
+        return "unknown"
+    return _money(sum((a for a in amounts if a is not None), ZERO))
+
+
+def _build_schedule_fa_csv(
+    pan: str, sheet: ForeignAssetsWorksheet, complete: bool, missing_count: int
+) -> str:
+    def value(name: str) -> list[str]:
+        return [f"{name} (Currency)", f"{name} Rate", f"{name} Rate Date", f"{name}"]
+
+    header = [
+        "PAN",
+        "FY",
+        "Period",
+        "Row",
+        "Instrument",
+        "Kind",
+        "ISIN",
+        "ISIN Country (check)",
+        "Country Code (fill in)",
+        "Address (fill in)",
+        "ZIP Code (fill in)",
+        "Nature Of Entity (fill in)",
+        "Acquired On",
+        "Acquired As",
+        "Units At Start",
+        "Units At End",
+        "Currency",
+        *value("First Value"),
+        *value("Highest Value"),
+        "Highest Value Day",
+        "Highest Value Price Date",
+        *value("Closing Value"),
+        "Closing Value Day",
+        "Closing Value Price Date",
+        *value("Dividends"),
+        "Dividends At Each Payment Day's Rate",
+        "Dividend Dates",
+        *value("Sale Proceeds"),
+        "Sale Proceeds At Each Sale Day's Rate",
+        "Sale Dates",
+        "Note",
+        "Evidence",
+    ]
+    period = f"{sheet.start.isoformat()} to {sheet.end.isoformat()}"
+    kinds = {"company_share": "Company share", "fund": "ETF or fund", "unknown": "not known"}
+
+    def paid(figure: AssetFigure, payments: tuple[AssetPayment, ...]) -> list[object]:
+        return [
+            *_figure_cells(figure),
+            _own_day_total(figure, payments),
+            "; ".join(p.day.isoformat() for p in payments),
+        ]
+
+    rows: list[list[object]] = [
+        [
+            _text(pan),
+            _text(sheet.fy),
+            period,
+            "Lot",
+            _name_text(r.instrument_name),
+            kinds[r.kind],
+            _text(r.isin or ""),
+            _text(r.isin_country or "not known"),
+            "", "", "", "",
+            _date(r.acquired),
+            _text(r.acquired_as),
+            _units(r.units_first),
+            _units(r.units_end),
+            _text(r.currency),
+            *_figure_cells(r.first),
+            *_figure_cells(r.highest, priced=True),
+            *_figure_cells(r.closing, priced=True),
+            *paid(r.dividends, r.dividend_payments),
+            *paid(r.proceeds, r.sale_payments),
+            _name_text(" ".join(r.notes)),
+            "Not verified",
+        ]
+        for r in sheet.rows
+    ]
+    blank = [""] * 6
+    for u in sheet.untied:
+        cells = paid(u.figure, u.payments)
+        dividends = u.column == "dividends"
+        rows.append(
+            [
+                _text(pan),
+                _text(sheet.fy),
+                period,
+                "Not tied to a lot",
+                _name_text(u.instrument_name),
+                *[""] * 12,
+                *[""] * 16,
+                *(cells if dividends else blank),
+                *(blank if dividends else cells),
+                _name_text(u.reason),
+                "Not verified",
+            ]
+        )
+    comments = [
+        sheet.disclaimer,
+        f"Calendar year {period}, for the return of FY {sheet.fy}."
+        + ("" if sheet.year_confirmed else " Not verified: check the return form for its dates."),
+        *sheet.notes,
+        *(
+            f"Missing: {m.instrument_name}: {m.what_to_do} {_some_days(m.dates)}"
+            for m in sheet.missing
+        ),
+    ]
+    if not sheet.year_over:
+        comments.append("The calendar year isn't over, so some figures aren't due yet.")
+    return _csv_text(
+        header,
+        rows,
+        fy=sheet.fy,
+        complete=complete,
+        missing_count=missing_count,
+        rule_ids=SCHEDULE_FA_RULE_IDS,
+        extra_comments=comments,
+    )
+
+
+def _build_foreign_tax_csv(
+    pan: str, sheet: ForeignTaxWorksheet, complete: bool, missing_count: int
+) -> str:
+    header = [
+        "PAN",
+        "FY",
+        "Form",
+        "Country",
+        "Taxpayer Number Abroad (fill in)",
+        "Treaty Article (fill in)",
+        "Income Type",
+        "Dividends",
+        "Currency",
+        "Income (Currency)",
+        "Income",
+        "Foreign Tax (Currency)",
+        "Foreign Tax",
+        "Tax Recorded",
+        "Evidence",
+    ]
+    recorded = {"taxed": "yes", "none": "yes, nil", "not_recorded": "no"}
+    rows: list[list[object]] = [
+        [
+            _text(pan),
+            _text(sheet.fy),
+            _text(sheet.form),
+            _name_text(r.country or "not given"),
+            "", "",
+            "Dividend",
+            r.dividends,
+            _text(r.currency),
+            _money(r.native_income),
+            _money(r.income),
+            "not recorded" if r.tax_status == "not_recorded" else _money(r.native_tax),
+            "not recorded" if r.tax_status == "not_recorded" else _money(r.tax),
+            recorded[r.tax_status],
+            "Not verified",
+        ]
+        for r in sheet.rows
+    ]
+    comments = [sheet.disclaimer, *sheet.notes, *(f"Left out: {item}" for item in sheet.left_out)]
+    if sheet.accountant is not None:
+        comments.append(ACCOUNTANT_NOTES[sheet.accountant])
+    return _csv_text(
+        header,
+        rows,
+        fy=sheet.fy,
+        complete=complete,
+        missing_count=missing_count,
+        rule_ids=_foreign_tax_rule_ids(sheet),
+        extra_comments=comments,
+    )
+
+
+def _worksheets_note(
+    assets: ForeignAssetsWorksheet | None, tax: ForeignTaxWorksheet | None
+) -> str:
+    parts = []
+    if assets is not None and assets.rows:
+        parts.append(
+            f"<p><code>{SCHEDULE_FA_CSV}</code> has table A3 of Schedule FA for "
+            f"{assets.start.isoformat()} to {assets.end.isoformat()}."
+            + ("" if assets.year_over else " That year isn't over yet.")
+            + "</p>"
+        )
+    if tax is not None and _has_foreign_tax_rows(tax):
+        parts.append(
+            f"<p><code>{FOREIGN_TAX_CSV}</code> has foreign dividends and tax by country for "
+            f"{_html_esc(tax.form)}.</p>"
+        )
+    return "".join(parts)
+
+
+def _foreign_gain_total(gains: GainsReport, term: str) -> Decimal | None:
+    if any(r.incomplete_foreign for r in gains.incomplete_rows):
+        return None
+    return sum(
+        (
+            r.gain
+            for r in gains.rows
+            if r.foreign is not None and r.term == term and not r.loss_not_set_off
+        ),
+        ZERO,
+    )
+
+
+def _foreign_summary_body(
+    gains: GainsReport, sales: list[RealizedGainRow], dividends: list[IncomeEventRow]
+) -> str:
+    esc = _html_esc
+    residency = {
+        "yes": "Resident and ordinarily resident in India.",
+        "no": "Not resident and ordinarily resident in India, so nothing here is worked out.",
+        "unknown": "Residency not answered, so nothing here is worked out.",
+    }[gains.foreign_tax.residency if gains.foreign_tax is not None else "unknown"]
+    parts = [f"<p>{esc(FOREIGN_TAX_DISCLAIMER)}</p><p>{esc(residency)}</p>"]
+    other = gains.other_method
+    if other is not None:
+        parts.append(
+            "<h3>Foreign share gains by both methods</h3>"
+            + _html_table(
+                ["Term", "Month-end rate before each purchase and sale", "Gain in the foreign currency at the sale's rate"],
+                [
+                    ["Short term", _html_money(_foreign_gain_total(gains, "STCG")), _html_money(other.short_gain)],
+                    ["Long term", _html_money(_foreign_gain_total(gains, "LTCG")), _html_money(other.long_gain)],
+                ],
+                numeric={1, 2},
+            )
+            + "<p class=\"note\">Not verified. Only the first method is in the totals and the "
+            f"estimated tax. {esc(mask_pans_in_text(other.note_naming_sales))}</p>"
+        )
+    if sales:
+        parts.append(
+            "<h3>Foreign share sales</h3>"
+            + _html_table(
+                ["Sale date", "Instrument", "Units", "Cost", "Proceeds", "Gain", "Term", "Other method gain", "Other method term", "Note"],
+                [
+                    [
+                        r.sell_date.isoformat(),
+                        r.instrument_name,
+                        _html_units(r.units),
+                        _html_money(r.cost_of_acquisition),
+                        _html_money(r.sale_consideration),
+                        _html_money(r.gain),
+                        r.term,
+                        "—" if r.foreign.other_gain is None else _html_money(r.foreign.other_gain),
+                        r.foreign.other_term or "—",
+                        " ".join(filter(None, (r.rule_note, r.foreign.other_note))),
+                    ]
+                    for r in sales
+                    if r.foreign is not None
+                ],
+                numeric={2, 3, 4, 5, 7},
+            )
+        )
+    if dividends:
+        parts.append(
+            "<h3>Foreign dividends</h3>"
+            + _html_table(
+                ["Date", "Instrument", "Currency", "Dividend", "Dividend (₹)", "Foreign tax", "Foreign tax (₹)"],
+                [
+                    [
+                        e.trade_date.isoformat(),
+                        e.instrument_name,
+                        e.currency,
+                        _money(e.native_amount),
+                        _html_money(e.foreign.gross),
+                        "not recorded" if e.foreign_tax_withheld is None else _money(e.foreign_tax_withheld),
+                        "not recorded" if e.foreign_tax_withheld is None else _html_money(e.foreign.foreign_tax),
+                    ]
+                    for e in dividends
+                    if e.foreign is not None
+                ],
+                numeric={3, 4, 5, 6},
+            )
+            + f'<p class="note">Not verified. {esc(NO_FOREIGN_TAX_CREDIT_NOTE)}</p>'
+        )
+    if sales or dividends:
+        names = [
+            name
+            for name, used in ((FOREIGN_SALES_CSV, sales), (FOREIGN_DIVIDENDS_CSV, dividends))
+            if used
+        ]
+        parts.append(
+            "<p>Exchange rates and their dates are in "
+            + " and ".join(f"<code>{name}</code>" for name in names)
+            + ".</p>"
+        )
+    return "".join(parts)
 
 
 def _build_accounts_csv(ledger: Ledger, pan: str, fy: str, complete: bool, missing_count: int) -> str:
@@ -1493,7 +2066,13 @@ def _build_accounts_csv(ledger: Ledger, pan: str, fy: str, complete: bool, missi
     )
 
 
-def _build_rules_csv(ledger: Ledger, gains: GainsReport, income: IncomeReport, complete: bool, missing_count: int) -> str:
+def _build_rules_csv(
+    gains: GainsReport,
+    income: IncomeReport,
+    worksheet_rule_ids: tuple[str, ...],
+    complete: bool,
+    missing_count: int,
+) -> str:
     header = [
         "Rule ID",
         "Section 1961",
@@ -1510,7 +2089,7 @@ def _build_rules_csv(ledger: Ledger, gains: GainsReport, income: IncomeReport, c
         "Assumptions",
         "Unsupported",
     ]
-    ids = _all_used_rule_ids(gains, income)
+    ids = _all_used_rule_ids(gains, income, worksheet_rule_ids)
     rows: list[list[object]] = []
     for rule in _rules_entries(ids, gains.fy):
         rows.append(
@@ -1542,7 +2121,6 @@ def _build_rules_csv(ledger: Ledger, gains: GainsReport, income: IncomeReport, c
 
 
 def _build_tax_totals_csv(
-    ledger: Ledger,
     gains: GainsReport,
     income: IncomeReport,
     display: dict[str, Decimal | None],
@@ -1669,7 +2247,43 @@ def _build_tax_totals_csv(
 
 
 def _html_money(value: Decimal | None) -> str:
-    return _money(value)
+    return "unknown" if value is None else format_inr(to_paisa(value), 2)
+
+
+def _html_units(value: Decimal | None) -> str:
+    return "unknown" if value is None else format_units(value, 4)
+
+
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_EVIDENCE_LABELS = {
+    "verified": "Verified",
+    "supported": "Based on secondary sources",
+    "unverified": "Not verified",
+    "not_verified": "Not verified",
+}
+_TAX_BUCKET_LABELS = {
+    "taxable_ifos": "Taxable",
+    "exempt_s10_34": "Exempt company dividend",
+    "exempt_s10_35": "Exempt fund income",
+    "not_verified_115bbda": "Taxable above ₹10 lakh, not verified",
+    "epf_split": "Taxable in part",
+    "exempt": "Exempt",
+    "manual_foreign_income": "Work out by hand (foreign currency)",
+    "foreign_dividend_needs_rate": "Needs an exchange rate",
+    "foreign_income_amount_needed": "Needs the right amount",
+    "unknown": "Unknown",
+}
+
+
+def _evidence_text(level: str | None) -> str:
+    return _EVIDENCE_LABELS.get(level or "", level or "")
+
+
+def _tax_rules_part(anchor: str) -> str:
+    """The part of docs/tax-rules.md behind a rule, in words. The page has no links on purpose."""
+    part = anchor.partition("#")[2].replace("-", " ")
+    part = re.sub(r"\b(\d+[a-z]+|sgb|epf|nps|ltcg|stcg)\b", lambda m: m.group().upper(), part)
+    return part[:1].upper() + part[1:].replace(" jan ", " Jan ")
 
 
 def _html_esc(value: object) -> str:
@@ -1687,12 +2301,12 @@ def _html_table(
     numeric = numeric or set()
     wide = len(headers) >= 5
     out = [
-        '<div class="table-wrap">',
+        f'<div class="table-wrap{" short" if len(rows) <= 20 else ""}">',
         f'<table class="{"wide" if wide else "plain"}">',
         "<thead><tr>",
     ]
-    for h in headers:
-        out.append(f"<th>{_html_esc(h)}</th>")
+    for idx, h in enumerate(headers):
+        out.append(f"<th{' class="num"' if idx in numeric else ''}>{_html_esc(h)}</th>")
     out.append("</tr></thead><tbody>")
     if not rows:
         out.append(f'<tr><td colspan="{len(headers)}">None.</td></tr>')
@@ -1700,6 +2314,8 @@ def _html_table(
         out.append("<tr>")
         for idx, cell in enumerate(row):
             cls = ' class="num"' if idx in numeric else ""
+            if _ISO_DATE_RE.fullmatch(str(cell)):
+                cls = ' class="date"'
             out.append(f"<td{cls}>{_html_esc(cell)}</td>")
         out.append("</tr>")
     out.append("</tbody></table></div>")
@@ -1709,20 +2325,18 @@ def _html_table(
 def _html_unverified_rules(rule_ids: Iterable[str], fy: str) -> str:
     entries = _unverified_entries(rule_ids, fy)
     if not entries:
-        return '<p class="muted">No unverified rules relied on in this section.</p>'
+        return ""
     items = []
     for rule in entries:
         section = rule.get("section_label") or ""
         items.append(
             "<li>"
-            f"<strong>{_html_esc(rule['id'])}</strong> "
-            f"<span class=\"pill\">{_html_esc(rule['evidence_label'])}</span>"
-            + (f" <span class=\"muted\">{_html_esc(section)}</span>" if section else "")
+            + (f"<strong>{_html_esc(section)}</strong> " if section else "")
+            + f"<span class=\"pill\">{_html_esc(rule['evidence_label'])}</span>"
             + f"<br>{_html_esc(rule['sentence'])}"
-            + f"<br><span class=\"muted\">{_html_esc(rule.get('anchor') or '')}</span>"
             "</li>"
         )
-    return "<ul>" + "".join(items) + "</ul>"
+    return "<h2>Rules that aren't verified</h2><ul>" + "".join(items) + "</ul>"
 
 
 def _html_missing_list(missing: tuple[TaxPackMissing, ...]) -> str:
@@ -1732,15 +2346,16 @@ def _html_missing_list(missing: tuple[TaxPackMissing, ...]) -> str:
     for m in missing:
         bits = [f"<strong>{_html_esc(m.instrument_name)}</strong>"]
         if m.sell_date is not None:
+            what = {"sale": "sale on", "foreign_income": "payment on"}.get(m.kind, "interest on")
             bits.append(
-                f"{'sale on' if m.kind == 'sale' else 'interest on'} "
+                f"{what} "
                 f"{_html_esc(m.sell_date.isoformat())}"
             )
         if m.units is not None:
-            bits.append(f"{_html_esc(_units(m.units))} units")
+            bits.append(f"{_html_esc(_html_units(m.units))} units")
         if m.amount is not None:
-            bits.append(f"₹{_html_esc(_money(m.amount))}")
-        detail = f" <span class=\"muted\">({_html_esc(m.detail)})</span>" if m.detail else ""
+            bits.append(f"{_html_esc(_html_money(m.amount))}")
+        detail = f" <span class=\"muted\">({_html_esc(without_rule_refs(m.detail))})</span>" if m.detail else ""
         items.append(
             "<li>"
             + " — ".join(bits)
@@ -1763,6 +2378,8 @@ def _summary_html(
     display: dict[str, Decimal | None],
     section_totals: list[GainSectionTotal],
     unverified_figures: tuple[str, ...],
+    foreign_assets: ForeignAssetsWorksheet | None,
+    foreign_tax: ForeignTaxWorksheet | None,
 ) -> str:
     complete = not missing
     status_word = "Complete" if complete else "Incomplete"
@@ -1772,27 +2389,46 @@ def _summary_html(
         else f"Status: Incomplete ({len(missing)} {'thing' if len(missing) == 1 else 'things'} missing)"
     )
     labels = fy_tax_labels(gains.fy)
-    all_rule_ids = _all_used_rule_ids(gains, income)
+    all_rule_ids = _all_used_rule_ids(
+        gains, income, _worksheet_rule_ids(foreign_assets, foreign_tax)
+    )
     statement_rows = _statement_rows(ledger, gains.pan)
     esc = _html_esc
 
-    def section(title: str, body: str, rule_ids: Iterable[str]) -> str:
+    nothing_in: list[str] = []
+
+    def section(
+        title: str, body: str, rule_ids: Iterable[str], *, rows: int | None = None, empty: bool = False
+    ) -> str:
+        if empty:
+            nothing_in.append(title)
+            return ""
+        unverified = _unverified_entries(rule_ids, gains.fy)
+        names = "; ".join(
+            dict.fromkeys(str(r.get("section_label") or r["sentence"]).rstrip(".") for r in unverified)
+        )
+        keep = " short" if rows is not None and rows <= 12 else ""
         return (
-            '<section class="sheet">'
+            f'<section class="sheet{keep}">'
             '<div class="section-head">'
             f"<h2>{esc(title)}</h2>"
             f'<span class="status {"status-incomplete" if not complete else "status-complete"}">{esc(status_word)}</span>'
             "</div>"
             f"{body}"
-            f"<h3>Unverified rules this section relies on</h3>{_html_unverified_rules(rule_ids, gains.fy)}"
-            "</section>"
+            + (
+                f'<p class="note">Relies on rules that aren\'t verified: {esc(names)}. '
+                "The first page explains them.</p>"
+                if names
+                else ""
+            )
+            + "</section>"
         )
 
     def account_rows() -> list[list[object]]:
         return [
             [
                 r["account_label"],
-                r["account_kind"],
+                account_kind_label(str(r["account_kind"])),
                 r["source_label"],
                 _date(r["coverage_start"]),  # type: ignore[arg-type]
                 _date(r["coverage_end"]),  # type: ignore[arg-type]
@@ -1841,7 +2477,6 @@ def _summary_html(
             ],
             account_rows(),
         ),
-        "<h3>Unverified rules this section relies on</h3>",
         _html_unverified_rules(all_rule_ids, gains.fy),
         "</section>",
     ]
@@ -1869,10 +2504,10 @@ def _summary_html(
             t.section_label,
             t.rate_label,
             t.rows_count,
-            _money(t.sale_consideration),
-            _money(t.cost_of_acquisition),
-            _money(t.transfer_expenses),
-            _money(t.gain),
+            _html_money(t.sale_consideration),
+            _html_money(t.cost_of_acquisition),
+            _html_money(t.transfer_expenses),
+            _html_money(t.gain),
         ]
         for t in section_totals
     ]
@@ -1880,20 +2515,19 @@ def _summary_html(
         [
             r.sell_date.isoformat(),
             r.instrument_name,
-            _units(r.units),
-            _money(r.cost_of_acquisition),
-            _money(r.sale_consideration),
-            _money(r.transfer_expenses),
-            _money(r.gain),
+            _html_units(r.units),
+            _html_money(r.cost_of_acquisition),
+            _html_money(r.sale_consideration),
+            _html_money(r.transfer_expenses),
+            _html_money(r.gain),
             r.section_label or r.section,
             r.term,
-            _rate_text(r.tax_rate_pct, complete=True, section=r.section),
-            _fmv_text(r.fmv_2018_total, r.acq_date, r.split_date, complete=True),
-            {
-                "verified": "Verified",
-                "supported": "Based on secondary sources",
-                "unverified": "Not verified",
-            }.get(r.rule_evidence or "", r.rule_evidence or ""),
+            _rate_text(r.tax_rate_pct, complete=True, section=r.section)
+            + ("" if r.tax_rate_pct is None else "%"),
+            _html_money(r.fmv_2018_total)
+            if r.fmv_2018_total is not None
+            else _fmv_text(None, r.acq_date, r.split_date, section=r.section),
+            _evidence_text(r.rule_evidence),
         ]
         for r in gains.rows
     ]
@@ -1902,12 +2536,12 @@ def _summary_html(
         "Rows with gaps are left out and listed under Sales left out.</p>"
         + _html_table(["Total", "Amount"], [[a, _html_money(b)] for a, b in section_rows], numeric={1})
         + (
-            f'<p class="note"><strong>Estimate note:</strong> {esc(gains.estimate_note)}</p>'
+            f'<p class="note"><strong>Estimate note:</strong> {esc(without_rule_refs(gains.estimate_note))}</p>'
             if gains.estimate_note
             else ""
         )
         + (
-            f'<p class="note"><strong>Exemption-order reading:</strong> {esc(gains.exemption_order_note)}</p>'
+            f'<p class="note"><strong>Exemption-order reading:</strong> {esc(without_rule_refs(gains.exemption_order_note))}</p>'
             if gains.exemption_order_note
             else ""
         )
@@ -1918,7 +2552,7 @@ def _summary_html(
             if gains.estimate_leaves_out
             else ""
         )
-        + f'<p class="note">{esc(loss_set_off_note(gains.fy))}</p>'
+        + f'<p class="note">{esc(without_rule_refs(loss_set_off_note(gains.fy)))}</p>'
         + "<h3>Section totals by rate</h3>"
         + _html_table(
             ["Section", "Rate", "Rows", "Sale value", "Cost", "Expenses", "Gain"],
@@ -1965,10 +2599,10 @@ def _summary_html(
             r.sell_date.isoformat(),
             r.instrument_name,
             r.isin or "",
-            _units(r.units),
-            _money(r.gain),
-            r.rule_evidence or "",
-            r.rule_note or "",
+            _html_units(r.units),
+            _html_money(r.gain),
+            _evidence_text(r.rule_evidence),
+            without_rule_refs(r.rule_note or ""),
         ]
         for r in gains.rows
         if r.section == "112A"
@@ -1977,7 +2611,7 @@ def _summary_html(
         [
             r.sell_date.isoformat(),
             r.instrument_name,
-            _units(r.units),
+            _html_units(r.units),
             _status_label_for_row(r),
             _what_to_enter_for_row(r),
         ]
@@ -2008,19 +2642,42 @@ def _summary_html(
                 numeric={2},
             ),
             schedule_ids,
+            rows=len(schedule_rows) + len(incomplete_112a),
+            empty=not schedule_rows and not incomplete_112a,
         )
     )
+
+    # Foreign shares and dividends, only for a person who has them
+    foreign_rows = [r for r in gains.rows if r.foreign is not None]
+    foreign_dividends = [e for e in income.events if e.foreign is not None]
+    worksheets_note = _worksheets_note(foreign_assets, foreign_tax)
+    if worksheets_note:
+        sections.append(section("Foreign assets and foreign tax worksheets", worksheets_note, (), rows=1))
+    if gains.foreign_tax is not None or income.foreign_tax is not None:
+        sections.append(
+            section(
+                "Foreign shares and dividends",
+                _foreign_summary_body(gains, foreign_rows, foreign_dividends),
+                _unique_ids(
+                    [
+                        *(rid for r in foreign_rows for rid in r.rule_ids),
+                        *(rid for e in foreign_dividends for rid in e.rule_ids),
+                    ]
+                ),
+                rows=len(foreign_rows) + len(foreign_dividends),
+            )
+        )
 
     # Same-day trades
     spec_rows = [
         [
             r.sell_date.isoformat(),
             r.instrument_name,
-            _units(r.units),
-            _money(r.buy_amount),
-            _money(r.sale_amount),
-            _money(r.gain),
-            r.rule_evidence or "",
+            _html_units(r.units),
+            _html_money(r.buy_amount),
+            _html_money(r.sale_amount),
+            _html_money(r.gain),
+            _evidence_text(r.rule_evidence),
         ]
         for r in gains.speculative_rows
     ]
@@ -2028,14 +2685,16 @@ def _summary_html(
     sections.append(
         section(
             "Same-day trades",
-            f"<p>Net same-day speculative gain: {esc(_money(gains.speculative_gain))}. "
-            f"Matches: {gains.speculative_rows_count}. {esc(SPECULATIVE_NOTE)}</p>"
+            f"<p>Net same-day speculative gain: {esc(_html_money(gains.speculative_gain))}. "
+            f"Matches: {gains.speculative_rows_count}. {esc(without_rule_refs(SPECULATIVE_NOTE))}</p>"
             + _html_table(
                 ["Date", "Instrument", "Units", "Buy amount", "Sale amount", "Gain", "Evidence"],
                 spec_rows,
                 numeric={2, 3, 4, 5},
             ),
             spec_ids,
+            rows=len(spec_rows),
+            empty=not gains.speculative_rows_count and gains.speculative_gain == ZERO,
         )
     )
 
@@ -2045,9 +2704,9 @@ def _summary_html(
             q.label,
             q.start_date.isoformat(),
             q.end_date.isoformat(),
-            _money(q.taxable_dividend),
-            _money(q.exempt_dividend),
-            _money(q.total_dividend),
+            _html_money(q.taxable_dividend),
+            _html_money(q.exempt_dividend),
+            _html_money(q.total_dividend),
         ]
         for q in income.dividend_quarters
     ]
@@ -2070,16 +2729,20 @@ def _summary_html(
     sections.append(
         section(
             "Dividends by period",
-            f"<p class=\"note\">{esc(income.dividend_quarter_basis)}</p>"
-            f"<p>Total dividends: taxable {esc(_money(income.taxable_dividend))}, "
-            f"exempt {esc(_money(income.exempt_dividend))}, "
-            f"total {esc(_money(income.total_dividend))}.</p>"
+            f"<p class=\"note\">{esc(without_rule_refs(income.dividend_quarter_basis))}</p>"
+            f"<p>Total dividends: taxable {esc(_html_money(income.taxable_dividend))}, "
+            f"exempt {esc(_html_money(income.exempt_dividend))}, "
+            f"total {esc(_html_money(income.total_dividend))}.</p>"
             + _html_table(
                 ["Period", "From", "To", "Taxable", "Exempt", "Total"],
                 period_rows,
                 numeric={3, 4, 5},
             ),
             period_ids,
+            rows=len(period_rows),
+            empty=income.total_dividend == ZERO and not any(
+                e.event_type in ("DIVIDEND", "DIVIDEND_REINVEST") for e in income.events
+            ),
         )
     )
 
@@ -2088,13 +2751,13 @@ def _summary_html(
         [
             e.trade_date.isoformat(),
             e.instrument_name,
-            e.kind,
-            e.event_type,
-            _money(e.amount),
-            _money(e.taxable_amount),
-            _money(e.exempt_amount),
-            e.tax_bucket,
-            e.rule_status or "",
+            instrument_kind_label(e.kind),
+            event_type_label(e.event_type),
+            _html_money(e.amount),
+            _html_money(e.taxable_amount),
+            _html_money(e.exempt_amount),
+            _TAX_BUCKET_LABELS.get(e.tax_bucket, e.tax_bucket),
+            _evidence_text(e.rule_status),
         ]
         for e in income.events
     ]
@@ -2104,14 +2767,16 @@ def _summary_html(
     sections.append(
         section(
             "Dividends, SGB coupons and other income",
-            f"<p>Total income: {esc(_money(income.total_income))}. "
-            f"Unknown interest left out: {esc(_money(income.unknown_interest))}.</p>"
+            f"<p>Total income: {esc(_html_money(income.total_income))}. "
+            f"Unknown interest left out: {esc(_html_money(income.unknown_interest))}.</p>"
             + _html_table(
                 ["Date", "Instrument", "Kind", "Type", "Amount", "Taxable", "Exempt", "Classification", "Rule status"],
                 income_rows,
                 numeric={4, 5, 6},
             ),
             income_ids,
+            rows=len(income_rows),
+            empty=not income_rows and income.total_income == ZERO,
         )
     )
 
@@ -2120,11 +2785,11 @@ def _summary_html(
         [
             e.trade_date.isoformat(),
             e.instrument_name,
-            e.kind,
-            _money(e.amount),
-            _money(e.taxable_amount),
-            _money(e.exempt_amount),
-            e.rule_status or "",
+            instrument_kind_label(e.kind),
+            _html_money(e.amount),
+            _html_money(e.taxable_amount),
+            _html_money(e.exempt_amount),
+            _evidence_text(e.rule_status),
         ]
         for e in income.events
         if e.event_type == "INTEREST"
@@ -2140,16 +2805,18 @@ def _summary_html(
     sections.append(
         section(
             "Interest",
-            f"<p>Gross interest {esc(_money(income.gross_interest))}; "
-            f"taxable {esc(_money(income.taxable_interest))}; "
-            f"exempt {esc(_money(income.exempt_interest))}; "
-            f"unknown {esc(_money(income.unknown_interest))}.</p>"
+            f"<p>Gross interest {esc(_html_money(income.gross_interest))}; "
+            f"taxable {esc(_html_money(income.taxable_interest))}; "
+            f"exempt {esc(_html_money(income.exempt_interest))}; "
+            f"unknown {esc(_html_money(income.unknown_interest))}.</p>"
             + _html_table(
                 ["Date", "Instrument", "Kind", "Amount", "Taxable", "Exempt", "Rule status"],
                 interest_rows,
                 numeric={3, 4, 5},
             ),
             interest_ids,
+            rows=len(interest_rows),
+            empty=not interest_rows and income.gross_interest == ZERO,
         )
     )
 
@@ -2159,9 +2826,9 @@ def _summary_html(
             e.trade_date.isoformat(),
             e.instrument_name,
             e.isin or "",
-            _money(e.amount),
-            _money(e.taxable_amount),
-            e.rule_status or "",
+            _html_money(e.amount),
+            _html_money(e.taxable_amount),
+            _evidence_text(e.rule_status),
         ]
         for e in income.events
         if e.event_type == "INTEREST" and e.kind == "sgb"
@@ -2177,13 +2844,15 @@ def _summary_html(
     sections.append(
         section(
             "SGB coupons",
-            f"<p>Total SGB coupon interest: {esc(_money(income.sgb_interest))}. SGB interest is taxable.</p>"
+            f"<p>Total SGB coupon interest: {esc(_html_money(income.sgb_interest))}. SGB interest is taxable.</p>"
             + _html_table(
                 ["Date", "Instrument", "ISIN", "Amount", "Taxable", "Rule status"],
                 sgb_rows,
                 numeric={3, 4},
             ),
             sgb_ids,
+            rows=len(sgb_rows),
+            empty=not sgb_rows and income.sgb_interest == ZERO,
         )
     )
 
@@ -2192,12 +2861,12 @@ def _summary_html(
         [
             e.trade_date.isoformat(),
             e.instrument_name,
-            _money(e.amount),
-            _money(e.taxable_amount),
-            _money(e.exempt_amount),
-            e.tax_bucket,
-            e.quality.state,
-            e.rule_status or "",
+            _html_money(e.amount),
+            _html_money(e.taxable_amount),
+            _html_money(e.exempt_amount),
+            _TAX_BUCKET_LABELS.get(e.tax_bucket, e.tax_bucket),
+            e.quality.label,
+            _evidence_text(e.rule_status),
         ]
         for e in income.events
         if e.event_type == "INTEREST" and e.kind == "epf"
@@ -2205,15 +2874,17 @@ def _summary_html(
     sections.append(
         section(
             "EPF taxable and exempt interest",
-            f"<p>EPF taxable interest: {esc(_money(income.epf_taxable_interest))}; "
-            f"EPF exempt interest: {esc(_money(income.epf_exempt_interest))}; "
-            f"unknown split: {esc(_money(income.epf_unknown_interest))}.</p>"
+            f"<p>EPF taxable interest: {esc(_html_money(income.epf_taxable_interest))}; "
+            f"EPF exempt interest: {esc(_html_money(income.epf_exempt_interest))}; "
+            f"unknown split: {esc(_html_money(income.epf_unknown_interest))}.</p>"
             + _html_table(
                 ["Date", "Instrument", "Amount", "Taxable", "Exempt", "Classification", "Quality", "Rule status"],
                 epf_rows,
                 numeric={2, 3, 4},
             ),
-            _unique_ids([*income_ids, "loss_set_off_order"]),
+            income_ids,
+            rows=len(epf_rows),
+            empty=not epf_rows,
         )
     )
 
@@ -2223,12 +2894,12 @@ def _summary_html(
             r.sell_date.isoformat(),
             r.instrument_name,
             r.isin or "",
-            _units(r.units),
-            _money(r.sale_consideration),
-            _money(r.actual_cost),
+            _html_units(r.units),
+            _html_money(r.sale_consideration),
+            _html_money(r.actual_cost),
             _status_label_for_row(r),
             _what_to_enter_for_row(r),
-            r.note or "",
+            without_rule_refs(_left_out_note(r)),
         ]
         for r in gains.incomplete_rows
     ]
@@ -2242,36 +2913,17 @@ def _summary_html(
                 numeric={3, 4, 5},
             ),
             _rule_ids_gains(gains, include_incomplete=True),
-        )
-    )
-
-    # Accounts and statement dates
-    sections.append(
-        section(
-            "Accounts and statement dates covered",
-            _html_table(
-                [
-                    "Account",
-                    "Kind",
-                    "Statement source",
-                    "Coverage start",
-                    "Coverage end",
-                    "Statement date",
-                    "Imported",
-                ],
-                account_rows(),
-            ),
-            [],
+            rows=len(left_out_rows),
+            empty=not left_out_rows,
         )
     )
 
     # Rules used
     all_rule_rows = [
         [
-            rule["id"],
             rule.get("section_label") or "",
             rule.get("evidence_label") or "",
-            rule.get("anchor") or "",
+            _tax_rules_part(str(rule["anchor"])),
             rule.get("sentence") or "",
         ]
         for rule in _rules_entries(all_rule_ids, gains.fy)
@@ -2280,14 +2932,23 @@ def _summary_html(
         section(
             "Rules used",
             f"<p>Rule version: <code>{esc(RULE_VERSION)}</code>. "
-            "Every rule this pack relies on is listed in <code>rules.csv</code>.</p>"
+            "<code>rules.csv</code> lists the same rules with their names.</p>"
             + _html_table(
-                ["Rule", "Section", "Evidence", "Reference", "Explanation"],
+                ["Section", "Evidence", "Part of the tax rules", "Explanation"],
                 all_rule_rows,
             ),
-            all_rule_ids,
+            [],
         )
     )
+    if nothing_in:
+        sections.append(
+            section(
+                "Nothing this year",
+                f"<p>There is nothing for FY {esc(gains.fy)} under: {esc('; '.join(nothing_in))}.</p>",
+                [],
+                rows=1,
+            )
+        )
 
     css = f"""
     :root {{ color-scheme: light; }}
@@ -2320,7 +2981,8 @@ def _summary_html(
     table.wide {{ min-width: 700px; }}
     th, td {{ border-bottom: 1px solid #e4dfd4; padding: 4px 6px; text-align: left; vertical-align: top; overflow-wrap: break-word; word-break: normal; }}
     th {{ background: #f1eee7; font-weight: 700; }}
-    td.num, th.num {{ text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }}
+    td.num, th.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+    td.num, td.date {{ white-space: nowrap; }}
     ul {{ margin: 5px 0 10px 18px; padding: 0; }}
     li {{ margin: 0 0 5px; }}
     .pill {{ display: inline-block; border: 1px solid #cbc4b6; padding: 0 5px; font-size: 8.5pt; }}
@@ -2346,7 +3008,10 @@ def _summary_html(
       body {{ font-size: 9pt; }}
       main {{ max-width: none; padding: 0; }}
       .sheet {{ border: 0; margin: 0; padding: 0; }}
-      .sheet + .sheet {{ break-before: page; }}
+      .sheet + .sheet {{ margin-top: 16pt; }}
+      .short {{ break-inside: avoid; }}
+      .section-head, .section-head + p {{ break-after: avoid; }}
+      .note {{ font-size: 8.5pt; }}
       .table-wrap {{ overflow: visible; max-width: none; }}
       table, table.wide {{ min-width: 0; width: 100%; font-size: 7.6pt; }}
       th, td {{ padding: 2px 3px; overflow-wrap: break-word; word-break: normal; }}
@@ -2378,8 +3043,12 @@ def build_tax_pack(
     gains: GainsReport,
     income: IncomeReport,
     generated_at: datetime | None = None,
+    foreign_assets: ForeignAssetsWorksheet | None = None,
 ) -> TaxPackResult:
     """Lay out one PAN and FY's reports as a zip; one call uses only the passed state."""
+    from chavanni.core.ledger.models import require_rupee_ledger
+
+    require_rupee_ledger(ledger, "build_tax_pack")
     pan = gains.pan
     fy = gains.fy
     pan_info = ledger.pans.get(pan)
@@ -2405,8 +3074,13 @@ def build_tax_pack(
     )
     section_totals = gain_section_totals_display(gains, unknown_figures)
     missing = missing_items(
-        ledger, gains, income, tax_quality=tax_q, gains_quality=gains_q
+        ledger,
+        gains,
+        income,
+        tax_quality=tax_q,
+        foreign_assets=foreign_assets,
     )
+    foreign_tax = foreign_tax_worksheet(income)
     unverified_figures = _unverified_figures(ledger, gains, income)
     complete = not missing
     missing_count = len(missing)
@@ -2423,6 +3097,8 @@ def build_tax_pack(
         display=display,
         section_totals=section_totals,
         unverified_figures=unverified_figures,
+        foreign_assets=foreign_assets,
+        foreign_tax=foreign_tax,
     )
     files[CAPITAL_GAINS_CSV] = _build_capital_gains_csv_with_status(gains, complete, missing_count)
     files[CAPITAL_GAINS_TOTALS_CSV] = _build_capital_gains_totals_csv(
@@ -2441,16 +3117,29 @@ def build_tax_pack(
     files[ACCOUNTS_AND_STATEMENTS_CSV] = _build_accounts_csv(
         ledger, pan, fy, complete, missing_count
     )
-    files[RULES_CSV] = _build_rules_csv(ledger, gains, income, complete, missing_count)
-    files[TAX_TOTALS_CSV] = _build_tax_totals_csv(
-        ledger, gains, income, display, complete, missing_count
+    files[RULES_CSV] = _build_rules_csv(
+        gains, income, _worksheet_rule_ids(foreign_assets, foreign_tax), complete, missing_count
     )
+    files[TAX_TOTALS_CSV] = _build_tax_totals_csv(
+        gains, income, display, complete, missing_count
+    )
+
+    if any(r.foreign is not None for r in gains.rows):
+        files[FOREIGN_SALES_CSV] = _build_foreign_sales_csv(gains, complete, missing_count)
+    if any(e.foreign is not None for e in income.events):
+        files[FOREIGN_DIVIDENDS_CSV] = _build_foreign_dividends_csv(income, complete, missing_count)
+    if foreign_assets is not None and (
+        foreign_assets.rows or foreign_assets.untied or foreign_assets.missing
+    ):
+        files[SCHEDULE_FA_CSV] = _build_schedule_fa_csv(pan, foreign_assets, complete, missing_count)
+    if foreign_tax is not None and _has_foreign_tax_rows(foreign_tax):
+        files[FOREIGN_TAX_CSV] = _build_foreign_tax_csv(pan, foreign_tax, complete, missing_count)
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for name in PACK_FILES:
+        for name, text in files.items():
             assert name.isascii()
-            zf.writestr(name, files[name].encode("utf-8"))
+            zf.writestr(name, text.encode("utf-8"))
     return TaxPackResult(
         filename=tax_pack_filename(fy, raw_label, pan),
         zip_bytes=buf.getvalue(),
@@ -2458,7 +3147,7 @@ def build_tax_pack(
         missing_count=missing_count,
         missing=missing,
         generated_at_ist=generated_at_ist,
-        files=PACK_FILES,
+        files=tuple(files),
         unverified=unverified_figures,
     )
 
@@ -2533,7 +3222,7 @@ def _build_capital_gains_csv_with_status(
                 _money(r.transfer_expenses),
                 _money(r.stt),
                 _money(r.actual_cost),
-                _fmv_text(r.fmv_2018_total, r.acq_date, r.split_date, complete=True),
+                _fmv_text(r.fmv_2018_total, r.acq_date, r.split_date, section=r.section),
                 _yes_no(r.grandfathered),
                 _money(r.cost_of_acquisition),
                 _money(r.gain),

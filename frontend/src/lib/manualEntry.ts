@@ -2,10 +2,19 @@
 
 import { isBalanceAsset } from "./manualAccounts.ts";
 
-export const CATALOG_SEARCH_KINDS = ["equity", "etf", "mutual_fund", "sgb"] as const;
+const CATALOG_SEARCH_KINDS = ["equity", "etf", "mutual_fund", "sgb"] as const;
+export const INR_ONLY_KINDS = new Set(["epf", "ppf", "nps", "fixed_deposit", "sgb"]);
 
-/** Whether the chosen asset kind can be looked up in the NSE / AMFI catalog. */
-export function supportsCatalogSearch(kind: string): boolean {
+export function currencySymbol(currency?: string | null): string {
+  const code = (currency || "INR").trim().toUpperCase();
+  if (code === "INR") return "₹";
+  if (code === "USD") return "$";
+  return code;
+}
+
+/** Whether the chosen asset kind and currency can be looked up in the NSE / AMFI catalog. */
+export function supportsCatalogSearch(kind: string, currency = "INR"): boolean {
+  if ((currency || "INR").trim().toUpperCase() !== "INR") return false;
   return (CATALOG_SEARCH_KINDS as readonly string[]).includes(kind);
 }
 
@@ -42,7 +51,11 @@ export function instrumentNamePlaceholder(kind: string): string {
   }
 }
 
-export type ManualAmountMode = "units" | "amount" | "custom_valuation";
+export function manualPanelTitle(duplicate: boolean): string {
+  return duplicate ? "Duplicate transaction" : "Add manual transaction or asset";
+}
+
+type ManualAmountMode = "units" | "amount" | "custom_valuation";
 
 export interface ManualFieldPlan {
   mode: ManualAmountMode;
@@ -68,9 +81,14 @@ const FIXED_DEPOSIT_AMOUNT_LABELS: Record<string, string> = {
   INTEREST: "Interest credited to the deposit (₹)",
 };
 
-/** The fields and labels that fit one asset kind and event type. */
-export function manualFieldPlan(kind: string, eventType: string): ManualFieldPlan {
+/** The fields and labels that fit one asset kind, event type, and currency. */
+export function manualFieldPlan(
+  kind: string,
+  eventType: string,
+  currency = "INR"
+): ManualFieldPlan {
   const ev = eventType.toUpperCase();
+  const sym = currencySymbol(currency);
 
   if (isBalanceAsset(kind)) {
     return {
@@ -81,7 +99,7 @@ export function manualFieldPlan(kind: string, eventType: string): ManualFieldPla
       amountLabel:
         (kind === "fixed_deposit" ? FIXED_DEPOSIT_AMOUNT_LABELS[ev] : undefined) ??
         CASH_AMOUNT_LABELS[ev] ??
-        "Amount (₹)",
+        `Amount (${sym})`,
       amountRequired: true,
       amountPlaceholder: "0.00",
       showComputedTotal: false,
@@ -94,7 +112,7 @@ export function manualFieldPlan(kind: string, eventType: string): ManualFieldPla
       showQuantity: false,
       showPrice: false,
       quantityLabel: "Quantity",
-      amountLabel: ev === "DIVIDEND" ? "Dividend amount (₹)" : "Interest amount (₹)",
+      amountLabel: ev === "DIVIDEND" ? `Dividend amount (${sym})` : `Interest amount (${sym})`,
       amountRequired: true,
       amountPlaceholder: "0.00",
       showComputedTotal: false,
@@ -107,7 +125,7 @@ export function manualFieldPlan(kind: string, eventType: string): ManualFieldPla
       showQuantity: true,
       showPrice: false,
       quantityLabel: "Units",
-      amountLabel: "Stated value (₹)",
+      amountLabel: `Stated value (${sym})`,
       amountRequired: true,
       amountPlaceholder: "Enter value",
       showComputedTotal: false,
@@ -119,11 +137,16 @@ export function manualFieldPlan(kind: string, eventType: string): ManualFieldPla
     showQuantity: true,
     showPrice: true,
     quantityLabel: "Quantity",
-    amountLabel: "Total amount (₹)",
+    amountLabel: `Total amount (${sym})`,
     amountRequired: kind === "custom",
     amountPlaceholder: kind === "custom" ? "Enter amount" : "Auto qty × price",
     showComputedTotal: kind !== "custom",
   };
+}
+
+/** Whether the same entry can be added on several dates at once; the server checks the same. */
+export function canRepeatMonthly(kind: string, eventType: string): boolean {
+  return isBalanceAsset(kind) && ["CONTRIBUTION", "INTEREST"].includes(eventType.toUpperCase());
 }
 
 /** Quantity sent for a hidden quantity field. */

@@ -24,6 +24,11 @@
  * See docs/design-system.md.
  */
 :root {
+  /* A mix has up to ten parts and a theme has six colours: the rest are lighter versions of four. */
+  --cv-chart-7: color-mix(in oklab, var(--cv-chart-3) 55%, var(--cv-surface-raised));
+  --cv-chart-8: color-mix(in oklab, var(--cv-chart-4) 55%, var(--cv-surface-raised));
+  --cv-chart-9: color-mix(in oklab, var(--cv-chart-5) 55%, var(--cv-surface-raised));
+  --cv-chart-10: color-mix(in oklab, var(--cv-chart-6) 55%, var(--cv-surface-raised));
   /* Motion durations: hover and press, small reveals, panels. */
   --cv-duration-fast: 120ms;
   --cv-duration-base: 160ms;
@@ -119,6 +124,14 @@
     outline: var(--cv-focus-width) solid var(--cv-focus);
     outline-offset: 2px;
   }
+
+  /* With forced colours, a background can't mark the page or item that is open. */
+  @media (forced-colors: active) {
+    [aria-current]:not(:focus-visible) {
+      outline: 2px solid Highlight;
+      outline-offset: -2px;
+    }
+  }
 }
 
 @layer components {
@@ -139,12 +152,6 @@
     border-radius: var(--cv-radius-card);
     box-shadow: var(--cv-shadow-card);
     transition: border-color var(--cv-duration-fast) var(--ease-out);
-  }
-
-  .cv-surface-subtle {
-    background-color: var(--cv-surface-sunken);
-    border: 1px solid var(--cv-rule);
-    border-radius: var(--cv-radius-box);
   }
 
   .cv-kbd {
@@ -333,6 +340,49 @@
 
 .cv-panel-slide {
   transition: transform var(--cv-duration-slow) var(--ease-out);
+}
+
+/*
+ * A row that scrolls sideways fades at the edge that has more, so a cut-off tab reads as "there is
+ * more" and not as broken. The scroll position drives it, so a row that fits has no fade. Browsers
+ * without scroll-driven animation show the row as before.
+ */
+@property --cv-fade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --cv-fade-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@keyframes cv-fade-start {
+  from { --cv-fade-start: 0px; }
+  15%, to { --cv-fade-start: 28px; }
+}
+
+@keyframes cv-fade-end {
+  from, 85% { --cv-fade-end: 28px; }
+  to { --cv-fade-end: 0px; }
+}
+
+@supports (animation-timeline: scroll(self inline)) {
+  /* Quartz's own tab row already fades. */
+  .cv-more-sideways:not(.fade-x) {
+    scroll-padding-inline: 28px;
+    mask-image: linear-gradient(
+      to right,
+      transparent,
+      black var(--cv-fade-start),
+      black calc(100% - var(--cv-fade-end)),
+      transparent
+    );
+    animation: cv-fade-start linear both, cv-fade-end linear both;
+    animation-timeline: scroll(self inline), scroll(self inline);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

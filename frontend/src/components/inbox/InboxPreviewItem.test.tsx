@@ -73,7 +73,7 @@ describe("InboxPreviewItem commit locking", () => {
 
 describe("InboxPreviewItem privacy", () => {
   const reason =
-    "Existing row has amount ₹1000.00 (₹0.01 per unit); compare with ₹39.78.";
+    "Existing row has amount ₹1000.00 (₹0.01 per unit); compare with ₹39.78 and $240.00.";
 
   it("masks every amount in a conflict reason when privacy mode is on", () => {
     const { container } = render(
@@ -91,6 +91,29 @@ describe("InboxPreviewItem privacy", () => {
     expect(text).not.toContain("1000.00");
     expect(text).not.toContain("0.01");
     expect(text).not.toContain("39.78");
+    expect(text).toContain("$••••");
+    expect(text).not.toContain("240.00");
+  });
+
+  it("masks every amount in the parser notices when privacy mode is on", () => {
+    const item = batchItem("New transaction");
+    item.preview!.warnings = [
+      "Skipped orphan tax withholding for ORPHAN INC ($37.42).",
+      "Statement total is ₹1,25,430.50.",
+    ];
+    const { container } = render(
+      <InboxPreviewItem
+        item={{ ...item }}
+        privacy
+        setAnswers={noop}
+        setDiffFilter={setDiffFilter}
+        diffFilter={{}}
+      />
+    );
+    const text = container.textContent ?? "";
+    expect(text).toContain("for ORPHAN INC ($••••).");
+    expect(text).toContain("Statement total is ₹••••.");
+    expect(text).not.toMatch(/37\.42|1,25,430/);
   });
 
   it("shows the full conflict reason when privacy mode is off", () => {
@@ -122,7 +145,7 @@ describe("InboxPreviewItem privacy", () => {
     expect(text).toContain("already imported");
     expect(text).toContain("Remove holding");
     expect(text).toContain("every import that holds those rows");
-    expect(text).toContain("Import history");
+    expect(text).toContain("Inbox → History");
     expect(text).toContain("by hand");
   });
 });
@@ -362,5 +385,213 @@ describe("UnknownFileGuidance for a PDF", () => {
     const text = container.textContent ?? "";
     expect(text).toContain("It is locked with a password");
     expect(text).not.toContain("No column headings were found");
+  });
+});
+
+describe("InboxPreviewItem for a file that is already imported", () => {
+  const imported = () => {
+    const item = batchItem("Similar row");
+    item.preview = { ...item.preview!, already_imported: true, existing_import_id: 7 };
+    return item;
+  };
+  const show = (props: Partial<React.ComponentProps<typeof InboxPreviewItem>>) =>
+    render(
+      <InboxPreviewItem
+        item={imported()}
+        privacy={false}
+        setAnswers={noop}
+        setDiffFilter={setDiffFilter}
+        diffFilter={{}}
+        {...props}
+      />
+    );
+
+  it("offers a reread instead of a choice that would do nothing", async () => {
+    const onReadAgain = vi.fn();
+    show({ onReadAgain });
+    expect(screen.queryByRole("combobox", { name: /Conflict resolution/ })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Read this file again" }));
+    expect(onReadAgain).toHaveBeenCalledWith(7);
+  });
+
+  it("does not offer a reread that would drop other waiting files", () => {
+    show({ onReadAgain: vi.fn(), otherFilesWait: true });
+    expect(screen.queryByRole("button", { name: "Read this file again" })).toBeNull();
+  });
+});
+
+describe("InboxPreviewItem foreign currency conversion display", () => {
+  it("shows native USD amount, SBI rate date and INR equivalent", () => {
+    const item = batchItem("no conflicts");
+    item.preview!.diff_events = [
+      {
+        index: 0,
+        status: "new",
+        reason: null,
+        trade_date: "2024-06-15",
+        event_type: "BUY",
+        instrument_name: "Apple Inc",
+        account_label: "Schwab",
+        quantity: "5",
+        price: "200.00",
+        amount: "1000.00",
+        currency: "USD",
+        fx_rate: "83.42",
+        fx_date: "2024-06-14",
+        fx_source: "sbi_tt_buy",
+        inr_amount: "83420.00",
+        fx_missing_date: null,
+        fx_not_fetched: false,
+      } as unknown as NonNullable<typeof item.preview>["diff_events"][number],
+    ];
+    const { container } = render(
+      <InboxPreviewItem
+        item={item}
+        privacy={false}
+        setAnswers={noop}
+        setDiffFilter={setDiffFilter}
+        diffFilter={{}}
+      />
+    );
+    const text = container.textContent ?? "";
+    expect(text).toContain("$1,000.00");
+    expect(text).toContain("₹83,420.00");
+    expect(text).toContain("83.42");
+  });
+
+  it("shows missing exchange rate date and unfetched hint when rate is unavailable", () => {
+    const item = batchItem("no conflicts");
+    item.preview!.diff_events = [
+      {
+        index: 0,
+        status: "new",
+        reason: null,
+        trade_date: "2026-08-10",
+        event_type: "BUY",
+        instrument_name: "Apple Inc",
+        account_label: "Schwab",
+        quantity: "5",
+        price: "200.00",
+        amount: "1000.00",
+        currency: "USD",
+        fx_rate: null,
+        fx_date: null,
+        fx_source: null,
+        inr_amount: null,
+        fx_missing_date: "2026-08-10",
+        fx_not_fetched: true,
+      } as unknown as NonNullable<typeof item.preview>["diff_events"][number],
+    ];
+    const { container } = render(
+      <InboxPreviewItem
+        item={item}
+        privacy={false}
+        setAnswers={noop}
+        setDiffFilter={setDiffFilter}
+        diffFilter={{}}
+      />
+    );
+    const text = container.textContent ?? "";
+    expect(text).toContain("$1,000.00");
+    expect(text).toContain("Rate not fetched yet");
+  });
+});
+
+describe("InboxPreviewItem balances kept in rupees", () => {
+  function balanceItem(): BatchItem {
+    const item = batchItem("Same-day CONTRIBUTION exists (#1: ₹1,00,000.00)");
+    const [row] = item.preview!.diff_events;
+    item.preview!.diff_events = [
+      {
+        ...row,
+        instrument_kind: "ppf",
+        instrument_name: "Demo PPF",
+        event_type: "CONTRIBUTION",
+        quantity: "150000.0000",
+        amount: "150000.00",
+      },
+    ];
+    const holding = { person: "A (******234F)", account: "Demo Bank · PPF-1" };
+    item.preview!.reread = {
+      import_file_id: 4,
+      undo_decisions: [
+        {
+          import_file_id: 4,
+          filename: "year.json",
+          instrument: "Demo PPF",
+          kind: "kept_both",
+          what_was_done: "Kept both Demo PPF rows: a contribution of ₹1,20,000.00.",
+          if_wrong: "If they are one payment of ₹1,20,000.00, delete one.",
+        },
+      ],
+      lost_edits: [
+        {
+          kind: "delete",
+          instrument: "Demo PPF",
+          account: "Demo Bank · PPF-1",
+          message: "You deleted Demo PPF on 2024-04-05 (₹50,000.00).",
+        },
+      ],
+      holding_changes: [
+        {
+          ...holding,
+          name: "Demo PPF",
+          instrument_kind: "ppf",
+          units_before: "110000",
+          units_after: "100000.5",
+        },
+        {
+          ...holding,
+          name: "Demo Shares",
+          instrument_kind: "equity",
+          units_before: "1000000000",
+          units_after: "1000000000.00000001",
+        },
+      ],
+      nothing_changes: false,
+      unanswered: false,
+    } as unknown as NonNullable<typeof item.preview>["reread"];
+    return item;
+  }
+
+  const show = (privacy: boolean) =>
+    render(
+      <InboxPreviewItem
+        item={balanceItem()}
+        privacy={privacy}
+        setAnswers={noop}
+        setDiffFilter={setDiffFilter}
+        diffFilter={{}}
+      />
+    );
+
+  const cells = (name: string) =>
+    Array.from(screen.getByRole("cell", { name }).closest("tr")!.cells, (c) => c.textContent);
+
+  it("shows no units for a balance row, and its holding before and after as money", () => {
+    show(false);
+    const rows = screen.getAllByRole("row").map((tr) => tr.textContent ?? "");
+    const added = rows.find((t) => t.includes("Contribution"))!;
+    expect(added).toContain("—");
+    expect(added.match(/1,50,000/g)).toHaveLength(1);
+    expect(rows.find((t) => t.startsWith("Demo PPFA"))).toContain("₹1,10,000.00₹1,00,000.50");
+    expect(cells("Demo Shares A (******234F) · Demo Bank · PPF-1").slice(1)).toEqual([
+      "1,00,00,00,000",
+      "1,00,00,00,000.00000001",
+    ]);
+  });
+
+  it("masks every amount of a balance in privacy mode, in each place it is told", () => {
+    const { container } = show(true);
+    const text = container.textContent ?? "";
+    for (const amount of ["1,00,000", "1,50,000", "1,20,000", "50,000", "1,10,000"]) {
+      expect(text).not.toContain(amount);
+    }
+    expect(text).toContain("Same-day CONTRIBUTION exists (#1: ₹••••)");
+    expect(text).toContain("a contribution of ₹••••.");
+    expect(text).toContain("one payment of ₹••••,");
+    expect(text).toContain("on 2024-04-05 (₹••••).");
+    // Share units stay readable.
+    expect(text).toContain("1,00,00,00,000.00000001");
   });
 });

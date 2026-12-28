@@ -1,16 +1,15 @@
 import type { components } from "../api/schema";
+import { PAN_PATTERN } from "./pan";
 
 export type ImportPreviewResponse = components["schemas"]["ImportPreviewResponse"];
 export type ImportFileDto = components["schemas"]["ImportFileDto"];
-export type UndoDecisionDto = components["schemas"]["UndoDecisionDto"];
-export type JobRunDto = components["schemas"]["JobRunDto"];
+type UndoDecisionDto = components["schemas"]["UndoDecisionDto"];
 export type PanDto = components["schemas"]["PanDto"];
 export type AccountDto = components["schemas"]["AccountDto"];
 export type FreshnessChipDto = components["schemas"]["FreshnessChipDto"];
-export type ScheduledJobDto = components["schemas"]["ScheduledJobDto"];
 export type ColumnMappingPlan = components["schemas"]["ColumnMappingPlanDto"];
 export type SavedColumnMapping = components["schemas"]["SavedColumnMappingDto"];
-export type AppliedRecipe = components["schemas"]["AppliedRecipeDto"];
+type AppliedRecipe = components["schemas"]["AppliedRecipeDto"];
 export type BrokerRecipeDto = components["schemas"]["BrokerRecipeDto"];
 export type ContributeRecipeResponse = components["schemas"]["ContributeRecipeResponse"];
 
@@ -29,7 +28,7 @@ export interface ContributedFormatContext {
 
 export type InboxSubTab = "review" | "alerts" | "upload" | "history";
 
-export interface SupportedFormatDetail {
+interface SupportedFormatDetail {
   name: string;
   format: string;
   download: string;
@@ -46,6 +45,7 @@ export interface UnknownFileDetail {
   supported_formats: SupportedFormatDetail[];
   recommended_downloads: SupportedFormatDetail[];
   can_match_columns?: boolean;
+  guidance_note?: string | null;
   mapping_missing?: string[];
   mapping_errors?: string[];
   matched_recipe?: AppliedRecipe | null;
@@ -65,32 +65,6 @@ export interface LostEditDetail {
   message: string;
 }
 
-export interface HoldingChangeDetail {
-  person: string;
-  account: string;
-  name: string;
-  units_before: string;
-  units_after: string;
-}
-
-export interface RereadDetail {
-  import_file_id: number;
-  undo_decisions: UndoDecisionDto[];
-  lost_edits: LostEditDetail[];
-  holding_changes: HoldingChangeDetail[];
-  nothing_changes: boolean;
-  unanswered: boolean;
-  starting_pan_confirmations: Record<string, string>;
-  starting_account_overrides: Record<string, number>;
-  starting_conflict_resolutions: Record<string, string>;
-  starting_depository_answers: Record<string, string>;
-}
-
-export interface CommitBlockedDetail {
-  message: string;
-  missing: string[];
-}
-
 export interface UndoResult {
   import_file_id?: number;
   reversed_events: number;
@@ -106,6 +80,7 @@ export interface BatchItem {
   error: string | null;
   conflictResolutions: Record<number, string>;
   depositoryAnswers: Record<string, string>;
+  instrumentAnswers?: Record<string, string>;
   commitResult: {
     import_file_id?: number;
     already_imported?: boolean;
@@ -114,6 +89,7 @@ export interface BatchItem {
     inserted_snapshots: number;
     settled_events?: number;
     settled_stored_rows?: number;
+    warnings?: string[];
   } | null;
   commitError: string | null;
   rereadImportId?: number;
@@ -135,8 +111,6 @@ export interface BatchItem {
   /** A plain note when an earlier file in the batch changed this file's preview. */
   previewNotice?: string | null;
 }
-
-export const PAN_PATTERN = /^[A-Z]{5}\d{4}[A-Z]$/;
 
 type PreviewAccount = ImportPreviewResponse["unconfirmed_accounts"][number];
 
@@ -162,11 +136,12 @@ export function choicesForFile<T>(
 }
 
 /** The missing points shown next to Commit: the same sentences the server returns in its 400. */
-export function commitMissingPoints(
+function commitMissingPoints(
   item: BatchItem,
   panMap: Record<string, string>,
   accountOverrides: Record<string, number>,
-  accountErrors: Record<string, string> = {}
+  accountErrors: Record<string, string> = {},
+  options?: { allowDeferredHoldingQuestions?: boolean }
 ): string[] {
   const prev = item.preview;
   if (!prev || prev.already_imported || item.commitResult) return [];
@@ -205,6 +180,15 @@ export function commitMissingPoints(
       );
     }
   }
+  for (const q of prev.instrument_questions ?? []) {
+    const answer = item.instrumentAnswers?.[q.instrument_key];
+    if (!answer) {
+      if (q.blocking === false && options?.allowDeferredHoldingQuestions) {
+        continue;
+      }
+      missing.push(q.prompt);
+    }
+  }
   // Conflicts (including remembered skipped-before ones) count as settled with the preselected "skip".
   return missing;
 }
@@ -218,7 +202,19 @@ export function batchMissingPoints(
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of batchItems) {
-    for (const point of commitMissingPoints(item, panMap, accountOverrides, accountErrors)) {
+    // Allow non-blocking company_name_needs_holding questions to proceed when another file in the
+    // same batch can supply the USD holding first (the Cash file then auto-re-previews).
+    const anotherSuppliesHolding = batchItems.some(
+      (other) =>
+        other.id !== item.id &&
+        other.preview &&
+        !other.preview.already_imported &&
+        !other.commitResult &&
+        other.preview.source_kind !== "etrade_cash_transactions"
+    );
+    for (const point of commitMissingPoints(item, panMap, accountOverrides, accountErrors, {
+      allowDeferredHoldingQuestions: anotherSuppliesHolding,
+    })) {
       if (!seen.has(point)) {
         seen.add(point);
         out.push(point);
@@ -232,29 +228,10 @@ export function fileId(f: File): string {
   return `${f.name}:${f.size}:${f.lastModified}`;
 }
 
-export const JOB_LIST: Array<{ name: string; label: string; onDemand?: boolean }> = [
-  { name: "sync-nav", label: "AMFI Daily NAVs (NAVAll.txt)" },
-  { name: "sync-bhavcopy", label: "NSE UDiFF CM Bhavcopy" },
-  { name: "sync-corporate-actions", label: "Corporate actions (NSE & BSE)" },
-  {
-    name: "sync-equity-metadata",
-    label: "NSE Stock Sector & Market Cap",
-    onDemand: true,
-  },
-  {
-    name: "sync-historical-nav",
-    label: "Bulk Historical MF NAVs + 2018 FMV",
-    onDemand: true,
-  },
-  {
-    name: "sync-historical-equity",
-    label: "Historical Stock & ETF Prices",
-    onDemand: true,
-  },
-  { name: "sync-mf-portfolios", label: "MF Monthly Holdings (Look-through)" },
-  { name: "sync-benchmark", label: "Nifty 50 Benchmark Index" },
-  { name: "backup", label: "Daily database backup & check" },
-];
+/** Whether previewed files still wait for a decision in Import. */
+export function hasUnfinishedPreview(items: BatchItem[]): boolean {
+  return items.some((it) => !it.commitResult && !it.preview?.already_imported);
+}
 
 export type DiffFilter =
   | "all"
@@ -268,10 +245,8 @@ export type DiffFilter =
 
 export interface InboxPageProps {
   imports: ImportFileDto[];
-  jobs: JobRunDto[];
   pans: PanDto[];
   accounts: AccountDto[];
-  scheduledJobs?: ScheduledJobDto[];
   staleChips?: FreshnessChipDto[];
   activeSubTab?: InboxSubTab;
   pendingReviewCount?: number;
@@ -281,10 +256,13 @@ export interface InboxPageProps {
   onChangeSubTab?: (tab: InboxSubTab) => void;
   onReviewMutated?: () => Promise<void>;
   onQueueStatus?: (pendingCount: number, version: string) => void;
-  onAlertsStatus?: (activeCount: number, version: string) => void;
+  onAlertsStatus?: (activeCount: number, otherCount: number, version: string) => void;
   privacy: boolean;
   sampleMode?: boolean;
-  onNavigateSettings?: () => void;
+  /** Whether files wait in Import; kept current even while the page is hidden. */
+  unfinishedRef?: { current: boolean };
+  /** The same, told when the page is in view. */
+  onUnfinishedChange?: (unfinished: boolean) => void;
   onPreview: (formData: FormData) => Promise<ImportPreviewResponse>;
   onRereadImport: (importId: number, formData: FormData) => Promise<ImportPreviewResponse>;
   onCommit: (
@@ -295,7 +273,9 @@ export interface InboxPageProps {
     depositoryAnswers: Record<string, string>,
     accountOverrides: Record<string, number>,
     confirmLostEdits?: boolean,
-    skipRefresh?: boolean
+    skipRefresh?: boolean,
+    instrumentAnswers?: Record<string, string>,
+    confirmForeignIsinRupees?: boolean
   ) => Promise<{
     import_file_id?: number;
     already_imported?: boolean;
@@ -304,8 +284,10 @@ export interface InboxPageProps {
     inserted_snapshots: number;
     settled_events?: number;
     settled_stored_rows?: number;
+    warnings?: string[];
   }>;
   onBatchComplete?: () => Promise<void>;
+  onEditsLostByReverse: (importId: number) => Promise<LostEditDetail[]>;
   onReverseImport: (importId: number) => Promise<UndoResult>;
   onRunJob: (jobName: string) => Promise<void>;
 }

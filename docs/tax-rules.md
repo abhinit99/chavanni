@@ -46,6 +46,9 @@ Chavanni's tax code is driven by the dated rules on this page. Each rule records
 | Dividend and bonus stripping | s.94(7), (8) | s.175(8)-(10) |
 | PF interest above threshold | s.10(11), (12) provisos | Schedule II Table Sl. 3, 4 |
 | PF taxable interest method | Rule 9D (1962 Rules) | Rule 277 (2026 Rules) |
+| Employee share cost: value taxed as salary | s.49(2AA) | s.73(1), Table Sl. 4 |
+| Exchange rate for foreign income | Rule 115 (1962 Rules) | Rule 206 (2026 Rules) |
+| Exchange rate for foreign tax | Rule 128 (1962 Rules) | Rule 76(7)(b) (2026 Rules) |
 
 **Evidence:** Verified from the 2025 Act text and 1961 Act pages. Checked 2026-12-17.
 
@@ -68,6 +71,7 @@ Chavanni's tax code is driven by the dated rules on this page. Each rule records
 | FA16 | Finance Act, 2016 | https://mizoramassembly.in/storage/Assembly/Gazette/EO/GZEO45ISS_424.pdf |
 | ITD-61 | CBDT consolidated 1961 Act (per-section pages) | `https://wm.incometaxindia.gov.in/w/section-<n>-<version>` |
 | R9D / R277 | Rules 9D (1962) / 277 (2026) | https://wm.incometaxindia.gov.in/w/rule-9d · https://wm.incometaxindia.gov.in/w/rule-277-1 |
+| R115 / R128 | Rules 115 and 128 (1962) | https://wm.incometaxindia.gov.in/w/rule-115-2 · https://wm.incometaxindia.gov.in/w/rule-128-1 |
 | C704 / C768 | CBDT Circulars 704 (trade date) and 768 (FIFO) | https://wm.incometaxindia.gov.in/w/704-circular-no.-704-dated-28-4-1995 · https://wm.incometaxindia.gov.in/w/768-circular-no.-768-dated-24-6-1998-1 |
 | SEBI26 | SEBI mutual fund categorisation circular, 26 Feb 2026 | https://www.sebi.gov.in/sebi_data/attachdocs/feb-2026/1772079826878.pdf |
 | RBI-SGB | RBI press release, SGB Scheme 2023-24 | https://rbi.org.in/Scripts/BS_PressReleaseDisplay.aspx?prid=56906 |
@@ -128,7 +132,7 @@ Boundaries: exactly 35% domestic equity is specified under the old test; exactly
 - **Unverified:** redemptions before 1 April 2026 of series notified after the 2015 Scheme. Show as taxable and "not verified"; a loss is not set off or carried forward (if exempt, not a transfer).
 - **Unverified:** indexation of later series before 23 July 2024; use no indexation.
 - **Unverified:** whether inheritance, joint holding, or moving between one's own RBI/demat holdings breaks "held from original issue". Treat any holder change as breaking; own-form moves do not.
-- App: only series `2015-I` is exempt before 1 Apr 2026 (even if bought on exchange or redeemed early). Other FY 2015-16 tranches, later series, and unknown series are taxable "not verified". From 1 Apr 2026 exemption needs an `SGB_ISSUE` lot dated within 7 days of issue, known issue date, and redemption on/after maturity; otherwise taxable. Missing issue or maturity date is incomplete (`sgb_maturity_unknown`), never exempt. Every taxable SGB row carries the listed/unlisted "not verified" note.
+- App: only series `2015-I` is exempt before 1 Apr 2026 (even if bought on exchange or redeemed early). Other FY 2015-16 tranches, later series, and unknown series are taxable "not verified". From 1 Apr 2026 exemption needs an `SGB_ISSUE` lot dated from 30 days before to 7 days after issue, known issue date, and redemption on/after maturity; otherwise taxable. Missing issue or maturity date is incomplete (`sgb_maturity_unknown`), never exempt. Every taxable SGB row carries the listed/unlisted "not verified" note.
 
 <a id="section-111a-stcg"></a>
 ## STCG on listed equity and equity-oriented funds (s.111A / s.196)
@@ -350,7 +354,7 @@ If a person (1) buys securities or units within **3 months before** the record d
 - **Supported:** PPF interest exempt under the PPF Scheme, 2019 (SO2430 names the 1968 Scheme; commentary agrees it carries over).
 - **Unverified:** a pre-April-2020 dividend whose payer cannot be identified is treated as taxable.
 - **Unverified:** interest on an asset other than PPF, EPF or a Sovereign Gold Bond has no checked rule; treat as taxable and show "not verified".
-- App: domestic-company dividends and MF IDCW before 1 Apr 2020 are exempt under s.10(34)/(35). s.115BBDA allowance is per owner PAN/FY: first ₹10 L exempt, excess taxable at 10% and labelled "not verified"; accounts without a PAN share the allowance of the PAN that used most. Indian payer is an `INE`/`IN9` ISIN or, for funds/ETFs, `INF` ISIN or AMFI code; foreign ISIN or non-INR currency stays taxable; unknown payer is taxable "not verified". Mutual fund IDCW is not under s.115BBDA. Every income event points to rule ids and prints rule sentences in API/MCP/CSV.
+- App: domestic-company dividends and MF IDCW before 1 Apr 2020 are exempt under s.10(34)/(35). s.115BBDA allowance is per owner PAN/FY: first ₹10 L exempt, excess taxable at 10% and labelled "not verified"; accounts without a PAN share the allowance of the PAN that used most. Indian payer is an `INE`/`IN9` ISIN or, for funds/ETFs, `INF` ISIN or AMFI code; foreign dividends already recorded in rupees stay taxable; dividends recorded in a foreign currency follow [Foreign shares and dividends](#foreign-shares-and-dividends), and foreign-currency interest and reinvested dividends are left out of Indian tax totals and listed as "work this out by hand"; unknown payer is taxable "not verified". Mutual fund IDCW is not under s.115BBDA. Every counted income event points to rule ids and prints rule sentences in API/MCP/CSV.
 
 <a id="dividend-periods"></a>
 ## Dividend periods in Form ITR-2 (Schedule OS item 10)
@@ -369,13 +373,101 @@ App: boundaries are constants in `core/tax/rules.py` (`DIVIDEND_PERIODS`, `divid
 <a id="custom-assets-and-bonds"></a>
 ## Custom assets and bonds
 
-Chavanni has no checked rule for income-tax treatment of sales of a custom asset (gold coins, a plot, another hand-entered asset) or a non-SGB bond (whatever `kind` or import form was used). The ISIN decides: treated as custom/bond unless there is no ISIN, or it is a fund (`INF`), an SGB (app's SGB list), or a company ISIN (`INE`, `IN8`, `IN9`) of type `01` (equity, also partly paid), `20` (rights entitlement), or `23`/`25` (REIT/InvIT). Debentures, government/state loans (`IN0`–`IN4`), commercial paper, deposits, warrants, preference shares, and foreign shares (s.111A/112A need an Indian-exchange STT sale) are left to be worked out by hand. No rate, holding period, exemption, or indexation is applied from memory. Each sale is listed as left out with known cost, sale amount, and gain where known, and marks the FY estimate/totals/tax pack not Complete. **Do not guess — work this out by hand.** Interest on a non-SGB bond keeps general treatment: taxable at slab rates, not verified ([Dividends, SGB interest and PPF interest](#dividends-and-interest)).
+Chavanni has no checked rule for income-tax treatment of sales of a custom asset (gold coins, a plot, another hand-entered asset), a non-SGB bond, or a share or ETF not known to be listed on an Indian exchange (whatever `kind` or import form was used). Only shares and ETFs proven listed in India — by an Indian ISIN (`INE`, `IN8`, `IN9` of equity/rights/REIT/InvIT type, or `INF` for ETFs) or by an explicit "Listed in India" answer on the holding or in Quality — receive Indian listed-share rules (s.111A/112A, 12-month long-term threshold, 31 Jan 2018 FMV, same-day speculative matching, and tax harvesting). Debentures, government/state loans (`IN0`–`IN4`), commercial paper, deposits, warrants, preference shares, unlisted Indian shares marked not listed, foreign ISINs recorded in rupees, and shares/ETFs with no ISIN and no listing answer are left to be worked out by hand (`custom_asset_tax_unsupported` when known unlisted/foreign/custom, or `listing_not_known` until answered). Shares recorded in a foreign currency follow [Foreign shares and dividends](#foreign-shares-and-dividends). No rate, holding period, exemption, or indexation is applied from memory. Each sale is listed as left out with known cost, sale amount, and gain where known, and marks the FY estimate/totals/tax pack not Complete. **Do not guess — work this out by hand.** Interest on a non-SGB bond keeps general treatment: taxable at slab rates, not verified ([Dividends, SGB interest and PPF interest](#dividends-and-interest)).
 
 **Sections:** none applied; no rule, rate, or gain tax is fabricated. **Checked:** 2026-12-19.
 
 **Evidence:** unverified — no checked rule is applied; the app lists each sale with what is known.
 
 App: custom assets replay as ordinary lots (BUY/OPENING_LOT, FIFO SELL, transfers/gifts carry cost/date, VALUATION price = value/units). A custom asset with an ISIN takes the share path for accounts/pooling/settlement/FIFO/reconcile/quality/returns; only prices (statements + user rows, no exchange feed), tax, and label differ. Import order is irrelevant; a file never changes an existing instrument's kind/list membership, with a preview warning. Price rules: stated value wins over same-day trade prices; two stated values keep last entered; without stated value use highest purchase/sale price of the day (never average, import-order independent). No-ISIN assets price per holding (same person + account); ISIN assets share one price across that person's accounts, never across people. Family total sums holdings; gift/own move passes sender's last price; stated ₹0 is real; blank amount refused; no price leaves value unknown; money left over never values a holding. Splits/bonuses adjust per-unit price. A sale appears in `sales_left_out.csv` with reason `custom_asset_tax_unsupported`, in `/api/gains` and MCP under rule `custom_asset_tax_by_hand`, is not behind a counted total, and is never suggested for harvesting. `requires_manual_tax()` in `core/tax/fund_class.py` applies this from stored kind and ISIN (also to already stored rows). Its stored kind, units, lots, cost, prices, and Reconcile stay unchanged; sales are excluded from totals, estimate, 112A exemption/headroom, Schedule 112A CSV, harvesting, MCP, and tax pack, mark the year/pack incomplete, and show in Quality/Overview notes with no holding term or 31-Jan-2018 value applied.
+
+<a id="foreign-shares-and-dividends"></a>
+## Foreign shares, employee shares and foreign dividends
+
+Applies to holdings recorded in a foreign currency. **Every foreign row is shown as "Not verified"**, even where the rules behind it are Verified, because no official source settles how to convert what was paid.
+
+- **Who:** only a person who answered that they were resident and ordinarily resident in India for that tax year. Each year is answered on its own; a missing answer leaves the figures out.
+- **Holding period:** a foreign company's share is not listed on a recognised stock exchange in India, so it is long-term after more than 24 months. Long-term gains are taxed at 12.5% under s.112 / s.197 without indexation, and short-term gains at slab rates. s.111A, s.112A, its exemption and the 31-Jan-2018 value never apply.
+- **Sale:** proceeds and selling expenses use SBI's telegraphic transfer (TT) buying rate on the last day of the month before the sale.
+- **Cost of a market purchase:** the rate on the last day of the month before the purchase. The other common method takes the whole gain in the foreign currency at the sale's rate; the Tax page and tax pack show it beside this one, with its own term, and never add it to a total. Its totals cover worked-out sales only, and are unknown while such a sale misses a cost, date, price or rate.
+- **Cost of RSU and ESPP shares:** the full market value the employer used for salary tax, in rupees per share. Until it is entered, the market value on the vest or purchase date at the month-end rate before it, and the row asks for the employer's value. When that rate is missing, the sale is left out and asks for the employer's value first, which needs no rate, or else the rate. An ESPP purchase keeps the market value its statement gave, also after its price is edited to what was paid; one with neither value is left out.
+- **Earlier E\*TRADE sales not recorded:** every share Benefit History says left the plan must be recorded as sold, withheld or moved, or first-in, first-out would give later sales the wrong purchases. That person's sales of the share from the first gap on are left out, also after shares move to another own account or become a new company's shares. Sales before the gap, cover sales tied to their own vest, and shares that were in the receiving account before a transfer are still worked out.
+  - **Listed sales** are matched by date, up to seven days apart, with sales in the accounts that hold the person's RSU or ESPP shares. Sales at another broker don't count. Files that overlap are merged by date.
+  - **Shares sold for tax on a vest** aren't listed. They show as shares received, less those listed as sold and those still held, for each grant; the file doesn't say which vest. A sale within seven days of a vest or linked to it, shares entered as withheld on the vest, or a transfer out covers them. Less than one share is ignored. All the grant's vests stay in question until its whole gap is covered.
+  - **ESPP shares** are checked the same way. Any recorded sale up to the file's first import covers them, as does a transfer.
+  - **Shares still held** are Blocked plus the larger of Sellable and Pending Sale for a grant. A grant can have blocked shares and none sellable, so the two are separate there. ESPP rows repeat blocked shares as sellable, so the largest of the three counts.
+  - **After a split**, the figures are compared in today's shares and as printed. Either one adding up settles the grant.
+  - **Files that don't show what is still held** are never taken as no gap. Files imported before this check ask to be read again, and a file with that column blank asks to be downloaded again.
+  - **A recorded sale that is short of shares**, such as one linked to a vest with too few, leaves older shares behind that it may have sold. Later sales that would use them are left out until it is corrected. When the short sale is from an account with RSU or ESPP shares, all the person's later sales of that share's RSU and ESPP shares are left out, whatever their vest date: a grant's total can be right while its withheld shares are on the wrong vests. Cover sales tied to their own vest are still worked out.
+  - **The missing sale's own year** isn't complete either: its date and shares are listed with what's missing. For shares sold for tax, each vest's year lists them.
+  - **Not detected:** a grant whose Benefit History wasn't imported, vests entered by hand, vests in the file that weren't imported, sales made after the file was downloaded, and a gap hidden by extra shares from dividends sold in the same grant. The file has no download date, so its first import stands in for it. A transfer or unlisted ESPP sale made after the download but before that import can hide a gap.
+  - **Can stay out for good:** a grant that had a split and paid its tax in cash, when the file's figures add up neither way. No sale or withheld shares would be true to enter. Work its later sales out by hand.
+- **Schwab award sales name their vests:** a sale from the Equity Awards file is left out, with later sales it may have affected, until each vest it names is in its account. A purchase of that share within five days of the vest date counts, here or in another own account that moved shares here before the sale. A row from the Schwab brokerage file never counts as the vest. Schwab's files don't list vests, so two more checks apply:
+  - **A dividend on no shares:** when the Equity Awards file has a dividend and the account held none of that share that day or on any of the 60 days before it, vests are missing. From that day, later sales of that share from that account are left out. Schedule FA shows `—` for each purchase's part of that calendar year's dividends, but keeps their total. Adding the vests held then clears it. If the dividend was paid on unvested shares, or long after all were sold, delete it and enter it again by hand; importing the file again doesn't add it back.
+  - **Closing total:** Schedule FA shows `—` for it while any vest is known to be missing on or before 31 December. Purchases that are certain keep their own closing values.
+  - **A reminder:** a list with only some vests entered can't be detected. For example, if 12.5 of one vest's 13 shares are sold and no other vest is entered, later dividends go to the 0.5 left. So Schedule FA and the tax pack always say to check that every vest is entered.
+  - **Not detected:** when a sale is short because its vest is in another of the person's accounts, a later sale in that other account is still worked out.
+- **Which shares are sold:** first-in, first-out in each account. E\*TRADE's or Schwab's own report may name different lots for a sale, so its cost can differ, even with every vest recorded. For example, 12.5 shares that Schwab takes from a 2021 vest at $80 cost $1,000. If they reached the account by transfer after a 2023 vest at $90, the 2023 shares are sold first and the cost is $1,125.
+- **Same-day trades:** a foreign share bought and sold on the same day is a capital gain, not speculation, and a loss on it is not set off. A sale on the vest day or the ESPP purchase day is an ordinary gain or loss.
+- **Splits:** the same dates as Indian shares ([split dates](#corporate-actions-and-transfers)).
+- **Dividends:** the amount before foreign tax, at the rate on the last day of the month before payment, taxable at slab rates. Foreign tax is converted at the rate on the last day of the month before it was paid or deducted. Neither rate stands in for the other. No Foreign Tax Credit is worked out; [the foreign tax worksheet](#schedule-fa-and-foreign-tax-worksheets) lists what a claim needs.
+- **Work this out by hand:** foreign ETFs and funds, foreign shares sold before 23 July 2024, holdings not known to be a company share, and anyone not resident and ordinarily resident that year. Any rupee figures listed for these use trade-day rates and aren't tax figures. An RSU or ESPP purchase, or a Schwab award sale, by anyone in the ledger shows that a holding is a company share. A sale before 23 July 2024 doesn't ask for a rate or the employer's value, as neither would help.
+
+**Sections:** 1961 s.2(42A), s.112, s.49(2AA), s.43(5), Rules 115 and 128; 2025 s.2(101), s.197(1)(b), s.73(1) Table Sl. 4, s.66(31), Rules 206 and 76. **Checked:** 2026-12-26.
+
+**Evidence.**
+- **Verified:** the sale's rate (ITR26 Rule 206 Table Sl. 6; R115 Explanation 2(f)) and the dividend's rate. ITR26 Rule 206 Table Sl. 5: "Last day of the month, immediately preceding the month in which dividend is declared, distributed, or paid by the company"; R115 Explanation 2(e) has the same date.
+- **Verified:** the foreign tax's rate. ITR26 Rule 76(7)(b): "the last day of the month immediately preceding the month in which such tax has been paid or deducted"; R128 says the same.
+- **Verified:** long-term after more than 24 months for a share not listed in India (FA24 change to s.2(42A); ITA25 s.2(101)), and 12.5% "for any transfer which takes place on or after the 23rd day of July, 2024" (FA24, s.112(1)(a)(ii)(B); ITA25 s.197(1)(b)).
+- **Verified:** employee share cost "shall be the fair market value which has been taken into account for the purposes of the said sub-clause" (ITD-61 s.49(2AA); ITA25 s.73(1) Table Sl. 4).
+- **Unverified:** the rate for the cost of a market purchase. The rules read give a date for income, not for cost.
+- **Unverified:** the market value at the month-end rate as the cost of employee shares, when the employer's rupee value is missing.
+- **Unverified:** same-day foreign trades as capital gains, from reading s.66(31); a loss is held out of set-off so that tax is not understated.
+- **Unverified:** the payment date as the dividend's date, because the declaration date is not recorded; and split dates for foreign shares.
+- **Not checked:** Rule 26 (1962) for the employer's own salary conversion, foreign splits, and foreign depositary receipts (ADR or GDR), which are treated as company shares.
+
+App: rates come from `core/fx.py`, which goes back at most seven days when SBI published none; a missing rate leaves the sale or dividend out and names the date. An open lot in **Holdings** shows the term a sale that day would get, or why it has none. `core/tax/foreign.py` decides what is worked out and works out the other method; it reads the ledger at month-end rates, while holdings and returns keep trade-date rates. The tax pack adds `foreign_sales.csv` and `foreign_dividends.csv` when the year has any. An employer value well below the price paid is questioned, because the discount alone is not the cost.
+
+<a id="schedule-fa-and-foreign-tax-worksheets"></a>
+## Schedule FA and foreign tax worksheets
+
+Two worksheets to copy from, for one person who answered that they were resident and ordinarily resident that tax year. **Every figure is shown as "Not verified".** Without a "yes" there are no figures.
+
+**Schedule FA, table A3** has a row for each purchase held on any day of the calendar year: 1 January to 31 December 2025 goes in the return for FY 2025-26.
+
+| Column | Figure in the foreign currency | SBI TT buying rate of |
+| --- | --- | --- |
+| First value | What was paid, without fees, for the units held on 1 January or first held later. The market value for RSU and ESPP shares | the purchase date |
+| Highest value | The highest units × closing price on any day held, or the row's own trade price that day if higher | that day |
+| Closing value | Units × closing price on 31 December. ₹0.00 when none are left | 31 December |
+| Dividends | Before foreign tax, split by the units each purchase had in that account the day before payment | 31 December |
+| Sale proceeds | Before fees, first-in, first-out | 31 December |
+
+- **Dividends and sale proceeds at each day's own rate** are in the CSV and in a row's details, because sources differ on the rate.
+- **A missing price or rate is never filled in.** Every day the US market was open needs a closing price, or the highest value is `—` and the days are listed. An earlier price is used only when the market was closed, and an earlier rate only within seven days and once SBI's synced or bundled rates cover the day, which shows that SBI published none.
+- **Before the year is over**, figures that need 31 December's price or rate say "not due yet".
+- **Transfers between a person's own accounts** keep the row, also while the shares are on the way. A transfer out with no match has no closing value, and none for the highest, until the transfer in is added or corrected, in the person's own account or another person's, or the merger is recorded instead. Shares that went to someone who isn't in the app stay listed: work those two figures out by hand.
+- **A foreign payment with a negative amount, or none,** isn't counted. It is listed to correct, and dividends of that share are unknown for the year. A blank amount in a file is stored as zero, so zero isn't taken as nothing paid.
+- **Purchases before SBI's rates start** (6 January 2020) need the rate entered in Settings.
+- **Sales that aren't recorded** hide every figure they could change, as [above](#foreign-shares-and-dividends).
+- **Fill in by hand:** country code, address, ZIP code and nature of the entity; the first value of bonus shares and of shares from a merger or demerger; bonds, custom assets, and currencies other than the US dollar.
+- **Not covered:** bank and brokerage accounts (tables A1 and A2), other tables, unvested RSUs, and foreign holdings recorded in rupees.
+
+**Foreign tax** is by financial year, for Form 67, or Form 44 from FY 2026-27: dividends and the tax taken from them by country, at the month-end rates [above](#foreign-shares-and-dividends). It won't match Schedule FA, which has other months and another rate. Tax counts in the dividend's year even when it was taken in another. Tax that isn't recorded is never shown as zero. Tax on sales isn't recorded in the ledger, and the credit itself isn't worked out.
+
+**Sections:** 1961 Rule 128; 2025 Rule 76. **Checked:** 2026-12-26.
+
+**Evidence.**
+- **Verified:** the calendar year and the columns of table A3, for FY 2025-26. Form ITR-2 for AY 2026-27 ([Notification 46/2026](https://www.incometax.gov.in/iec/foportal/sites/default/files/2026-04/Notification%20No.46_2026.pdf)): "at any time during the calendar year ending as on 31st December, 2025". The department's [guide on foreign assets](https://www.incometax.gov.in/iec/foportal/sites/default/files/2024-11/Enhancing%20Tax%20Transparency%20on%20Foreign%20Assets%20and%20Income.pdf) says the same of 2024 for FY 2024-25. Other years follow the pattern and are unverified.
+- **Verified:** the rates of the first, highest and closing value. The department's guide: "the date of peak balance in the account, the date of investment, or the closing date of the calendar year". [ITR-2 instructions for AY 2019-20](https://www.incometax.gov.in/iec/foportal/sites/default/files/2020-02/Instructions_ITR_2_AY_2019-20.pdf) name the same three dates and the telegraphic transfer buying rate. **ITR-2 instructions for later years could not be read**, so a later change would be missed.
+- **Unverified:** the 31 December rate for dividends and sale proceeds. Both texts list "foreign sourced income" and "closing date" last, but neither ties them together or names sale proceeds.
+- **Unverified:** finding the highest value in the foreign currency and then converting it. The highest rupee value can fall on another day. Closing prices are used, not the day's high.
+- **Unverified:** a row per purchase, first-in, first-out order, how a dividend is split, the units a part-sold purchase starts with, and leaving fees out.
+- **Unverified:** ETFs and funds in table A3. They're listed with a warning, as leaving one out is the costlier mistake.
+- **Verified:** an accountant for Form 44 when foreign tax "equals or exceeds ₹ 100000" (ITR26 Rule 76(16)(b)). R128 has no such test.
+- **Verified:** the credit is for the year the income is offered to tax (R128(1); ITR26 Rule 76(1)).
+
+App: `core/tax/foreign_assets.py` works out both from the ledger in its own currencies, replayed on each day the units change. `core/us_market_days.py` has the US market's holidays; a closure it doesn't know asks for a price, and the previous close is the one to enter. The tax pack adds `schedule_fa.csv` and `foreign_tax.csv`, and is incomplete while Schedule FA misses something.
 
 <a id="depository-short-codes"></a>
 ## Depository narration short codes
@@ -412,6 +504,7 @@ Current limitations (not all tax gaps; see code/tests for fixed items):
 | [SGB certificate listing](#holding-periods) | Certificate-only/unknown form treated as not listed (36/24 months; taxable redemption from 23 Jul 2024 always short-term slab) | Unverified; no source defines listed for certificate SGB | #60 |
 | [Segregated portfolio](#corporate-actions-and-transfers) | Main fund keeps whole cost and is marked "Cost not verified"; no NAV split | Splitting main fund's cost by NAV is not done yet | #26 |
 | [Custom assets and bonds](#custom-assets-and-bonds) | Sales left out, reviewed by hand; FY/pack incomplete | No checked rule | #174, #176, #185 |
+| [Foreign shares and dividends](#foreign-shares-and-dividends) | Best effort, always "Not verified"; no Foreign Tax Credit, or foreign ETFs and funds | Cost conversion unsettled | #335 |
 | [Depository short codes](#depository-short-codes) | Read from secondary sources; unpriced market sale left incomplete until broker price | Unverified | #186 |
 
 Other rules match the code: per-FY rate labels and ₹1 L/₹1.25 L exemptions (FY 2024-25 exemption against 10% side first); netting per term/rate then lowest-taxed gains first (both loss orders tried); 1 Apr 2023 s.50AA cutoff; 31-Jan-2018 formula with shipped NSE/BSE list and user override; nil-cost bonus lots; demat FIFO per account; own-account moves and fund mergers non-taxable; SGB interest taxable; PPF exempt; pre-Apr-2020 dividends exempt with s.115BBDA excess per PAN/FY labelled not verified; EPF employee/employer splits, taxable corpus, and unknown splits as above.

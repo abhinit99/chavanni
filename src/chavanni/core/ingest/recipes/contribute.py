@@ -91,10 +91,6 @@ _DATE_STYLE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _ALLOWED_DELIMITERS = frozenset({",", ";", "\t"})
-_ALLOWED_GROUPINGS = frozenset({"none", "indian", "western"})
-_ALLOWED_CURRENCY_PREFIXES = frozenset({"", "₹", "₹ ", "Rs.", "Rs. ", "INR "})
-_ALLOWED_CURRENCY_SUFFIXES = frozenset({"", " INR"})
-_ALLOWED_NEGATIVE_STYLES = frozenset({"minus", "parens"})
 
 
 class ContributionUnsafeError(IngestionError):
@@ -143,7 +139,6 @@ class GeneratedContribution:
     recipe_toml: str
     sample_filename: str
     sample_mime_type: str
-    sample_bytes: bytes
     sample_base64: str
     sample_preview_text: str
     issue_url: str = GITHUB_RECIPE_ISSUE_URL
@@ -294,7 +289,7 @@ def _detect_style_from_table(
             detected = detect_csv_delimiter(text)
             if detected in _ALLOWED_DELIMITERS:
                 delimiter = detected  # type: ignore[assignment]
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - keep the usual comma
             delimiter = ","
 
     default_date_fmt = (
@@ -381,6 +376,10 @@ def extract_safe_contribution_spec(
     raw_bytes: bytes | None = None,
 ) -> SafeContributionSpec:
     """Validate and extract a zero-leak SafeContributionSpec from a committed mapping."""
+    if str(stored_mapping.get("currency") or "INR").strip().upper() != "INR":
+        raise ContributionUnsafeError(
+            "A recipe can't be made yet from a file in a currency other than rupees."
+        )
     internal_kind = str(stored_mapping.get("file_kind") or "csv").strip().lower()
     file_kind: Literal["csv", "xlsx"] = "xlsx" if internal_kind in ("excel", "xlsx") else "csv"
 
@@ -969,7 +968,6 @@ def generate_contribution(
         recipe_toml=recipe_toml,
         sample_filename=sample_filename,
         sample_mime_type=sample_mime,
-        sample_bytes=sample_bytes,
         sample_base64=base64.b64encode(sample_bytes).decode("ascii"),
         sample_preview_text=preview_text,
         issue_url=GITHUB_RECIPE_ISSUE_URL,

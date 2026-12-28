@@ -10,6 +10,11 @@ export function sourceKindLabel(kind: string): string {
   if (k.startsWith("cdsl")) return "CDSL transaction file";
   if (k === "chavanni_csv") return "Chavanni CSV";
   if (k === "statement_v1") return "Statement (statement-v1)";
+  if (k === "etrade_benefit_history") return "E*TRADE Benefit History";
+  if (k === "etrade_gl") return "E*TRADE Gains & Losses";
+  if (k === "etrade_cash_transactions") return "E*TRADE Cash Transactions";
+  if (k === "schwab_awards_transactions") return "Schwab Equity Awards transactions";
+  if (k === "schwab_brokerage") return "Schwab brokerage history";
   if (k === "manual") return "Entered by hand";
   if (k === "manual_edit") return "Edited by hand";
   if (k === "imported_ledger_export") return "Ledger archive";

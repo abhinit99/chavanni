@@ -1,7 +1,7 @@
 import { ChevronDown, ChevronRight } from "../ui/icons";
 import React from "react";
 import type { components } from "../../api/schema";
-import { qualityExplanation } from "../../lib/quality";
+import { maskQualityText, qualityExplanation } from "../../lib/quality";
 import { costSourceLabel, evidenceLabel, lowerOrUpper } from "../../lib/tax";
 import { Badge } from "../ui";
 
@@ -104,7 +104,7 @@ export const RuleDetails: React.FC<{
       )}
       {ruleNote && (
         <p className="text-ink">
-          <strong>Reading:</strong> {ruleNote}
+          <strong>Reading:</strong> {maskQualityText(ruleNote, privacy)}
         </p>
       )}
       {quality && quality.state !== "exact" && (
@@ -142,7 +142,7 @@ export const RuleDetails: React.FC<{
                   rel="noreferrer"
                   className="text-xs text-accent underline break-all"
                 >
-                  {rule.anchor}
+                  How this was checked
                 </a>
               </li>
             ))}

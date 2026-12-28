@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 from bisect import bisect_left, bisect_right
@@ -19,10 +20,15 @@ from decimal import (
     localcontext,
 )
 from fractions import Fraction
+from operator import attrgetter
 from typing import Any, cast
 
 from chavanni.core.account_labels import account_label as format_account_label
+from chavanni.core.clock import indian_fy as indian_fy
 from chavanni.core.clock import to_ist_date, today_ist
+from chavanni.core.feeds.ca_ratios import SAME_ACTION_DAYS
+from chavanni.core.fx import FxRateLookup, FxRateStore, load_fx_store, previous_month_end
+from chavanni.core.labels import join_unique_notes as _join_notes
 from chavanni.core.ledger.account_links import (
     AccountLinks,
     LinkReplayPlan,
@@ -32,23 +38,35 @@ from chavanni.core.ledger.account_links import (
 from chavanni.core.ledger.account_links import account_role as _account_role
 from chavanni.core.ledger.action_rows import ACTION_WORDS_RE, settle_replaced_share_rows
 from chavanni.core.ledger.cash import CASH_LEDGER_KINDS, FIXED_DEPOSIT_KIND, is_summary_deposit
+from chavanni.core.ledger.exit_loads import load_fund_exit_loads
+from chavanni.core.ledger.expense_ratios import load_fund_expense_ratios
 from chavanni.core.ledger.fmv_2018 import listed_fmv_for_isin
 from chavanni.core.ledger.isin_history import link_resolution
 from chavanni.core.ledger.models import (
+    CONVERTED_DETAIL_MONEY_KEYS,
+    EMPLOYEE_COST_EMPLOYER_VALUE,
+    EMPLOYEE_COST_MONTH_END,
+    EMPLOYEE_COST_UNKNOWN,
     HUNDRED,
+    LEDGER_BASIS_BOOK,
+    LEDGER_BASIS_NATIVE,
+    LEDGER_BASIS_TAX,
     ONE,
+    VALID_LEDGER_BASES,
     ZERO,
     Account,
     BonusEffect,
     CashBalanceState,
     ClosedLotMatch,
     CorporateAction,
+    ForeignHoldingBreakdown,
     FyInterestSplit,
     HoldingSummary,
     ImportCoverage,
     Instrument,
     Ledger,
     LedgerEvent,
+    ListedSplit,
     MfHoldingRow,
     OpenLot,
     PanInfo,
@@ -65,6 +83,7 @@ from chavanni.core.ledger.models import (
     UnmatchedSale,
     bonus_lot_id,
     is_demat_security,
+    normalize_currency,
 )
 from chavanni.core.ledger.moves import (
     CarriedSlice,
@@ -73,6 +92,8 @@ from chavanni.core.ledger.moves import (
     build_matched_moves,
     carried_incoming_lots,
     incoming_main_lot,
+    incoming_sources,
+    lot_fifo_key,
     lot_order_key,
     lot_queue_date,
     lot_sell_order_key,
@@ -81,6 +102,7 @@ from chavanni.core.ledger.moves import (
 )
 from chavanni.core.ledger.moves import match_fund_mergers as match_fund_mergers
 from chavanni.core.ledger.moves import match_own_transfers as match_own_transfers
+from chavanni.core.ledger.moves import split_fill_value as _split_fill_value
 from chavanni.core.ledger.quality import (
     ACQUIRED_ON_KEY,
     COST_KNOWN_KEY,
@@ -91,7 +113,6 @@ from chavanni.core.ledger.quality import (
     OPENING_PARTIAL_NOTE,
     SEGREGATION_COST_RULE_ID,
     UNKNOWN_ORDER_BEFORE_STATEMENT_NOTE,
-    UNMATCHED_SALE_NOTE,
     USER_ENTERED_COST_KEY,
     AcquisitionFacts,
     acquisition_facts,
@@ -106,6 +127,7 @@ from chavanni.core.ledger.quality import (
     validated_custom_value_order,
     validated_detail_number,
 )
+from chavanni.core.ledger.reported_sales import load_benefit_histories, unmatched_sale_note
 from chavanni.core.ledger.sale_order import (
     Companies,
     InDoubt,
@@ -132,7 +154,6 @@ from chavanni.core.ledger.settlement import (
     account_order_key,
     apply_settlement,
     classify_narration,
-    default_lot_key,
     depository_side,
     event_content_hash,
     event_source_natural_key,
@@ -141,7 +162,22 @@ from chavanni.core.ledger.settlement import (
     produced_lot_key,
     safe_row_index,
 )
+from chavanni.core.number_format import format_inr
+from chavanni.core.number_format import plain_decimal as _plain_decimal_text
 from chavanni.core.rounding import to_paisa
+from chavanni.core.rsu import (
+    ESPP_MARKET_VALUE_KEY,
+    ESPP_VALUE_NEEDED_NOTE,
+    RSU_EMPLOYER_TAX_INR_KEY,
+    SOLD_AWARD_LOTS_KEY,
+    UNMATCHED_REASON_VEST_AFTER_COVER,
+    UNMATCHED_REASON_VEST_AMBIGUOUS,
+    UNMATCHED_REASON_VEST_MISSING,
+    UNMATCHED_REASON_VEST_SHORTAGE,
+    employee_cost_basis,
+    rsu_linked_vest_key,
+    rsu_vest_key,
+)
 from chavanni.core.sgb import EXCHANGE_PRICE_SOURCES, clean_sgb_exchange_prices
 from chavanni.core.tax.bonus_stripping import (
     BonusTransferTracker,
@@ -157,13 +193,17 @@ from chavanni.core.tax.bonus_stripping import (
     updated_bonus_cost_adjustment_note,
 )
 from chavanni.core.tax.fund_class import (
+    INDIAN_EQUITY_PRICE_SOURCES,
+    LISTING_STATUS_NOT_INDIAN,
     SOURCE_GUESS,
     SOURCE_KIND,
     SOURCE_USER,
     FundClass,
     automatic_class,
-    requires_manual_tax,
+    instrument_listing_status,
+    instrument_requires_manual_tax,
 )
+from chavanni.core.tax.residency import load_tax_residency
 
 # See docs/tax-rules.md#epf-taxable-interest
 EPF_TAXABLE_THRESHOLD = Decimal("250000")
@@ -275,9 +315,9 @@ def _cash_local_order_key(ledger: Ledger, ev: LedgerEvent) -> tuple[object, ...]
 def _provident_same_day_note(day: date, rows: Sequence[LedgerEvent]) -> str:
     ordered = sorted(rows, key=lambda e: e.id)
     winner = ordered[-1]
-    losers = ", ".join(_plain_decimal_text(e.amount) for e in ordered[:-1])
+    losers = ", ".join(format_inr(e.amount, 2) for e in ordered[:-1])
     return (
-        f"Stated balances on {day.isoformat()}: {_plain_decimal_text(winner.amount)} "
+        f"Stated balances on {day.isoformat()}: {format_inr(winner.amount, 2)} "
         f"(last entered or imported) counts; {losers} "
         f"{'is' if len(ordered) == 2 else 'are'} ignored."
     )
@@ -432,13 +472,6 @@ _CUSTOM_PRICE_EVENTS = frozenset({"BUY", "SELL", "REDEMPTION", "OPENING_LOT", "V
 FY_RE = re.compile(r"^(\d{4})-(\d{2})$")
 
 
-def indian_fy(d: date) -> str:
-    """Return Indian FY string e.g. '2026-27' for a date."""
-    start_year = d.year if d.month >= 4 else d.year - 1
-    end_short = (start_year + 1) % 100
-    return f"{start_year}-{end_short:02d}"
-
-
 def fy_bounds(fy: str) -> tuple[date, date]:
     """Return (start_date, end_date) for an Indian FY like '2026-27'."""
     m = FY_RE.match(fy.strip())
@@ -463,11 +496,262 @@ def _json_obj(raw: str | None) -> dict[str, Any]:
     return json.loads(raw)
 
 
+def _parse_detail_money(raw: object) -> Decimal | None:
+    if raw in (None, ""):
+        return None
+    try:
+        val = Decimal(str(raw).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    if not val.is_finite():
+        return None
+    return val
+
+
+def _basis_fx_rate(
+    fx_store: FxRateStore | None, basis: str, currency: str, day: date
+) -> FxRateLookup | None:
+    """The rate that turns this day's money into rupees on a `book` or `tax` ledger."""
+    if fx_store is None:
+        return None
+    if basis == LEDGER_BASIS_TAX:
+        return fx_store.tax_lookup(currency, day)
+    return fx_store.lookup(currency, day)
+
+
+def _convert_event_to_inr(
+    ev: LedgerEvent,
+    *,
+    basis: str,
+    fx_store: FxRateStore | None,
+) -> LedgerEvent:
+    """Convert one foreign-currency LedgerEvent to INR for `book` or `tax` basis."""
+    orig_ccy = normalize_currency(ev.currency)
+    if orig_ccy == "INR":
+        return ev
+    raw_detail = ev.detail if isinstance(ev.detail, dict) else {}
+    detail_money: dict[str, Decimal] = {}
+    for key in CONVERTED_DETAIL_MONEY_KEYS:
+        if key in raw_detail:
+            parsed = _parse_detail_money(raw_detail.get(key))
+            if parsed is not None and parsed != ZERO:
+                detail_money[key] = parsed
+    price, amount = ev.price, ev.amount
+    has_money = (
+        ev.amount != ZERO
+        or ev.fees != ZERO
+        or ev.price != ZERO
+        or bool(detail_money)
+    )
+    employee_cost: str | None = None
+    if basis == LEDGER_BASIS_TAX:
+        # See docs/tax-rules.md#foreign-shares-and-dividends
+        employee_cost = employee_cost_basis(ev.event_type, raw_detail)
+        if employee_cost == EMPLOYEE_COST_EMPLOYER_VALUE:
+            return _employer_valued_event(ev, orig_ccy, raw_detail, fx_store)
+        if employee_cost == EMPLOYEE_COST_MONTH_END and ev.event_type == "BUY":
+            # An edit may put the price paid in `price`; the cost is still the market value.
+            price = Decimal(str(raw_detail[ESPP_MARKET_VALUE_KEY]))
+            amount = price * abs(ev.quantity)
+            has_money = True
+        # A sale for nothing still has a rate, which the other method and the pack show.
+        has_money = has_money or ev.event_type in ("SELL", "REDEMPTION", "SWITCH_OUT")
+    if not has_money:
+        return replace(
+            ev,
+            employee_cost=employee_cost,
+            currency="INR",
+            native_price=ev.price,
+            native_amount=ev.amount,
+            native_fees=ev.fees,
+            native_currency=orig_ccy,
+            native_detail=raw_detail,
+        )
+    if ev.event_type in ACQUISITION_EVENTS:
+        base_facts = acquisition_facts(ev.event_type, raw_detail, ev.amount)
+        if not base_facts.acquired_known:
+            cleaned_detail = {
+                k: v for k, v in raw_detail.items() if k not in CONVERTED_DETAIL_MONEY_KEYS
+            }
+            return replace(
+                ev,
+                price=ZERO,
+                amount=ZERO,
+                fees=ZERO,
+                currency="INR",
+                detail=cleaned_detail,
+                native_price=ev.price,
+                native_amount=ev.amount,
+                native_fees=ev.fees,
+                native_currency=orig_ccy,
+                native_detail=raw_detail,
+                fx_cost_unknown_no_date=True,
+            )
+    base_date = acquisition_date(ev)
+    fx_target = (
+        base_date if basis == LEDGER_BASIS_BOOK else previous_month_end(base_date)
+    )
+    fx = _basis_fx_rate(fx_store, basis, orig_ccy, fx_target)
+    if fx is None:
+        cleaned_detail = {
+            k: v for k, v in raw_detail.items() if k not in CONVERTED_DETAIL_MONEY_KEYS
+        }
+        return replace(
+            ev,
+            price=ZERO,
+            amount=ZERO,
+            fees=ZERO,
+            currency="INR",
+            detail=cleaned_detail,
+            native_price=ev.price,
+            native_amount=ev.amount,
+            native_fees=ev.fees,
+            native_currency=orig_ccy,
+            native_detail=raw_detail,
+            fx_requested_date=fx_target,
+            fx_missing_date=fx_target,
+            employee_cost=employee_cost,
+        )
+    converted_detail = dict(raw_detail)
+    for key, val in detail_money.items():
+        converted_detail[key] = format(val * fx.rate, "f")
+    return replace(
+        ev,
+        price=price * fx.rate,
+        amount=amount * fx.rate,
+        fees=ev.fees * fx.rate,
+        currency="INR",
+        detail=converted_detail,
+        native_price=ev.price,
+        native_amount=ev.amount,
+        native_fees=ev.fees,
+        native_currency=orig_ccy,
+        native_detail=raw_detail,
+        fx_rate=fx.rate,
+        fx_date=fx.as_of,
+        fx_requested_date=fx_target,
+        fx_source=fx.source,
+        employee_cost=employee_cost,
+    )
+
+
+def _employer_valued_event(
+    ev: LedgerEvent,
+    currency: str,
+    raw_detail: dict[str, Any],
+    fx_store: FxRateStore | None,
+) -> LedgerEvent:
+    """An employee share at the rupee value its employer taxed; only its fees need a rate."""
+    per_share = Decimal(str(raw_detail[RSU_EMPLOYER_TAX_INR_KEY]))
+    target = previous_month_end(acquisition_date(ev))
+    fx = _basis_fx_rate(fx_store, LEDGER_BASIS_TAX, currency, target)
+    fees_need_rate = fx is None and ev.fees != ZERO
+    return replace(
+        ev,
+        price=ZERO if fees_need_rate else per_share,
+        amount=ZERO if fees_need_rate else per_share * abs(ev.quantity),
+        fees=ev.fees * fx.rate if fx is not None else ZERO,
+        currency="INR",
+        detail={k: v for k, v in raw_detail.items() if k not in CONVERTED_DETAIL_MONEY_KEYS},
+        native_price=ev.price,
+        native_amount=ev.amount,
+        native_fees=ev.fees,
+        native_currency=currency,
+        native_detail=raw_detail,
+        fx_rate=fx.rate if fx is not None else None,
+        fx_date=fx.as_of if fx is not None else None,
+        fx_requested_date=target,
+        fx_source=fx.source if fx is not None else None,
+        fx_missing_date=target if fees_need_rate else None,
+        employee_cost=EMPLOYEE_COST_EMPLOYER_VALUE,
+    )
+
+
+def _native_event(ev: LedgerEvent) -> LedgerEvent:
+    """The event as it was recorded, before any conversion to rupees."""
+    if ev.native_currency is None:
+        return ev
+    return replace(
+        ev,
+        price=ev.raw_price,
+        amount=ev.raw_amount,
+        fees=ev.raw_fees,
+        currency=ev.native_currency,
+        detail=ev.raw_detail,
+        native_price=None,
+        native_amount=None,
+        native_fees=None,
+        native_currency=None,
+        native_detail=None,
+        fx_rate=None,
+        fx_date=None,
+        fx_requested_date=None,
+        fx_source=None,
+        fx_missing_date=None,
+        fx_cost_unknown_no_date=False,
+        employee_cost=None,
+    )
+
+
+def tax_basis_ledger(ledger: Ledger) -> Ledger:
+    """The foreign-currency part of a rupee ledger, converted at the previous month-end rates.
+
+    Holds only instruments recorded in a foreign currency: every other row is the same in both
+    bases, so its figures come from `ledger` itself.
+    """
+    if ledger.basis == LEDGER_BASIS_TAX:
+        return ledger
+    cached = ledger.memo.get("tax_basis_ledger")
+    if cached is not None and cached[0] is ledger.events:
+        return cached[1]
+    foreign = {
+        iid
+        for iid, inst in ledger.instruments.items()
+        if normalize_currency(inst.currency) != "INR"
+    }
+
+    def convert(ev: LedgerEvent) -> LedgerEvent:
+        return _convert_event_to_inr(
+            _native_event(ev), basis=LEDGER_BASIS_TAX, fx_store=ledger.fx_store
+        )
+
+    def convert_all(rows: Mapping[int, LedgerEvent]) -> dict[int, LedgerEvent]:
+        return {eid: convert(ev) for eid, ev in rows.items() if ev.instrument_id in foreign}
+
+    converted = replace(
+        ledger,
+        events=[convert(ev) for ev in ledger.events if ev.instrument_id in foreign],
+        source_events=convert_all(ledger.source_events),
+        settlement_remainders=convert_all(ledger.settlement_remainders),
+        moved_rows=convert_all(ledger.moved_rows),
+        snapshots=[sn for sn in ledger.snapshots if sn.instrument_id in foreign],
+        corporate_actions={
+            iid: rows for iid, rows in ledger.corporate_actions.items() if iid in foreign
+        },
+        basis=LEDGER_BASIS_TAX,
+        memo={},
+    )
+    ledger.memo["tax_basis_ledger"] = (ledger.events, converted)
+    return converted
+
+
+def tax_basis_replay(ledger: Ledger, as_of: date | None = None) -> ReplayResult:
+    """FIFO lots of `tax_basis_ledger`, up to the same day as the replay it stands beside."""
+    converted = tax_basis_ledger(ledger)
+    cutoff = as_of or ledger.as_of
+    key = ("tax_basis_replay", cutoff)
+    cached = converted.memo.get(key)
+    if cached is None or cached[0] is not converted.events:
+        cached = converted.memo[key] = (converted.events, replay_lots(converted, as_of=cutoff))
+    return cached[1]
+
+
 def load_ledger(
     conn: sqlite3.Connection,
     as_of: date | None = None,
     *,
     instrument_ids: list[int] | tuple[int, ...] | set[int] | None = None,
+    basis: str = LEDGER_BASIS_BOOK,
 ) -> Ledger:
     """Load all facts and reference data as of `as_of` in a single read transaction.
 
@@ -475,9 +759,21 @@ def load_ledger(
     surviving instrument. Ledger rows, snapshots, prices, 2018 values, actions and classification
     entries stay where they were stored; this function maps them to the survivor.
 
+    `basis` chooses how foreign-currency events and valuations are converted:
+    - `"book"` (default): trade/purchase date rate for events, valuation date rate for prices.
+    - `"tax"`: previous month-end rate for events and valuations.
+    - `"native"`: unconverted native currency (for single-holding details; totals refuse it).
+
+    With no foreign currency present, all three return a rupee `"book"` ledger without reading FX.
+
     `instrument_ids` is an optional internal filter for snapshot captures; it never changes the
     result for the selected instruments.
     """
+    clean_basis = str(basis or LEDGER_BASIS_BOOK).strip().lower()
+    if clean_basis not in VALID_LEDGER_BASES:
+        raise ValueError(
+            f"Unsupported ledger basis {basis!r}; expected one of {sorted(VALID_LEDGER_BASES)}."
+        )
     effective_as_of = as_of or today_ist()
     as_of_iso = effective_as_of.isoformat()
     resolution = link_resolution(conn)
@@ -588,7 +884,8 @@ def load_ledger(
             r = conn.execute("SELECT * FROM instruments WHERE id = ?", (sid,)).fetchone()
         if r is None:
             continue
-        instruments[sid] = Instrument(
+        raw_meta = _json_obj(r["metadata"])
+        raw_inst = Instrument(
             id=int(r["id"]),
             kind=r["kind"],
             isin=r["isin"],
@@ -605,8 +902,11 @@ def load_ledger(
             market_cap=r["market_cap"],
             ter=_dec(r["ter"]) if r["ter"] is not None else None,
             currency=r["currency"],
-            metadata=_json_obj(r["metadata"]),
+            metadata=raw_meta,
         )
+        if instrument_listing_status(raw_inst) == LISTING_STATUS_NOT_INDIAN:
+            raw_inst = replace(raw_inst, sector=None, market_cap=None)
+        instruments[sid] = raw_inst
 
     raw_events = conn.execute(
         f"""
@@ -732,23 +1032,20 @@ def load_ledger(
             return None
         return live_row
 
-    try:
-        skipped_rows = conn.execute(
-            """
-            SELECT sc.pan, sc.account_kind, sc.account_institution, sc.account_external_id,
-                   le.id AS ledger_event_id, le.account_id, le.instrument_id, le.event_type,
-                   le.trade_date, le.quantity
-            FROM skipped_conflicts sc
-            JOIN import_files f ON f.id = sc.import_file_id AND f.status = 'committed'
-            JOIN ledger_events le ON le.origin = sc.ledger_origin
-            WHERE sc.ledger_origin IS NOT NULL
-              AND le.event_type IN ('BUY', 'SELL', 'REDEMPTION', 'SWITCH_OUT', 'SWITCH_OUT_MERGER')
-              AND le.trade_date <= ?
-            """,
-            (as_of_iso,),
-        ).fetchall()
-    except sqlite3.Error:
-        skipped_rows = []
+    skipped_rows = conn.execute(
+        """
+        SELECT sc.pan, sc.account_kind, sc.account_institution, sc.account_external_id,
+               le.id AS ledger_event_id, le.account_id, le.instrument_id, le.event_type,
+               le.trade_date, le.quantity
+        FROM skipped_conflicts sc
+        JOIN import_files f ON f.id = sc.import_file_id AND f.status = 'committed'
+        JOIN ledger_events le ON le.origin = sc.ledger_origin
+        WHERE sc.ledger_origin IS NOT NULL
+          AND le.event_type IN ('BUY', 'SELL', 'REDEMPTION', 'SWITCH_OUT', 'SWITCH_OUT_MERGER')
+          AND le.trade_date <= ?
+        """,
+        (as_of_iso,),
+    ).fetchall()
     for row in skipped_rows:
         live_row = _current_row(row, "ledger_event_id")
         if live_row is None:
@@ -799,27 +1096,24 @@ def load_ledger(
             paired_folio_sales.append(
                 (live_event_id, ledger_acc.id, incoming.id, instrument_id)
             )
-    try:
-        replaced_rows = conn.execute(
-            """
-            SELECT old.account_id AS old_account_id, old.instrument_id AS old_instrument_id,
-                   old.event_type AS old_event_type,
-                   ne.id AS new_event_id, ne.account_id, ne.instrument_id, ne.event_type,
-                   ne.trade_date, ne.quantity
-            FROM ledger_events rev
-            JOIN ledger_events old ON old.id = rev.related_event_id
-            JOIN ledger_events ne
-              ON ne.origin = json_extract(rev.detail, '$.replaced_by_origin')
-            WHERE rev.event_type = 'REVERSAL'
-              AND json_extract(rev.detail, '$.reason') = 'replace_existing'
-              AND json_extract(rev.detail, '$.replaced_by_origin') IS NOT NULL
-              AND ne.event_type != 'REVERSAL'
-              AND old.trade_date <= ? AND ne.trade_date <= ?
-            """,
-            (as_of_iso, as_of_iso),
-        ).fetchall()
-    except sqlite3.Error:
-        replaced_rows = []
+    replaced_rows = conn.execute(
+        """
+        SELECT old.account_id AS old_account_id, old.instrument_id AS old_instrument_id,
+               old.event_type AS old_event_type,
+               ne.id AS new_event_id, ne.account_id, ne.instrument_id, ne.event_type,
+               ne.trade_date, ne.quantity
+        FROM ledger_events rev
+        JOIN ledger_events old ON old.id = rev.related_event_id
+        JOIN ledger_events ne
+          ON ne.origin = json_extract(rev.detail, '$.replaced_by_origin')
+        WHERE rev.event_type = 'REVERSAL'
+          AND json_extract(rev.detail, '$.reason') = 'replace_existing'
+          AND json_extract(rev.detail, '$.replaced_by_origin') IS NOT NULL
+          AND ne.event_type != 'REVERSAL'
+          AND old.trade_date <= ? AND ne.trade_date <= ?
+        """,
+        (as_of_iso, as_of_iso),
+    ).fetchall()
     for row in replaced_rows:
         live_row = _current_row(row, "new_event_id")
         if live_row is None:
@@ -857,22 +1151,19 @@ def load_ledger(
         if inst is None or inst.kind != "mutual_fund":
             continue
         paired_folio_sales.append((new_id, new_acc.id, old_acc.id, instrument_id))
-    try:
-        kept_rows = conn.execute(
-            """
-            SELECT ne.id AS kept_event_id, ne.account_id, ne.instrument_id, ne.event_type,
-                   ne.trade_date, ne.quantity,
-                   json_extract(ne.detail, '$.kept_both_conflict_origin') AS other_origin
-            FROM ledger_events ne
-            WHERE ne.event_type != 'REVERSAL'
-              AND json_extract(ne.detail, '$.kept_both_conflict') = 1
-              AND json_extract(ne.detail, '$.kept_both_conflict_origin') IS NOT NULL
-              AND ne.trade_date <= ?
-            """,
-            (as_of_iso,),
-        ).fetchall()
-    except sqlite3.Error:
-        kept_rows = []
+    kept_rows = conn.execute(
+        """
+        SELECT ne.id AS kept_event_id, ne.account_id, ne.instrument_id, ne.event_type,
+               ne.trade_date, ne.quantity,
+               json_extract(ne.detail, '$.kept_both_conflict_origin') AS other_origin
+        FROM ledger_events ne
+        WHERE ne.event_type != 'REVERSAL'
+          AND json_extract(ne.detail, '$.kept_both_conflict') = 1
+          AND json_extract(ne.detail, '$.kept_both_conflict_origin') IS NOT NULL
+          AND ne.trade_date <= ?
+        """,
+        (as_of_iso,),
+    ).fetchall()
     for row in kept_rows:
         live_kept = _current_row(row, "kept_event_id")
         if live_kept is None:
@@ -965,6 +1256,7 @@ def load_ledger(
             SELECT * FROM prices WHERE as_of <= ?{price_where_sql}
             ORDER BY instrument_id ASC, as_of ASC,
                      CASE source
+                         WHEN 'manual' THEN 4
                          WHEN 'amfi_nav' THEN 3
                          WHEN 'nse_bhavcopy' THEN 3
                          WHEN 'bse_bhavcopy' THEN 3
@@ -990,10 +1282,21 @@ def load_ledger(
             )
     prices_by_inst: dict[int, list[PricePoint]] = defaultdict(list)
     for canon, by_date in raw_price_series.items():
+        inst = instruments.get(canon)
+        hide_indian_prices = (
+            inst is not None and instrument_listing_status(inst) == LISTING_STATUS_NOT_INDIAN
+        )
+        inst_ccy = normalize_currency(inst.currency) if inst is not None else "INR"
         for day in sorted(by_date):
             by_stored = by_date[day]
             chosen_stored = canon if canon in by_stored else max(by_stored)
-            prices_by_inst[canon].extend(by_stored[chosen_stored])
+            pts = by_stored[chosen_stored]
+            if hide_indian_prices:
+                pts = [p for p in pts if p.source not in INDIAN_EQUITY_PRICE_SOURCES]
+            if inst_ccy != "INR":
+                pts = [p for p in pts if normalize_currency(p.currency) == inst_ccy]
+            if pts:
+                prices_by_inst[canon].extend(pts)
 
     # SGB exchange prices are published dirty (accrued coupon included). Clean them in one place
     # when loaded for use, using the ISIN tranche table or later-entered user details, so stored
@@ -1249,12 +1552,58 @@ def load_ledger(
             account_links_map[aid] = (
                 None if r["holds_in_account_id"] is None else int(r["holds_in_account_id"])
             )
+    foreign_bases: set[str] = set()
+    for inst in instruments.values():
+        c = normalize_currency(inst.currency)
+        if c != "INR":
+            foreign_bases.add(c)
+    for ev in live_events:
+        c = normalize_currency(ev.currency)
+        if c != "INR":
+            foreign_bases.add(c)
+    for series in prices_by_inst.values():
+        for pt in series:
+            c = normalize_currency(pt.currency)
+            if c != "INR":
+                foreign_bases.add(c)
+    has_foreign_currency = bool(foreign_bases)
+    effective_basis = clean_basis if has_foreign_currency else LEDGER_BASIS_BOOK
+    fx_store: FxRateStore | None = None
+    final_events = events
+    final_source_events = {ev.id: ev for ev in live_events}
+    final_remainders = settled.remainders
+    if has_foreign_currency and effective_basis != LEDGER_BASIS_NATIVE:
+        fx_store = load_fx_store(conn, bases=foreign_bases)
+        final_events = [
+            _convert_event_to_inr(ev, basis=effective_basis, fx_store=fx_store)
+            for ev in events
+        ]
+        final_source_events = {
+            eid: _convert_event_to_inr(ev, basis=effective_basis, fx_store=fx_store)
+            for eid, ev in final_source_events.items()
+        }
+        final_remainders = {
+            eid: _convert_event_to_inr(ev, basis=effective_basis, fx_store=fx_store)
+            for eid, ev in settled.remainders.items()
+        }
+    from chavanni.core.feeds.lookups import per_holding_lookups_enabled
+    from chavanni.core.ledger.listed_splits import load_listed_splits
+
+    lookups_enabled = per_holding_lookups_enabled(conn)
+    listed_splits = load_listed_splits(
+        conn,
+        instruments=instruments,
+        instrument_rows=all_rows,
+        survivor=_canon,
+        corporate_actions=corporate_actions,
+        as_of=effective_as_of,
+    )
     ledger = Ledger(
         as_of=effective_as_of,
         pans=pans,
         accounts=accounts,
         instruments=instruments,
-        events=events,
+        events=final_events,
         corporate_actions=corporate_actions,
         prices_by_inst=prices_by_inst,
         scheme_classes=scheme_classes,
@@ -1263,9 +1612,11 @@ def load_ledger(
         snapshots=snapshots,
         mf_holdings=mf_holdings,
         import_latest_dates=import_latest_dates,
+        fund_expense_ratios=load_fund_expense_ratios(conn, instruments.values()),
+        fund_exit_loads=load_fund_exit_loads(conn, instruments.values()),
         import_coverage=import_coverage,
         statement_account_lists=account_lists,
-        source_events={ev.id: ev for ev in live_events},
+        source_events=final_source_events,
         settlement_matches=settled.matches,
         link_resolution=resolution,
         instrument_links=tuple(
@@ -1288,12 +1639,28 @@ def load_ledger(
         },
         fmv_2018_by_stored=fmv_by_stored,
         memo={},
-        settlement_remainders=settled.remainders,
+        settlement_remainders=final_remainders,
         account_links=account_links_map,
         folio_links=dict(folio_links_map),
         folio_separate=folio_separate,
         skipped_folio_purchases=tuple(skipped_folio_purchases),
         paired_folio_sales=tuple(dict.fromkeys(paired_folio_sales)),
+        basis=effective_basis,
+        fx_store=fx_store,
+        has_foreign_currency=has_foreign_currency,
+        tax_residency=load_tax_residency(conn) if has_foreign_currency else {},
+        employer_share_ids=frozenset(
+            ev.instrument_id
+            for ev in live_events
+            if has_foreign_currency
+            and (
+                employee_cost_basis(ev.event_type, ev.detail) is not None
+                or SOLD_AWARD_LOTS_KEY in ev.detail
+            )
+        ),
+        benefit_histories=load_benefit_histories(conn),
+        per_holding_lookups_enabled=lookups_enabled,
+        listed_splits=listed_splits,
     )
     # For a linked share the holding panel's value belongs to the ISIN it had on 31 Jan 2018.
     for survivor in survivors:
@@ -1365,18 +1732,39 @@ def ledger_instrument_id(ledger: Ledger, instrument_id: int) -> int:
     return int(instrument_id)
 
 
+def events_for_instrument(ledger: Ledger, instrument_id: int) -> list[LedgerEvent]:
+    """The rows of one instrument, in ledger order, without reading every row for each one."""
+    # The value holds the rows it was made from: loading replaces the list, and some callers copy
+    # a ledger with other rows.
+    cached = ledger.memo.get("events_by_instrument")
+    if cached is None or cached[0] is not ledger.events:
+        by_instrument: dict[int, list[LedgerEvent]] = defaultdict(list)
+        for ev in ledger.events:
+            by_instrument[ev.instrument_id].append(ev)
+        cached = ledger.memo["events_by_instrument"] = (ledger.events, dict(by_instrument))
+    return cached[1].get(instrument_id, [])
+
+
+def _stored_instrument_of_event(ledger: Ledger, event_id: int) -> int | None:
+    cached = ledger.memo.get("stored_instrument_by_event")
+    if cached is None or cached[0] is not ledger.events:
+        by_id: dict[int, int] = {}
+        for ev in ledger.events:
+            if ev.stored_instrument_id is not None:
+                by_id.setdefault(ev.id, int(ev.stored_instrument_id))
+        cached = ledger.memo["stored_instrument_by_event"] = (ledger.events, by_id)
+    return cached[1].get(event_id)
+
+
 def isin_for_sale(
     ledger: Ledger, instrument_id: int, sell_event_id: int | None, sell_date: date
 ) -> str | None:
     """The ISIN a sale is listed under on its sale date (old ISIN before an ISIN change)."""
     inst_isins = ledger.instrument_isins or ledger.memo.get("_instrument_isins") or {}
     links = ledger.instrument_links or ledger.memo.get("_instrument_links") or []
-    stored: int | None = None
-    if sell_event_id is not None:
-        for ev in ledger.events:
-            if ev.id == sell_event_id and ev.stored_instrument_id is not None:
-                stored = int(ev.stored_instrument_id)
-                break
+    stored = (
+        _stored_instrument_of_event(ledger, sell_event_id) if sell_event_id is not None else None
+    )
     current = stored if stored is not None else int(instrument_id)
     # Follow active links forward up to the sale date.
     seen: set[int] = set()
@@ -1436,7 +1824,35 @@ def event_facts(_ledger: Ledger, ev: LedgerEvent) -> AcquisitionFacts:
             return AcquisitionFacts(
                 cost_known=False, acquired_known=False, note=OPENING_PARTIAL_NOTE
             )
-    return acquisition_facts(ev.event_type, ev.detail, ev.amount, ev.fees)
+    raw_detail = ev.raw_detail
+    base = acquisition_facts(ev.event_type, raw_detail, ev.raw_amount)
+    if ev.employee_cost == EMPLOYEE_COST_EMPLOYER_VALUE or (
+        ev.employee_cost == EMPLOYEE_COST_MONTH_END and ev.event_type == "BUY"
+    ):
+        # The employer's or market value is the cost, also when the statement gave no amount.
+        base = AcquisitionFacts(
+            cost_known=True, acquired_known=base.acquired_known, note=base.note
+        )
+    elif ev.employee_cost == EMPLOYEE_COST_UNKNOWN:
+        return AcquisitionFacts(
+            cost_known=False, acquired_known=base.acquired_known, note=ESPP_VALUE_NEEDED_NOTE
+        )
+    if ev.fx_cost_unknown_no_date:
+        return AcquisitionFacts(
+            cost_known=False,
+            acquired_known=False,
+            note=base.note,
+        )
+    if ev.fx_missing_date is not None:
+        return AcquisitionFacts(
+            cost_known=False,
+            acquired_known=base.acquired_known,
+            note=(
+                f"Exchange rate missing for {ev.raw_currency} on "
+                f"{ev.fx_missing_date.isoformat()}."
+            ),
+        )
+    return base
 
 
 def acquisition_date(ev: LedgerEvent) -> date:
@@ -1456,16 +1872,29 @@ _UNIT_PART = Decimal("1E-18")
 # Shares and ETFs are credited whole shares; funds keep fractions of a unit.
 # See docs/tax-rules.md#corporate-actions-and-transfers (bonus) and #25.
 BONUS_WHOLE_UNIT_KINDS = frozenset({"equity", "etf"})
+
+
+def uses_whole_units(
+    instrument_or_kind: Instrument | str | None, currency: str = "INR"
+) -> bool:
+    """Whether bonuses/mergers/demergers floor units to whole shares (Indian INR shares/ETFs only)."""
+    if isinstance(instrument_or_kind, Instrument):
+        kind = instrument_or_kind.effective_kind
+        ccy = normalize_currency(instrument_or_kind.currency)
+    else:
+        kind = str(instrument_or_kind or "")
+        ccy = normalize_currency(currency)
+    return kind in BONUS_WHOLE_UNIT_KINDS and ccy == "INR"
 SHARE_CORPORATE_ACTION_KINDS = frozenset({"MERGER", "DEMERGER"})
 def is_statement_share_credit_event(ev: LedgerEvent) -> bool:
     """A statement credit of a new company that a merger/demerger action may explain."""
     if ev.event_type not in ("TRANSFER_IN", "BUY") or abs(ev.quantity) <= ZERO:
         return False
-    if ev.event_type == "BUY" and (ev.amount != ZERO or ev.fees != ZERO):
+    if ev.event_type == "BUY" and (ev.raw_amount != ZERO or ev.raw_fees != ZERO):
         return False
     if is_statement_bonus_credit_event(ev):
         return False
-    detail = ev.detail if isinstance(ev.detail, dict) else {}
+    detail = ev.raw_detail if isinstance(ev.raw_detail, dict) else {}
     text = " ".join(
         str(detail.get(key) or "")
         for key in ("description", "narration", "transfer_reason")
@@ -1478,12 +1907,50 @@ def is_statement_share_credit_event(ev: LedgerEvent) -> bool:
         narration = classify_narration(detail)
         if detail.get(DEPOSITORY_TXN_KEY) and narration == KIND_UNKNOWN:
             return True
-        if ev.source_kind in ("cdsl_dpc9", "cas_cdsl", "cas_nsdl") and ev.amount == ZERO:
+        if ev.source_kind in ("cdsl_dpc9", "cas_cdsl", "cas_nsdl") and ev.raw_amount == ZERO:
             return True
         return False
     # A broker or CAS purchase row at nil value can be the allotment itself; a priced purchase is
     # a real trade and stays.
-    return ev.amount == ZERO and ev.fees == ZERO and ev.source_kind != "manual"
+    return ev.raw_amount == ZERO and ev.raw_fees == ZERO and ev.source_kind != "manual"
+
+
+def _allocate_paisa(remaining: Decimal, take: Decimal, total_qty: Decimal) -> Decimal:
+    """Allocate a pro-rata share of `remaining` rounded to paise and clamped by sign."""
+    if remaining == ZERO or take <= ZERO or total_qty <= ZERO:
+        return ZERO
+    if take >= total_qty:
+        return remaining
+    part = to_paisa(remaining * take / total_qty)
+    if remaining > ZERO:
+        return min(remaining, max(ZERO, part))
+    return max(remaining, min(ZERO, part))
+
+
+def _allocate_cost_and_fees(
+    rem_cost: Decimal, rem_fees: Decimal, take: Decimal, total_qty: Decimal
+) -> tuple[Decimal, Decimal]:
+    """Split remaining lot cost and fees to paise while conserving cost, fees, and their sum."""
+    if take >= total_qty:
+        return rem_cost, rem_fees
+    total_take = _allocate_paisa(rem_cost + rem_fees, take, total_qty)
+    fee_take = _allocate_paisa(rem_fees, take, total_qty)
+    cost_take = total_take - fee_take
+    if rem_cost >= ZERO:
+        if cost_take > rem_cost:
+            cost_take = rem_cost
+            fee_take = total_take - cost_take
+        elif cost_take < ZERO:
+            cost_take = ZERO
+            fee_take = total_take
+    if rem_fees >= ZERO:
+        if fee_take > rem_fees:
+            fee_take = rem_fees
+            cost_take = total_take - fee_take
+        elif fee_take < ZERO:
+            fee_take = ZERO
+            cost_take = total_take
+    return cost_take, fee_take
 
 
 def _split_new_part(total: Decimal, fraction: Decimal) -> Decimal:
@@ -1611,8 +2078,10 @@ BONUS_ROUNDING_TOLERANCE = Decimal("1e-12")
 BONUS_RELATIVE_TOLERANCE = Decimal("1e-24")
 
 
-def _bonus_amounts(scaled: Decimal, den: Decimal, instrument_kind: str) -> tuple[Decimal, Decimal]:
-    """(credited, dropped) units for `scaled / den` new units: whole shares for shares and ETFs.
+def _bonus_amounts(
+    scaled: Decimal, den: Decimal, whole_units: bool | str
+) -> tuple[Decimal, Decimal]:
+    """(credited, dropped) units for `scaled / den` new units: whole shares for Indian shares/ETFs.
 
     One function for replay, preview and dropped fractions. Exact arithmetic can drift by the
     last digits of a repeating split/consolidation (10 x 1/3 x 3 is 9.999...); a quotient
@@ -1622,10 +2091,13 @@ def _bonus_amounts(scaled: Decimal, den: Decimal, instrument_kind: str) -> tuple
     """
     if den <= ZERO or scaled <= ZERO:
         return ZERO, ZERO
+    round_whole = (
+        whole_units if isinstance(whole_units, bool) else whole_units in BONUS_WHOLE_UNIT_KINDS
+    )
     with localcontext() as ctx:
         ctx.prec = max(60, scaled.adjusted() - den.adjusted() + 44)
         quotient = scaled / den
-        if instrument_kind in BONUS_WHOLE_UNIT_KINDS:
+        if round_whole:
             nearest = quotient.to_integral_value(rounding=ROUND_HALF_UP)
             tolerance = max(BONUS_ROUNDING_TOLERANCE, nearest * BONUS_RELATIVE_TOLERANCE)
             if abs(quotient - nearest) <= tolerance:
@@ -1676,7 +2148,7 @@ def _split_scale_between(
 
 def _inverse_opening_actions(
     actions: Sequence[CorporateAction],
-    kind: str,
+    whole_units: bool,
     units: Decimal,
     acq_date: date,
     day: date,
@@ -1716,7 +2188,7 @@ def _inverse_opening_actions(
             continue
         num = Fraction(ca.ratio_num)
         den = Fraction(ca.ratio_den)
-        if kind in BONUS_WHOLE_UNIT_KINDS:
+        if whole_units:
             if total.denominator != 1:
                 return None
             after = total.numerator
@@ -1782,17 +2254,17 @@ class _PendingBonus:
 
 
 def _credited_with_brokers(
-    scaled: Decimal, den: Decimal, instrument_kind: str, broker_fraction: Decimal
+    scaled: Decimal, den: Decimal, whole_units: bool, broker_fraction: Decimal
 ) -> tuple[Decimal, Decimal, Decimal]:
     """(exact, credited, dropped) units of one account for `scaled / den` new units.
 
     The company rounds a demat's whole holding, with what its brokers bought. `broker_fraction` is
     what their part of it leaves out: together with this account's part it can make one more share.
     """
-    credited, dropped = _bonus_amounts(scaled, den, instrument_kind)
+    credited, dropped = _bonus_amounts(scaled, den, whole_units)
     exact = credited + dropped
     if broker_fraction > ZERO:
-        credited = _bonus_amounts(scaled + broker_fraction * den, den, instrument_kind)[0]
+        credited = _bonus_amounts(scaled + broker_fraction * den, den, whole_units)[0]
         dropped = max(ZERO, exact - credited)
     return exact, credited, dropped
 
@@ -1800,18 +2272,18 @@ def _credited_with_brokers(
 def _round_pending_with_brokers(
     awaiting_credit: dict[tuple[int, int], _PendingBonus],
     rounded_with: Mapping[int, Sequence[int]],
-    instrument_kind: str,
+    whole_units: bool,
     effects: list[BonusEffect],
 ) -> None:
     """Round every bonus still due to a demat again, together with its brokers' parts."""
     for (action_id, aid), pending in list(awaiting_credit.items()):
         parts = [awaiting_credit.get((action_id, bid)) for bid in rounded_with.get(aid, ())]
         fraction = sum(
-            (_bonus_amounts(p.scaled, p.den, instrument_kind)[1] for p in parts if p is not None),
+            (_bonus_amounts(p.scaled, p.den, whole_units)[1] for p in parts if p is not None),
             ZERO,
         )
         exact, credited, dropped = _credited_with_brokers(
-            pending.scaled, pending.den, instrument_kind, fraction
+            pending.scaled, pending.den, whole_units, fraction
         )
         if credited == pending.effect.credited_units:
             continue
@@ -1826,7 +2298,7 @@ def _rescale_pending(
     awaiting_credit: dict[tuple[int, int], _PendingBonus],
     account_id: int,
     split: CorporateAction,
-    instrument_kind: str,
+    whole_units: bool,
     effects: list[BonusEffect],
 ) -> None:
     """A split (or consolidation) scales the bonus still waiting to be credited to one account.
@@ -1844,7 +2316,7 @@ def _rescale_pending(
             continue
         scaled = pending.scaled * split.ratio_num
         den = pending.den * split.ratio_den
-        credited, dropped = _bonus_amounts(scaled, den, instrument_kind)
+        credited, dropped = _bonus_amounts(scaled, den, whole_units)
         effect = replace(
             pending.effect,
             exact_units=credited + dropped,
@@ -1859,7 +2331,7 @@ def _bonus_effect(
     lots: deque[OpenLot],
     ca: CorporateAction,
     account_id: int,
-    instrument_kind: str,
+    whole_units: bool,
     broker_fraction: Decimal = ZERO,
 ) -> BonusEffect | None:
     """What a bonus gives one account, worked out from its lots held before the ex-date.
@@ -1873,7 +2345,7 @@ def _bonus_effect(
     if held <= ZERO and broker_fraction < ONE:
         return None
     exact, credited, dropped = _credited_with_brokers(
-        held * ca.ratio_num, ca.ratio_den, instrument_kind, broker_fraction
+        held * ca.ratio_num, ca.ratio_den, whole_units, broker_fraction
     )
     has_allotment = ca.allotment_date is not None
     return BonusEffect(
@@ -2067,7 +2539,7 @@ def _share_out_units(eligible: Sequence[OpenLot], credited: Decimal) -> dict[int
     The parts add up to `credited` exactly; the last purchase takes what rounding leaves over.
     """
     ordered = sorted(
-        eligible, key=lambda lot: ( _lot_fifo_key(lot), lot.lot_id)
+        eligible, key=lambda lot: ( lot_fifo_key(lot), lot.lot_id)
     )
     out: dict[int, Decimal] = {}
     with localcontext() as ctx:
@@ -2087,7 +2559,7 @@ def _share_out_units(eligible: Sequence[OpenLot], credited: Decimal) -> dict[int
 def _share_units_for_account(
     lots: Sequence[OpenLot],
     ca: CorporateAction,
-    target_kind: str,
+    whole_units: bool,
     broker_fraction: Decimal = ZERO,
 ) -> tuple[Decimal, Decimal | None]:
     """(units credited to the account, fraction left out as cash, not counted)."""
@@ -2099,9 +2571,9 @@ def _share_units_for_account(
     with localcontext() as ctx:
         ctx.prec = 60
         scaled = total_old * ca.ratio_num
-    if target_kind in BONUS_WHOLE_UNIT_KINDS:
+    if whole_units:
         _exact, credited, dropped = _credited_with_brokers(
-            scaled, ca.ratio_den, target_kind, broker_fraction
+            scaled, ca.ratio_den, True, broker_fraction
         )
         return credited, (dropped if dropped > ZERO else None)
     with localcontext() as ctx:
@@ -2174,10 +2646,13 @@ def _apply_share_transition(
         if ca.stored_instrument_id is not None
         else int(source_instrument_id)
     )
+    target_whole = (
+        uses_whole_units(target_inst) if target_inst is not None else uses_whole_units(target_kind)
+    )
     if ca.action_kind == "MERGER":
         units_before = sum((lot.remaining_units for lot in eligible), ZERO)
         cost_before = sum((lot.cost_with_fees for lot in eligible), ZERO)
-        credited, dropped = _share_units_for_account(eligible, ca, target_kind, broker_fraction)
+        credited, dropped = _share_units_for_account(eligible, ca, target_whole, broker_fraction)
         fraction_note = _fraction_note(dropped, "merger") if dropped else None
         if credited <= ZERO:
             # Less than one new share: close the old lots at the effective date with an unknown
@@ -2222,7 +2697,8 @@ def _apply_share_transition(
                                 else lot.lot_id
                             ),
                             transfer_rule_ids=lot.transfer_rule_ids,
-                            fifo_key=_lot_fifo_key(lot),
+                            fifo_key=lot_fifo_key(lot),
+                            cost_fx_missing_date=lot.cost_fx_missing_date,
                         )
                     )
             share_effects.append(
@@ -2236,7 +2712,6 @@ def _apply_share_transition(
                     units_before=units_before,
                     units_after=ZERO,
                     cost_before=cost_before,
-                    cost_after=ZERO,
                     dropped_units=dropped or ZERO,
                     fraction_note=fraction_note,
                 )
@@ -2275,15 +2750,11 @@ def _apply_share_transition(
                 lot_id=new_id,
                 account_id=account_id,
                 instrument_id=target_id,
-                event_type=lot.event_type,
                 original_units=(_share_ratio_units(lot.original_units, ca) or units),
                 remaining_units=units,
-                remaining_cost=lot.remaining_cost,
-                remaining_fees=lot.remaining_fees,
                 unit_cost=(
                     (lot.remaining_cost + lot.remaining_fees) / units if units > ZERO else ZERO
                 ),
-                bonus_stripping_adjustment=lot.bonus_stripping_adjustment,
                 queue_date=ca.ex_date,
                 fmv_2018_per_unit=fmv_unit if not before_reference else None,
                 fmv_2018_carried=carried_fmv,
@@ -2291,12 +2762,9 @@ def _apply_share_transition(
                     fmv_source if not before_reference else target_source
                 ),
                 transfer_rule_ids=rules,
-                fifo_key=_lot_fifo_key(lot),
+                fifo_key=lot_fifo_key(lot),
                 fraction_note=fraction_note,
             )
-            # Re-bind the target ISIN source for an action on or before 31 Jan 2018.
-            if before_reference:
-                new_lot = replace(new_lot, fmv_2018_source_instrument_id=target_source)
             produced_lots[(target_id, account_id)].append(
                 (ca.ex_date, new_lot, ca.id, source_instrument_id)
             )
@@ -2312,7 +2780,6 @@ def _apply_share_transition(
                 units_before=units_before,
                 units_after=new_total_units,
                 cost_before=cost_before,
-                cost_after=cost_before,
                 dropped_units=dropped or ZERO,
                 fraction_note=fraction_note,
             )
@@ -2327,7 +2794,7 @@ def _apply_share_transition(
     new_fraction = ONE - pct
     units_before = sum((lot.remaining_units for lot in eligible), ZERO)
     cost_before = sum((lot.cost_with_fees for lot in eligible), ZERO)
-    credited, dropped = _share_units_for_account(eligible, ca, target_kind, broker_fraction)
+    credited, dropped = _share_units_for_account(eligible, ca, target_whole, broker_fraction)
     fraction_note = _fraction_note(dropped, "demerger") if dropped else None
     if credited <= ZERO:
         # Less than one new share: the parent keeps the whole cost; the action says so.
@@ -2342,7 +2809,6 @@ def _apply_share_transition(
                 units_before=units_before,
                 units_after=ZERO,
                 cost_before=cost_before,
-                cost_after=ZERO,
                 dropped_units=dropped or ZERO,
                 fraction_note=fraction_note,
             )
@@ -2443,7 +2909,7 @@ def _apply_share_transition(
             fmv_2018_source_instrument_id=child_source,
             transfer_rule_ids=child_rules,
             queue_date=ca.ex_date,
-            fifo_key=_lot_fifo_key(lot),
+            fifo_key=lot_fifo_key(lot),
             fraction_note=fraction_note,
         )
         produced_lots[(target_id, account_id)].append(
@@ -2462,7 +2928,6 @@ def _apply_share_transition(
             units_before=units_before,
             units_after=new_total_units,
             cost_before=cost_before,
-            cost_after=new_cost_total,
             new_cost_total=new_cost_total,
             dropped_units=dropped or ZERO,
             fraction_note=fraction_note,
@@ -2494,7 +2959,7 @@ def _convert_pending_bonus_on_merger(
     as old-company shares that no longer exist.
     """
     target_inst = ledger.instruments.get(target_id)
-    target_kind = target_inst.effective_kind if target_inst is not None else "equity"
+    target_whole = uses_whole_units(target_inst) if target_inst is not None else True
     for key, pending in list(awaiting_credit.items()):
         if key[1] != account_id:
             continue
@@ -2504,7 +2969,7 @@ def _convert_pending_bonus_on_merger(
         exact, converted, dropped = _credited_with_brokers(
             effect.credited_units * ca.ratio_num,
             ca.ratio_den,
-            target_kind,
+            target_whole,
             broker_fractions.get(effect.action_id, ZERO),
         )
         awaiting_credit.pop(key, None)
@@ -2590,7 +3055,7 @@ def _joint_credit(
     were never sold.
     """
     target = ledger.instruments.get(ca.new_instrument_id)
-    kind = target.effective_kind if target is not None else "equity"
+    target_whole = uses_whole_units(target) if target is not None else True
     held = {
         aid: [
             lot
@@ -2602,16 +3067,16 @@ def _joint_credit(
     credited: dict[int, Decimal] = {}
     left_out: dict[int, Decimal] = {}
     for bid in broker_ids:
-        credited[bid], dropped = _share_units_for_account(held[bid], ca, kind)
+        credited[bid], dropped = _share_units_for_account(held[bid], ca, target_whole)
         left_out[bid] = dropped or ZERO
     due: dict[int, Decimal] = defaultdict(lambda: ZERO)
     for (action_id, aid), pending in awaiting_credit.items():
         if aid in left_out:
             due[action_id] += _bonus_amounts(
-                pending.effect.credited_units * ca.ratio_num, ca.ratio_den, kind
+                pending.effect.credited_units * ca.ratio_num, ca.ratio_den, target_whole
             )[1]
     fraction = sum(left_out.values(), ZERO)
-    credited[demat_id] = _share_units_for_account(held[demat_id], ca, kind, fraction)[0]
+    credited[demat_id] = _share_units_for_account(held[demat_id], ca, target_whole, fraction)[0]
     receiver = demat_id
     if credited[demat_id] <= ZERO and broker_ids:
         receiver = max(broker_ids, key=credited.__getitem__)
@@ -2722,6 +3187,16 @@ def _run_action_step(
     split_units = (
         _split_lot_units(pools, lots_by_acc, ca) if ca.action_kind == "SPLIT" else {}
     )
+    source_inst = (
+        ledger.instruments.get(source_instrument_id)
+        if (ledger is not None and source_instrument_id is not None)
+        else None
+    )
+    inst_whole = (
+        uses_whole_units(source_inst)
+        if source_inst is not None
+        else uses_whole_units(instrument_kind)
+    )
     for aid in account_ids:
         if ca.action_kind != "BONUS":
             before_split = ZERO
@@ -2734,7 +3209,7 @@ def _run_action_step(
                     ),
                     ZERO,
                 )
-            _apply_corporate_action(lots_by_acc[aid], ca, owner_pan, aid, split_units)
+            _apply_corporate_action(lots_by_acc[aid], ca, split_units)
             if ca.action_kind == "SPLIT":
                 if linked_split and split_credit_units is not None and before_split > ZERO:
                     after_split = sum(
@@ -2748,7 +3223,7 @@ def _run_action_step(
                     if after_split > ZERO:
                         key = (ca.id, aid)
                         split_credit_units[key] = split_credit_units.get(key, ZERO) + after_split
-                _rescale_pending(awaiting_credit, aid, ca, instrument_kind, effects)
+                _rescale_pending(awaiting_credit, aid, ca, inst_whole, effects)
             elif ca.action_kind == "DEMERGER":
                 _scale_pending_demerger(awaiting_credit, aid, ca, effects)
         elif step.phase == "credit":
@@ -2771,14 +3246,14 @@ def _run_action_step(
                 )
         else:
             broker_parts = [
-                _bonus_effect(lots_by_acc[bid], ca, bid, instrument_kind)
+                _bonus_effect(lots_by_acc[bid], ca, bid, inst_whole)
                 for bid in rounded_with.get(aid, ())
             ]
             effect = _bonus_effect(
                 lots_by_acc[aid],
                 ca,
                 aid,
-                instrument_kind,
+                inst_whole,
                 sum((part.dropped_units for part in broker_parts if part is not None), ZERO),
             )
             if effect is None:
@@ -2806,7 +3281,7 @@ def _run_action_step(
                     ),
                 )
     if rounded_with and ca.action_kind == "SPLIT":
-        _round_pending_with_brokers(awaiting_credit, rounded_with, instrument_kind, effects)
+        _round_pending_with_brokers(awaiting_credit, rounded_with, inst_whole, effects)
 
 
 def _run_action_step_guarded(
@@ -2985,8 +3460,6 @@ def _split_lot_units(
 def _apply_corporate_action(
     lots: deque[OpenLot],
     ca: CorporateAction,
-    owner_pan: str | None,
-    account_id: int,
     split_units: Mapping[int, Decimal],
 ) -> None:
     """Apply a split or demerger to existing open lots in place (a bonus: `_bonus_effect`).
@@ -3037,21 +3510,6 @@ def _apply_corporate_action(
                 )
 
 
-def _event_sort_key(ev: LedgerEvent) -> tuple[date, int, str, int]:
-    # Same-day buys sort before sells. Intraday matching (match_same_day_trades) owns the
-    # speculative rule; see docs/tax-rules.md#intraday-speculative
-    if ev.event_type == "OPENING_LOT":
-        prio = 0
-    elif ev.event_type in ACQUISITION_EVENTS:
-        prio = 1
-    elif ev.event_type in DISPOSAL_EVENTS:
-        prio = 2
-    else:
-        prio = 3
-    exec_time = str(ev.detail.get("order_execution_time") or "")
-    return (ev.trade_date, prio, exec_time, ev.id)
-
-
 def _event_keys_map(
     ledger: Ledger, events: Sequence[LedgerEvent]
 ) -> dict[int, tuple[object, ...]]:
@@ -3096,10 +3554,6 @@ def _sort_events_unified(
     return [ev for _key, ev in pairs]
 
 
-def _lot_fifo_key(lot: OpenLot) -> tuple[object, ...]:
-    return lot.fifo_key or default_lot_key(lot.acq_date, lot.lot_id)
-
-
 def _event_lot_fifo_key(
     ev: LedgerEvent,
     acc: Account | None,
@@ -3137,34 +3591,13 @@ class SameDayMatchResult:
     remainders: dict[int, FillRemainder] = field(default_factory=dict)
 
 
-def _split_fill_value(total: Decimal, slice_units: Sequence[Decimal]) -> list[Decimal]:
-    """Split a fill amount/fee/STT across slices by quantity, losing no paise.
-
-    Every slice except the last is rounded to paise; the last slice (the delivered remainder when
-    there is one, otherwise the last intraday pair slice) takes the rounding difference, so the
-    slices always add up to ``total`` exactly.
-    """
-    total_qty = sum(slice_units, ZERO)
-    if not slice_units:
-        return []
-    if len(slice_units) == 1:
-        return [total]
-    out: list[Decimal] = []
-    allocated = ZERO
-    for units in slice_units[:-1]:
-        part = (total * units / total_qty).quantize(PAISE)
-        out.append(part)
-        allocated += part
-    out.append(total - allocated)
-    return out
-
-
 # See docs/tax-rules.md#intraday-speculative
 def match_same_day_trades(
     events: Sequence[LedgerEvent],
     *,
     instrument_kind: str,
     accounts: Mapping[int, Account],
+    manual_tax: bool = False,
 ) -> SameDayMatchResult:
     """Match a day's BUY and SELL fills in the same account and instrument (issue #16).
 
@@ -3181,7 +3614,7 @@ def match_same_day_trades(
       net buy becomes a new lot dated that trade day at the day's remaining buy cost.
     - It never matches across accounts or brokers.
 
-    Within a day both sides are taken in ``_event_sort_key`` order (execution time, then position,
+    Within a day both sides are taken in event order (execution time, then position,
     then id). The earliest buy fills and earliest sell fills are matched first, so when buys exceed
     sells the intraday cost comes from the earliest buy fills and the latest buy fill(s) — including
     the remainder of a partly matched fill — become the new lot. Each fill's amount, fees and STT
@@ -3190,16 +3623,18 @@ def match_same_day_trades(
     ``_split_fill_value``). Every matched event gets a remainder entry, with zero units when fully
     matched, so the replay skips it for FIFO.
     """
-    if instrument_kind not in ("equity", "etf"):
+    if instrument_kind not in ("equity", "etf") or manual_tax:
         return SameDayMatchResult()
 
     by_day: dict[tuple[int, int, date], list[LedgerEvent]] = defaultdict(list)
     for ev in events:
         # A depository row the user priced (a BUY or SELL with the marker) is the depository's
-        # own row, never a broker's intraday trade.
+        # own row, never a broker's intraday trade. A linked RSU cover sale targets its vest's
+        # lot rather than netting against an ordinary same-day buy.
         if (
             ev.event_type in ("BUY", "SELL")
             and not is_depository_row(ev)
+            and not (ev.event_type == "SELL" and rsu_linked_vest_key(ev.detail))
             and abs(ev.quantity) > ZERO
         ):
             by_day[(ev.account_id, ev.instrument_id, ev.trade_date)].append(ev)
@@ -3367,9 +3802,6 @@ def replay_with_actions(
     ledger: Ledger,
     instrument_id: int,
     actions: list[CorporateAction],
-    *,
-    as_of: date | None = None,
-    extra_instrument_ids: Sequence[int] = (),
 ) -> ReplayResult:
     """Replay one instrument with `actions`, working out statement balances again from their Q.
 
@@ -3381,8 +3813,6 @@ def replay_with_actions(
         for ca in actions
         if ca.action_kind in SHARE_CORPORATE_ACTION_KINDS
         and ca.new_instrument_id is not None
-    } | {
-        int(iid) for iid in extra_instrument_ids if int(iid) in ledger.instruments
     }
     connected = connected_shares(ledger, {instrument_id} | target_ids)
     raw_events: list[LedgerEvent] = []
@@ -3411,7 +3841,7 @@ def replay_with_actions(
         memo={},
     )
     settle_replaced_share_rows(scoped, _units_at_day_end)
-    rep, _ = _replay(scoped, as_of or ledger.as_of, None)
+    rep, _ = _replay(scoped, ledger.as_of, None)
     return rep
 
 
@@ -3448,9 +3878,10 @@ def _lots_checkpoint(lots: deque[OpenLot], pending_units: Decimal = ZERO) -> Che
     for lot in lots:
         if lot.remaining_units > ZERO:
             units += lot.remaining_units
-            cost += lot.paid_cost_with_fees
+            paid = lot.paid_cost_with_fees
+            cost += paid
             if lot.cost_known:
-                known_cost += lot.paid_cost_with_fees
+                known_cost += paid
     return (units, cost, None, known_cost, pending_units)
 
 
@@ -3481,21 +3912,6 @@ def _pending_units_for(
     )
 
 
-def _join_notes(*notes: str | None) -> str | None:
-    kept = list(dict.fromkeys(n for n in notes if n))
-    return " ".join(kept) if kept else None
-
-
-def _plain_decimal_text(value: Decimal) -> str:
-    """Plain decimal text without exponent or trailing fractional zeros (no context rounding)."""
-    if value == ZERO:
-        return "0"
-    text = format(value, "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    return text if text not in ("-0", "") else "0"
-
-
 def _bonus_unit_noun(count: Decimal, whole_units: bool) -> str:
     base = "share" if whole_units else "unit"
     return base if count == 1 else f"{base}s"
@@ -3524,19 +3940,6 @@ def _account_order_key(ledger: Ledger, account_id: int) -> tuple[int, str, str, 
     broker = acc.kind == "broker" or acc.institution == "Zerodha"
     return (0 if broker else 1, acc.kind, acc.institution, acc.external_id, account_id)
 
-
-def _merge_pool_events(
-    ledger: Ledger,
-    keys: list[tuple[int, int]],
-    grouped_events: dict[tuple[int, int], list[LedgerEvent]],
-    account_ids: list[int],
-) -> list[LedgerEvent]:
-    """Sort every event in a pool with the one source key (never merge differently sorted lists)."""
-    _ = account_ids
-    all_events: list[LedgerEvent] = []
-    for key in keys:
-        all_events.extend(grouped_events[key])
-    return all_events
 
 def _units_in_lots(lots: Iterable[OpenLot]) -> Decimal:
     return sum((lot.remaining_units for lot in lots), ZERO)
@@ -3569,8 +3972,8 @@ def _opening_sort_key(ledger: Ledger, ev: LedgerEvent) -> tuple[object, ...]:
         acc.institution or "",
         acc.kind,
         abs(ev.quantity),
-        ev.amount,
-        ev.price,
+        ev.raw_amount,
+        ev.raw_price,
         ev.dedup_key,
         ev.source_kind,
         ev.occurrence_index,
@@ -3586,7 +3989,7 @@ def _folio_opening_sort_key(ledger: Ledger, ev: LedgerEvent) -> tuple[object, ..
         acc.institution or "",
         acc.kind or "",
         _opening_q(ev),
-        ev.amount,
+        ev.raw_amount,
         ev.dedup_key,
         ev.source_kind,
         ev.occurrence_index,
@@ -3664,14 +4067,13 @@ def _reorder_matched_day(
 
     for out_id, in_id in links:
         add_edge(out_id, in_id)
-    incoming = {in_id: out_id for out_id, in_id in links}
-    for in_id, paired_out in incoming.items():
+    for in_id in dict.fromkeys(in_id for _, in_id in links):
         in_ev = by_id[in_id]
         for out_id in day_ids.intersection(matches.out_to_in):
             out_ev = by_id[out_id]
             if (
                 out_id in moving
-                and out_id != paired_out
+                and matches.out_to_in[out_id] != in_id
                 and out_ev.account_id == in_ev.account_id
                 and out_ev.instrument_id == in_ev.instrument_id
             ):
@@ -3687,8 +4089,7 @@ def _reorder_matched_day(
                 add_edge(ev.id, out_id)
     for ev in rest:
         if (
-            matches.in_to_out
-            and ev.id in matches.in_to_out
+            ev.id in matches.in_to_outs
             and ev.event_type in ACQUISITION_EVENTS
         ):
             for other in rest:
@@ -3697,7 +4098,7 @@ def _reorder_matched_day(
                     and other.account_id == ev.account_id
                     and other.event_type in ACQUISITION_EVENTS
                     and not _is_statement_opening(other)
-                    and not (matches.in_to_out and other.id in matches.in_to_out)
+                    and other.id not in matches.in_to_outs
                 ):
                     add_edge(other.id, ev.id)
     for ev in rest:
@@ -3809,7 +4210,12 @@ def _ordered_replay_events(
             cats[cat] = _sort_event_part(cats[cat], lambda e: keys[e.id])
         cats[3] = sorted(cats[3], key=lambda e: _folio_opening_sort_key(ledger, e))
         cats[4] = _sort_event_part(
-            cats[4], lambda e, day=day: (e.printed_date or day, keys[e.id])
+            cats[4],
+            lambda e, day=day: (
+                0 if rsu_linked_vest_key(e.detail) else 1,
+                e.printed_date or day,
+                keys[e.id],
+            ),
         )
         for part in ([*cats[0], *cats[1], *cats[2], *cats[3]], cats[4]):
             if matches is not None:
@@ -3819,7 +4225,6 @@ def _ordered_replay_events(
 
 
 def _move_oldest_lots(
-    ledger: Ledger,
     lots_by_acc: dict[int, deque[OpenLot]],
     donor_limits: dict[int, Decimal],
     recipient_aid: int,
@@ -4603,7 +5008,7 @@ def _solve_demat_balances(
         moved = ZERO
         if needs[aid] > ZERO and donor_limits:
             moved = _move_oldest_lots(
-                ledger, lots_by_acc, donor_limits, aid, needs[aid], account_rank, next_lot_id
+                lots_by_acc, donor_limits, aid, needs[aid], account_rank, next_lot_id
             )
             needs[aid] -= moved
         best_ev, q, ordered = primary[aid]
@@ -4702,7 +5107,7 @@ def _folio_balance_decision(
         if donors:
             donor_limits = {oid: _units_in_lots(lots_by_acc[oid]) for oid in donors}
             moved = _move_oldest_lots(
-                ledger, lots_by_acc, donor_limits, aid, need, account_rank, next_lot_id
+                lots_by_acc, donor_limits, aid, need, account_rank, next_lot_id
             )
             need -= moved
     if ev.detail.get("replay_snapshot_balance"):
@@ -5335,21 +5740,20 @@ def _corporate_action_cycle_ids(ledger: Ledger) -> tuple[set[int], set[int]]:
     return cycle_actions, cycle_nodes
 
 
-def _incoming_slices(
-    in_id: int,
+def _debit_slices(
     out_id: int,
     matches: EventPairMatches,
     fresh: Mapping[int, list[CarriedSlice]],
     preset: Mapping[int, Sequence[CarriedSlice]],
     fallback_used: list[bool] | None,
 ) -> list[CarriedSlice]:
-    """Slices for one matched incoming event; NPS cycles may use the previous pass's slices."""
-    if in_id in fresh:
-        return fresh[in_id]
+    """A replayed debit, even an empty one, supersedes the previous pass in an NPS cycle."""
+    if out_id in fresh:
+        return fresh[out_id]
     if matches.kinds.get(out_id) == "nps_scheme_change":
         if fallback_used is not None:
             fallback_used[0] = True
-        return list(preset.get(in_id, ()))
+        return list(preset.get(out_id, ()))
     return []
 
 
@@ -5384,7 +5788,6 @@ def _split_opening_bonus_lots(
     group_owner_pan: str,
     lots_by_acc: Mapping[int, list[OpenLot]],
     corporate_action_effects: list[BonusEffect],
-    awaiting_credit: dict[tuple[int, int], _PendingBonus],
 ) -> list[OpenLot]:
     """Split an entered opening balance only when the bonus split is certain (#138).
 
@@ -5441,9 +5844,13 @@ def _split_opening_bonus_lots(
         if other.account_id == aid and acq_date < other.trade_date <= ev.trade_date:
             if abs(other.quantity) > ZERO:
                 return unverified()
+    inst_obj = ledger.instruments.get(instrument_id)
+    inst_whole = (
+        uses_whole_units(inst_obj) if inst_obj is not None else uses_whole_units(instrument_kind)
+    )
     plan = _inverse_opening_actions(
         actions,
-        instrument_kind,
+        inst_whole,
         opening_added,
         acq_date,
         ev.trade_date,
@@ -5478,7 +5885,7 @@ def _split_opening_bonus_lots(
         credited_pre, dropped = _bonus_amounts(
             before_units * ca.ratio_num,
             ca.ratio_den,
-            instrument_kind,
+            inst_whole,
         )
         effect_idx = next(
             (
@@ -5677,7 +6084,6 @@ def _replay_core(
     statement_bonus_credit_totals_by_action: dict[tuple[int, int], Decimal] = {}
     share_action_effects: list[ShareActionEffect] = []
     matched_statement_share_credits: dict[int, int] = {}
-    statement_share_credit_linked_units: dict[int, Decimal] = {}
     statement_share_credit_remaining_units: dict[int, Decimal] = {}
     statement_share_credit_totals_by_action: dict[tuple[int, int], Decimal] = {}
     produced_lots: dict[tuple[int, int], list[tuple[date, OpenLot, int, int]]] = defaultdict(list)
@@ -5686,6 +6092,22 @@ def _replay_core(
     units_by_acc_inst: dict[tuple[int, int], Decimal] = {}
     unmatched_disposals: list[UnmatchedDisposal] = []
     events_by_id = {ev.id: ev for ev in ledger.events}
+    seg_dates_by_parent: dict[int, dict[int, set[date]]] = defaultdict(
+        lambda: defaultdict(set)
+    )
+    for seg_ev in ledger.events:
+        if seg_ev.event_type != "SEGREGATION" or seg_ev.trade_date > cutoff:
+            continue
+        seg_acc = ledger.accounts.get(seg_ev.account_id)
+        if (
+            seg_acc is None
+            or seg_acc.status == "superseded"
+            or seg_acc.superseded_by is not None
+        ):
+            continue
+        parent_id = segregation_parent_instrument(ledger, seg_ev)
+        if parent_id is not None:
+            seg_dates_by_parent[parent_id][seg_ev.account_id].add(seg_ev.trade_date)
     carried_slices: dict[int, list[CarriedSlice]] = {}
     preset_slices = preset_nps_slices or {}
 
@@ -5703,15 +6125,22 @@ def _replay_core(
             cash_keys.append(key)
             continue
         acc = ledger.accounts[account_id]
-        if (
-            inst.kind == "custom"
-            and acc.status == "active"
-            and acc.owner_pan
-        ) or (
-            acc.kind in DEPOSITORY_ACCOUNT_KINDS
-            and acc.status == "active"
-            and acc.owner_pan
-            and is_demat_security(inst)
+        no_cross_broker_pool = (
+            normalize_currency(inst.currency) != "INR"
+            or instrument_listing_status(inst) == LISTING_STATUS_NOT_INDIAN
+        )
+        if not no_cross_broker_pool and (
+            (
+                inst.kind == "custom"
+                and acc.status == "active"
+                and acc.owner_pan
+            )
+            or (
+                acc.kind in DEPOSITORY_ACCOUNT_KINDS
+                and acc.status == "active"
+                and acc.owner_pan
+                and is_demat_security(inst)
+            )
         ):
             pan_candidates[(acc.owner_pan, instrument_id)].append(key)
         else:
@@ -6061,13 +6490,12 @@ def _replay_core(
             }
             matches = EventPairMatches(
                 out_to_in=pairs,
-                in_to_out={in_id: out_id for out_id, in_id in pairs.items()},
                 kinds={
                     out_id: matches.kinds.get(out_id, "own_transfer") for out_id in pairs
                 },
             )
     matched_out_ids = set(matches.out_to_in)
-    matched_in_ids = set(matches.in_to_out)
+    matched_in_ids = set(matches.in_to_outs)
     same_day_ids: set[int] = set()
     same_day_receivers: dict[int, int] = {}
     for out_id, in_id in matches.out_to_in.items():
@@ -6085,6 +6513,7 @@ def _replay_core(
     sale_books: list[SaleBook] = []
     book_matches: list[int] = []  # where each book's rows start in `closed_matches`
     books_by_person: dict[str, list[SaleBook]] = defaultdict(list)
+    next_nps_lot_id = -1
     for gkey in ordered_gkeys:
         pool_entries = pool_groups[gkey]
         instrument_id = gkey[0]
@@ -6105,12 +6534,9 @@ def _replay_core(
                 {aid for aid, _iid in keys}, key=lambda aid: _account_order_key(ledger, aid)
             )
             pooled = pkey[0] in ("pan", "folio_link")
-            if pooled:
-                events_pool = _merge_pool_events(ledger, keys, grouped_events, p_account_ids)
-            else:
-                events_pool = []
-                for key in keys:
-                    events_pool.extend(grouped_events[key])
+            events_pool: list[LedgerEvent] = []
+            for key in keys:
+                events_pool.extend(grouped_events[key])
             has_dep = any(is_depository_row(ev) for ev in events_pool)
             for aid in p_account_ids:
                 pool_by_account[aid] = (pooled, p_account_ids, has_dep)
@@ -6123,12 +6549,14 @@ def _replay_core(
 
         # Same-day matching owns the speculative/intraday rule (issue #16). It is per account
         # and per pool, so #14 pan pooling does not net trades across accounts or brokers.
+        inst_manual_tax = instrument_requires_manual_tax(inst)
         remainders: dict[int, FillRemainder] = {}
         for _pkey, _p_acc, _pooled, events_pool in group_events_by_pool:
             intraday = match_same_day_trades(
                 events_pool,
                 instrument_kind=instrument_kind,
                 accounts=ledger.accounts,
+                manual_tax=inst_manual_tax,
             )
             speculative_matches.extend(intraday.matches)
             remainders.update(intraday.remainders)
@@ -6368,7 +6796,7 @@ def _replay_core(
             ),
             key=lambda item: (
                 item[0],
-                _lot_fifo_key(item[1]),
+                lot_fifo_key(item[1]),
             ),
         )
         # What each account was entitled to at the ex-date of a bonus not credited yet.
@@ -6572,10 +7000,28 @@ def _replay_core(
                                 used_b.add(avail[idx].id)
             if drop_ids:
                 events_all = [ev for ev in events_all if ev.id not in drop_ids]
+        group_seg_dates: dict[date, set[int]] = defaultdict(set)
+        seg_dates_by_acc_for_group: dict[int, set[date]] = defaultdict(set)
+        parent_segs = seg_dates_by_parent.get(instrument_id)
+        if parent_segs:
+            for seg_aid, sdays in parent_segs.items():
+                if seg_aid not in all_account_ids:
+                    continue
+                gk_seg = known_group_of.get(seg_aid)
+                target_aids = (
+                    set(group_members.get(gk_seg, (seg_aid,)))
+                    if gk_seg is not None
+                    else {seg_aid}
+                )
+                for sday in sdays:
+                    group_seg_dates[sday].update(target_aids)
+                for target_aid in target_aids:
+                    seg_dates_by_acc_for_group[target_aid].update(sdays)
         timeline_dates = sorted(
             {ev.trade_date for ev in events_all}
             | {step.on for step in action_steps}
             | {entry[0] for entry in group_produced}
+            | set(group_seg_dates.keys())
             | (cps_set if n_cps else set())
             | (cut_meta.needed_dates if cut_meta is not None else set())
         )
@@ -6683,7 +7129,24 @@ def _replay_core(
                     if before.get(target, ZERO) > ZERO:
                         _assigned.away[target] = gone * after[target] / before[target]
 
+        def _stamp_segregation(
+            target_aids: set[int],
+            _lots_by_acc: dict[int, deque[OpenLot]] = lots_by_acc,
+        ) -> None:
+            for target_aid in target_aids:
+                for open_lot in _lots_by_acc.get(target_aid, ()):
+                    if (
+                        open_lot.remaining_units > ZERO
+                        and SEGREGATION_COST_RULE_ID not in open_lot.transfer_rule_ids
+                    ):
+                        open_lot.transfer_rule_ids = (
+                            *open_lot.transfer_rule_ids,
+                            SEGREGATION_COST_RULE_ID,
+                        )
+
         for day in timeline_dates:
+            if day in group_seg_dates:
+                _stamp_segregation(group_seg_dates[day])
             day_end = ev_idx
             while day_end < len(events_all) and events_all[day_end].trade_date == day:
                 day_end += 1
@@ -6876,7 +7339,6 @@ def _replay_core(
                         )
                         if linked_action is not None:
                             matched_statement_share_credits[ev.id] = linked_action.id
-                            statement_share_credit_linked_units[ev.id] = linked_units
                             statement_share_credit_remaining_units[ev.id] = remaining_units
                             for compared_aid, compared_qty in compared_units.items():
                                 key = (linked_action.id, compared_aid)
@@ -6973,18 +7435,17 @@ def _replay_core(
                         )
                     elif acq_date != base_key[0]:
                         base_key = (acq_date, *base_key[1:])
-                    new_lots: list[OpenLot]
+                    new_lots: list[OpenLot] = []
                     if carry_moves and ev.id in matched_in_ids:
-                        out_id = matches.in_to_out[ev.id]
-                        out_ev = events_by_id.get(out_id)
-                        if out_ev is not None:
-                            new_lots = carried_incoming_lots(
+                        sources = incoming_sources(matches, events_by_id, ev.id, qty)
+                        for out_ev, share in sources:
+                            source_lots = carried_incoming_lots(
                                 ledger,
                                 ev,
                                 instrument_id=instrument_id,
                                 account_id=aid,
                                 owner_pan=group_owner_pan,
-                                qty=qty,
+                                qty=share,
                                 amount=amount,
                                 fees=fees,
                                 facts=facts,
@@ -6992,21 +7453,29 @@ def _replay_core(
                                 split_date=split_date,
                                 out_ev=out_ev,
                                 out_qty=abs(out_ev.quantity),
-                                slices=_incoming_slices(
-                                    ev.id,
-                                    out_id,
+                                slices=_debit_slices(
+                                    out_ev.id,
                                     matches,
                                     carried_slices,
                                     preset_slices,
                                     nps_fallback_used,
                                 ),
-                                match_kind=matches.kinds.get(out_id, "own_transfer"),
+                                match_kind=matches.kinds.get(out_ev.id, "own_transfer"),
                                 next_lot_id=next_lot_id,
                             )
-                        else:
-                            new_lots = []
-                    else:
-                        new_lots = []
+                            new_lots.extend(source_lots)
+                        if instrument_kind == "nps":
+                            # Synthetic IDs from different schemes or a prior replay pass
+                            # can coincide. A later debit joins slices with the same ID.
+                            credit_id_used = False
+                            for lot in new_lots:
+                                if lot.lot_id == ev.id and not credit_id_used:
+                                    credit_id_used = True
+                                elif lot.lot_id < 0 or lot.lot_id == ev.id:
+                                    lot.lot_id = next_nps_lot_id
+                                    next_nps_lot_id -= 1
+                            if len(sources) > 1:
+                                new_lots.sort(key=lot_order_key)
                     if not new_lots:
                         new_lots = [
                             incoming_main_lot(
@@ -7060,7 +7529,6 @@ def _replay_core(
                             group_owner_pan,
                             lots_by_acc,
                             corporate_action_effects,
-                            awaiting_credit,
                         )
                     if (ledger.instrument_links or ledger.memo.get("_instrument_links")) or any(
                         lot.fmv_2018_source_instrument_id is not None for lot in new_lots
@@ -7108,27 +7576,55 @@ def _replay_core(
                         for lot in new_lots:
                             lot.moved_in = ev.id
                     if (
+                        ev.event_type == "OPENING_LOT"
+                        and aid in seg_dates_by_acc_for_group
+                    ):
+                        past_seg_days = [
+                            sday for sday in seg_dates_by_acc_for_group[aid] if sday <= day
+                        ]
+                        if past_seg_days:
+                            for lot in new_lots:
+                                if (
+                                    (
+                                        not lot.acquired_known
+                                        or any(lot.acq_date <= sday for sday in past_seg_days)
+                                    )
+                                    and SEGREGATION_COST_RULE_ID not in lot.transfer_rule_ids
+                                ):
+                                    lot.transfer_rule_ids = (
+                                        *lot.transfer_rule_ids,
+                                        SEGREGATION_COST_RULE_ID,
+                                    )
+                    if (
                         instrument_kind == "nps"
-                        and ev.event_type == "BUY"
                         and aid in pending_charge
                         and new_lots
                     ):
-                        p_cost, p_fees, p_adj, p_unknown = pending_charge.pop(aid)
-                        first = new_lots[0]
-                        first.remaining_cost += p_cost
-                        first.remaining_fees += p_fees
-                        first.bonus_stripping_adjustment += p_adj
-                        if p_unknown and first.cost_known:
-                            first.cost_known = False
-                            first.cost_unknown_from_charge = True
-                            first.quality_note = _join_notes(
-                                first.quality_note, CHARGE_UNKNOWN_NOTE
-                            )
-                        first.unit_cost = (
-                            first.remaining_cost / first.remaining_units
-                            if first.remaining_units > ZERO
-                            else ZERO
+                        target_lot = next(
+                            (
+                                lot
+                                for lot in new_lots
+                                if lot.remaining_units > ZERO and lot.cost_known
+                            ),
+                            None,
+                        ) or next(
+                            (lot for lot in new_lots if lot.remaining_units > ZERO),
+                            None,
                         )
+                        if target_lot is not None:
+                            p_cost, p_fees, p_adj, p_unknown = pending_charge.pop(aid)
+                            target_lot.remaining_cost += p_cost
+                            target_lot.remaining_fees += p_fees
+                            target_lot.bonus_stripping_adjustment += p_adj
+                            if p_unknown and target_lot.cost_known:
+                                target_lot.cost_known = False
+                                target_lot.cost_unknown_from_charge = True
+                                target_lot.quality_note = _join_notes(
+                                    target_lot.quality_note, CHARGE_UNKNOWN_NOTE
+                                )
+                            target_lot.unit_cost = (
+                                target_lot.remaining_cost / target_lot.remaining_units
+                            )
                     pooled_flag, _pool_aids, has_dep = pool_by_account[aid]
                     _insert_lots(
                         lots_by_acc, aid, new_lots, pooled_flag=pooled_flag, has_dep=has_dep
@@ -7137,13 +7633,11 @@ def _replay_core(
                     remainder = remainders.get(ev.id) if ev.event_type == "SELL" else None
                     if remainder is not None:
                         qty_to_close = remainder.units
-                        total_sell_qty = qty_to_close
                         total_sale_amt = remainder.amount
                         total_sell_fees = remainder.fees
                         total_stt = remainder.stt
                     else:
                         qty_to_close = abs(ev.quantity)
-                        total_sell_qty = qty_to_close
                         total_sale_amt = ev.amount
                         total_sell_fees = ev.fees
                         total_stt = _stt_from_detail(ev.detail)
@@ -7154,7 +7648,13 @@ def _replay_core(
                         # statement promises that many fewer units now.
                         broker_assigned.lower_every(qty_to_close)
                     # A depository market-sale debit has no price: it is a sale, not a transfer.
-                    sale_price_known = not is_market_sale(ev.event_type, ev.detail)
+                    # A missing FX rate on a real sale makes its rupee sale value unknown, whereas
+                    # a transfer with a missing FX rate stays non-taxable (records only the date).
+                    is_transfer_like = ev.event_type in ("TRANSFER_OUT", "SWITCH_OUT_MERGER")
+                    sale_fx_missing_date = ev.fx_missing_date
+                    sale_price_known = (not is_market_sale(ev.event_type, ev.detail)) and (
+                        sale_fx_missing_date is None or is_transfer_like
+                    )
 
                     # FIFO per account first, then this pool's other live accounts when pooled
                     # (broker before demat) if the disposal exceeds its own account's units.
@@ -7212,12 +7712,15 @@ def _replay_core(
                         source_aids.extend(donors)
                     from chavanni.core.nps import is_nps_charge
 
+                    linked_vest = (
+                        rsu_linked_vest_key(ev.detail) if ev.event_type == "SELL" else None
+                    )
                     if ev.id in matched_out_ids:
-                        carried_slices[matches.out_to_in[ev.id]] = []
+                        carried_slices[matches.slice_key(ev.id)] = []
                     sale_slices: list[SaleSlice] = []
                     group_accounts: list[int] = []
                     legacy_today = False
-                    if pooled_flag and is_demat_security(inst):
+                    if not linked_vest and pooled_flag and is_demat_security(inst):
                         aid_role = _account_role(ledger.accounts[aid])
                         known_key = known_group_of.get(aid)
                         if links.only_queue(group_owner_pan) and not (
@@ -7235,7 +7738,8 @@ def _replay_core(
                         else:
                             group_accounts = list(group_members.get(known_key, ()))
                     if (
-                        legacy_today
+                        not linked_vest
+                        and legacy_today
                         and len(source_aids) > 1
                         and ev.id not in matched_out_ids
                         and not same_day_own_move
@@ -7257,64 +7761,147 @@ def _replay_core(
                                 lots_by_acc[aid], lots_by_acc[twin], qty_to_close, next_lot_id
                             )
                     charge_event = is_nps_charge(ev.detail)
-                    nps_change_out = bool(ev.detail.get("nps_scheme_change")) and not charge_event
                     charge_carry_cost = ZERO
                     charge_carry_fees = ZERO
                     charge_carry_adj = ZERO
                     charge_carry_unknown = False
                     fallback_index = 0
                     group_queue = list(group_accounts)
+                    linked_search_aids = (
+                        [aid, *(oid for oid in all_account_ids if oid != aid)]
+                        if linked_vest
+                        else []
+                    )
+                    linked_matched_any = False
+                    linked_ambiguous = False
+                    use_target_vest_date: date | None = None
+                    if linked_vest:
+                        linked_target_vest_date: date | None = None
+                        raw_vd = ev.detail.get("vest_date")
+                        if isinstance(raw_vd, str) and raw_vd.strip():
+                            try:
+                                linked_target_vest_date = date.fromisoformat(raw_vd.strip()[:10])
+                            except ValueError:
+                                linked_target_vest_date = None
+                        # Check every vest date that ever carried this key on or before the sale
+                        # (including exhausted lots and carried lots), so exhausting a newer lot
+                        # never causes an undated cover to fall back to an older vest date.
+                        all_key_dates = (
+                            {
+                                other.trade_date
+                                for other in events_all
+                                if other.event_type == "RSU_VEST"
+                                and other.trade_date <= ev.trade_date
+                                and rsu_vest_key(other.detail) == linked_vest
+                            }
+                            | {
+                                cand_lot.acq_date
+                                for cand in linked_search_aids
+                                for cand_lot in lots_by_acc[cand]
+                                if cand_lot.rsu_vest_key == linked_vest
+                                and cand_lot.remaining_units > ZERO
+                            }
+                            | {
+                                m.acq_date
+                                for m in closed_matches[group_match_start:]
+                                if m.rsu_vest_key == linked_vest
+                                and m.instrument_id == instrument_id
+                                and m.acq_date <= ev.trade_date
+                            }
+                        )
+                        # Match on key alone whenever only one vest date uses this key; use
+                        # `vest_date` solely as a tie-breaker when multiple vest dates share a key.
+                        if len(all_key_dates) > 1:
+                            if (
+                                linked_target_vest_date is not None
+                                and linked_target_vest_date in all_key_dates
+                            ):
+                                use_target_vest_date = linked_target_vest_date
+                            else:
+                                linked_ambiguous = True
                     while qty_to_close > ZERO:
                         source_aid: int | None = None
-                        if group_queue:
-                            best_day = None
-                            best_lot = None
-                            for oid in group_queue:
-                                queue = lots_by_acc[oid]
-                                if not queue:
-                                    continue
-                                lot = queue[0]
-                                qday = lot.queue_date or lot.acq_date
-                                if source_aid is None or qday < best_day:
-                                    source_aid = oid
-                                    best_day = qday
-                                    best_lot = lot
-                                elif qday == best_day:
-                                    assert best_lot is not None
-                                    # One comparable key: queue day, own account first on a
-                                    # same-day tie (#154), then the unified source/content key,
-                                    # then account order. Never a mixed-type fallback.
-                                    cand_key = (
-                                        *lot_sell_order_key(lot, aid),
-                                        account_rank.get(oid, 999999),
-                                    )
-                                    best_key = (
-                                        *lot_sell_order_key(best_lot, aid),
-                                        account_rank.get(source_aid, 999999),
-                                    )
-                                    take = cand_key < best_key
-                                    if take:
-                                        source_aid = oid
-                                        best_lot = lot
-                            if source_aid is None:
-                                group_queue = []
-                        if source_aid is None:
-                            while fallback_index < len(source_aids):
-                                cand = source_aids[fallback_index]
-                                if (
-                                    lots_by_acc[cand]
-                                    and lots_by_acc[cand][0].remaining_units > ZERO
-                                ):
-                                    source_aid = cand
+                        lot_pos = 0
+                        if linked_vest:
+                            if linked_ambiguous:
+                                break
+                            # Linked cover sales draw ONLY from lots carrying the matching vest key
+                            # (in own account first, then sibling accounts in this group); never
+                            # fall back to older FIFO lots or other vests.
+                            for cand in linked_search_aids:
+                                queue = lots_by_acc[cand]
+                                for pos, cand_lot in enumerate(queue):
+                                    if (
+                                        cand_lot.rsu_vest_key == linked_vest
+                                        and cand_lot.remaining_units > ZERO
+                                        and (
+                                            use_target_vest_date is None
+                                            or cand_lot.acq_date == use_target_vest_date
+                                        )
+                                    ):
+                                        source_aid = cand
+                                        lot_pos = pos
+                                        break
+                                if source_aid is not None:
                                     break
-                                fallback_index += 1
                             if source_aid is None:
                                 break
+                            linked_matched_any = True
+                        else:
+                            if group_queue:
+                                best_day = None
+                                best_lot = None
+                                for oid in group_queue:
+                                    queue = lots_by_acc[oid]
+                                    if not queue:
+                                        continue
+                                    lot = queue[0]
+                                    qday = lot.queue_date or lot.acq_date
+                                    if source_aid is None or qday < best_day:
+                                        source_aid = oid
+                                        best_day = qday
+                                        best_lot = lot
+                                    elif qday == best_day:
+                                        assert best_lot is not None
+                                        # One comparable key: queue day, own account first on a
+                                        # same-day tie (#154), then the unified source/content key,
+                                        # then account order. Never a mixed-type fallback.
+                                        cand_key = (
+                                            *lot_sell_order_key(lot, aid),
+                                            account_rank.get(oid, 999999),
+                                        )
+                                        best_key = (
+                                            *lot_sell_order_key(best_lot, aid),
+                                            account_rank.get(source_aid, 999999),
+                                        )
+                                        take = cand_key < best_key
+                                        if take:
+                                            source_aid = oid
+                                            best_lot = lot
+                                if source_aid is None:
+                                    group_queue = []
+                            if source_aid is None:
+                                while fallback_index < len(source_aids):
+                                    cand = source_aids[fallback_index]
+                                    if (
+                                        lots_by_acc[cand]
+                                        and lots_by_acc[cand][0].remaining_units > ZERO
+                                    ):
+                                        source_aid = cand
+                                        break
+                                    fallback_index += 1
+                                if source_aid is None:
+                                    break
                         source_lots = lots_by_acc[source_aid]
-                        lot = source_lots[0]
+                        lot = source_lots[lot_pos]
                         take = min(qty_to_close, lot.remaining_units)
                         if take <= ZERO:
-                            source_lots.popleft()
+                            if lot_pos == 0:
+                                source_lots.popleft()
+                            else:
+                                del source_lots[lot_pos]
+                            if linked_vest:
+                                continue
                             if group_queue and source_aid in group_queue:
                                 continue
                             fallback_index += 1
@@ -7335,7 +7922,10 @@ def _replay_core(
                                 lot.remaining_cost = ZERO
                                 lot.remaining_fees = ZERO
                                 lot.bonus_stripping_adjustment = ZERO
-                                source_lots.popleft()
+                                if lot_pos == 0:
+                                    source_lots.popleft()
+                                else:
+                                    del source_lots[lot_pos]
                             else:
                                 lot.remaining_units -= take
                                 if lot.remaining_units > ZERO:
@@ -7351,30 +7941,31 @@ def _replay_core(
                             lot.remaining_cost = ZERO
                             lot.remaining_fees = ZERO
                             lot.bonus_stripping_adjustment = ZERO
-                            source_lots.popleft()
+                            if lot_pos == 0:
+                                source_lots.popleft()
+                            else:
+                                del source_lots[lot_pos]
                         else:
-                            frac = take / lot.remaining_units
-                            cost_amt = lot.remaining_cost * frac
-                            acq_fee = lot.remaining_fees * frac
-                            adj_amt = lot.bonus_stripping_adjustment * frac
-                            if nps_change_out:
-                                # NPS scheme changes carry cost in paise. Rounding each
-                                # partial slice to paise and subtracting that exact amount
-                                # keeps source + destination cost equal to what was paid,
-                                # with no sub-paise dust left on the source lot.
-                                cost_amt = to_paisa(cost_amt)
-                                acq_fee = to_paisa(acq_fee)
-                                adj_amt = to_paisa(adj_amt)
-                                if cost_amt > lot.remaining_cost:
-                                    cost_amt = lot.remaining_cost
-                                if acq_fee > lot.remaining_fees:
-                                    acq_fee = lot.remaining_fees
-                                if adj_amt > lot.bonus_stripping_adjustment:
-                                    adj_amt = lot.bonus_stripping_adjustment
+                            # Allocate partial cost, fees and bonus-stripping adjustments in
+                            # paise from the remaining balances so closed slices plus remaining
+                            # open cost always conserve the original lot totals without drift.
+                            cost_amt, acq_fee = _allocate_cost_and_fees(
+                                lot.remaining_cost,
+                                lot.remaining_fees,
+                                take,
+                                lot.remaining_units,
+                            )
+                            adj_amt = _allocate_paisa(
+                                lot.bonus_stripping_adjustment,
+                                take,
+                                lot.remaining_units,
+                            )
                             lot.remaining_units -= take
                             lot.remaining_cost -= cost_amt
                             lot.remaining_fees -= acq_fee
                             lot.bonus_stripping_adjustment -= adj_amt
+                            if lot.remaining_units > ZERO:
+                                lot.unit_cost = lot.remaining_cost / lot.remaining_units
                             if adj_amt > ZERO and lot.bonus_stripping_note:
                                 # The note quotes what is left on this lot, not what was sold,
                                 # even when the lot's cost is unknown (issue #125).
@@ -7394,10 +7985,9 @@ def _replay_core(
                             slice_sell_fee = sell_fees_rem
                             slice_stt = stt_rem
                         else:
-                            sell_frac = take / total_sell_qty
-                            slice_sale = total_sale_amt * sell_frac
-                            slice_sell_fee = total_sell_fees * sell_frac
-                            slice_stt = total_stt * sell_frac
+                            slice_sale = _allocate_paisa(sale_amt_rem, take, qty_to_close)
+                            slice_sell_fee = _allocate_paisa(sell_fees_rem, take, qty_to_close)
+                            slice_stt = _allocate_paisa(stt_rem, take, qty_to_close)
                             sale_amt_rem -= slice_sale
                             sell_fees_rem -= slice_sell_fee
                             stt_rem -= slice_stt
@@ -7438,11 +8028,15 @@ def _replay_core(
                                 else lot.lot_id
                             ),
                             transfer_rule_ids=lot.transfer_rule_ids,
-                            fifo_key=_lot_fifo_key(lot),
+                            fifo_key=lot_fifo_key(lot),
                             # The row to enter the date on, also after the units moved.
                             order_source_event_id=(
                                 None if lot.acquired_known else lot.origin_event_id
                             ),
+                            cost_fx_missing_date=lot.cost_fx_missing_date,
+                            sale_fx_missing_date=sale_fx_missing_date,
+                            rsu_vest_key=lot.rsu_vest_key,
+                            linked_vest_key=linked_vest,
                         )
                         sale_slices.append(
                             SaleSlice(
@@ -7497,7 +8091,7 @@ def _replay_core(
                                     )
                                 )
                         sale_slices = forced_slices
-                    if has_undated and not charge_event:
+                    if has_undated and not charge_event and not linked_vest:
                         sale_slices = mark_undated_still_held(
                             sale_slices,
                             (lot for oid in all_account_ids for lot in lots_by_acc[oid]),
@@ -7510,7 +8104,7 @@ def _replay_core(
                         closed_matches.append(sl.match)
                         group_slices.append(sl)
                         if sl.carried:
-                            carried_slices[matches.out_to_in[ev.id]].append(
+                            carried_slices[matches.slice_key(ev.id)].append(
                                 CarriedSlice.from_match(
                                     sl.match,
                                     full_lot=sl.full_lot,
@@ -7562,6 +8156,38 @@ def _replay_core(
                             ev.event_type not in ("TRANSFER_OUT", "SWITCH_OUT_MERGER")
                             or not sale_price_known
                         )
+                        unmatched_reason: str | None = None
+                        if linked_vest:
+                            if linked_ambiguous:
+                                unmatched_reason = UNMATCHED_REASON_VEST_AMBIGUOUS
+                            elif linked_matched_any:
+                                unmatched_reason = UNMATCHED_REASON_VEST_SHORTAGE
+                            else:
+                                vest_seen = any(
+                                    other.event_type == "RSU_VEST"
+                                    and other.trade_date <= ev.trade_date
+                                    and rsu_vest_key(other.detail) == linked_vest
+                                    for other in events_all
+                                ) or any(
+                                    m.rsu_vest_key == linked_vest
+                                    and m.instrument_id == instrument_id
+                                    for m in closed_matches[group_match_start:]
+                                )
+                                vest_after = (
+                                    not vest_seen
+                                    and any(
+                                        other.event_type == "RSU_VEST"
+                                        and other.trade_date > ev.trade_date
+                                        and rsu_vest_key(other.detail) == linked_vest
+                                        for other in events_all
+                                    )
+                                )
+                                if vest_seen:
+                                    unmatched_reason = UNMATCHED_REASON_VEST_SHORTAGE
+                                elif vest_after:
+                                    unmatched_reason = UNMATCHED_REASON_VEST_AFTER_COVER
+                                else:
+                                    unmatched_reason = UNMATCHED_REASON_VEST_MISSING
                         unmatched_disposals.append(
                             UnmatchedDisposal(
                                 account_id=aid,
@@ -7575,8 +8201,14 @@ def _replay_core(
                                 sale_amount=sale_amt_rem,
                                 sell_fees=sell_fees_rem,
                                 stt=stt_rem,
+                                sale_fx_missing_date=sale_fx_missing_date,
+                                linked_vest_key=linked_vest,
+                                unmatched_reason=unmatched_reason,
                             )
                         )
+
+            if day in group_seg_dates:
+                _stamp_segregation(group_seg_dates[day])
 
             if day in capture_dates:
                 boundary = _capture_boundary()
@@ -7682,40 +8314,6 @@ def _replay_core(
             sale_books, book_matches, books_by_person, companies, closed_matches, moves
         )
 
-    segregation_links: dict[tuple[int, int], date] = {}
-    for seg_ev in ledger.events:
-        if (
-            seg_ev.event_type != "SEGREGATION"
-            or seg_ev.trade_date > cutoff
-        ):
-            continue
-        seg_acc = ledger.accounts.get(seg_ev.account_id)
-        if seg_acc is None or seg_acc.status == "superseded" or seg_acc.superseded_by is not None:
-            continue
-        parent_id = segregation_parent_instrument(ledger, seg_ev)
-        if parent_id is None:
-            continue
-        link_key = (seg_ev.account_id, parent_id)
-        prev = segregation_links.get(link_key)
-        if prev is None or seg_ev.trade_date < prev:
-            segregation_links[link_key] = seg_ev.trade_date
-    if segregation_links:
-        for lot in open_lots:
-            link_day = segregation_links.get((lot.account_id, lot.instrument_id))
-            if link_day is not None:
-                lot.transfer_rule_ids = tuple(
-                    dict.fromkeys((*lot.transfer_rule_ids, SEGREGATION_COST_RULE_ID))
-                )
-        for idx, match in enumerate(closed_matches):
-            link_day = segregation_links.get((match.account_id, match.instrument_id))
-            if link_day is not None and match.sell_date >= link_day:
-                closed_matches[idx] = replace(
-                    match,
-                    transfer_rule_ids=tuple(
-                        dict.fromkeys((*match.transfer_rule_ids, SEGREGATION_COST_RULE_ID))
-                    ),
-                )
-
     ledger.memo["_statement_action_mismatches"] = tuple(statement_action_mismatches)
     if cycle_instrument_ids:
         cycle_note = (
@@ -7732,9 +8330,9 @@ def _replay_core(
                 )
 
     if nps_slice_sink is not None:
-        for out_id, in_id in matches.out_to_in.items():
+        for out_id in matches.out_to_in:
             if matches.kinds.get(out_id) == "nps_scheme_change":
-                nps_slice_sink[in_id] = tuple(carried_slices.get(in_id, ()))
+                nps_slice_sink[out_id] = tuple(carried_slices.get(out_id, ()))
     matched_moves = build_matched_moves(matches, events_by_id, carried_slices, carry_moves)
     if carry_moves:
         ledger.memo[("matched_moves", cutoff)] = matched_moves
@@ -7757,9 +8355,9 @@ def _replay_core(
             statement_bonus_credit_remaining_units=statement_bonus_credit_remaining_units,
             statement_bonus_credit_totals_by_action=statement_bonus_credit_totals_by_action,
             matched_statement_share_credits=matched_statement_share_credits,
-            statement_share_credit_linked_units=statement_share_credit_linked_units,
             statement_share_credit_remaining_units=statement_share_credit_remaining_units,
             statement_share_credit_totals_by_action=statement_share_credit_totals_by_action,
+            as_of=cutoff,
         ),
         cp_out,
     )
@@ -8122,6 +8720,8 @@ def _prepare_simple_group(
                 return None
         if detail.get(DEPOSITORY_TXN_KEY):
             return None
+        if ev.event_type == "SELL" and rsu_linked_vest_key(detail):
+            return None
         if ev.event_type == "BUY":
             facts = event_facts(ledger, ev)
             if not (facts.cost_known and facts.acquired_known):
@@ -8162,10 +8762,12 @@ def _prepare_simple_group(
         {ev.account_id for ev in live_events}, key=lambda aid: _account_order_key(ledger, aid)
     )
     instrument_id = next(iter(instruments))
+    inst = ledger.instruments[instrument_id]
     remainders = match_same_day_trades(
         live_events,
-        instrument_kind=ledger.instruments[instrument_id].effective_kind,
+        instrument_kind=inst.effective_kind,
         accounts=ledger.accounts,
+        manual_tax=instrument_requires_manual_tax(inst),
     ).remainders
     bonus_actions.sort(key=lambda ca: (ca.ex_date, ca.id))
     return live_events, account_ids, remainders, bonus_actions
@@ -8188,7 +8790,6 @@ def _simple_link_outcomes(
     live_events, account_ids, same_day_remainders, bonus_actions = prepared
     account_rank = {aid: i for i, aid in enumerate(account_ids)}
     instrument_id = next(iter(instruments))
-    instrument_kind = ledger.instruments[instrument_id].effective_kind
     with localcontext() as ctx:
         ctx.prec = 60
         group_of: dict[int, tuple[str, int]] = {}
@@ -8231,7 +8832,9 @@ def _simple_link_outcomes(
                     if held <= ZERO:
                         continue
                     credited, _dropped = _bonus_amounts(
-                        held * ca.ratio_num, ca.ratio_den, instrument_kind
+                        held * ca.ratio_num,
+                        ca.ratio_den,
+                        uses_whole_units(ledger.instruments[next(iter(instruments))]),
                     )
                     if credited > ZERO:
                         queues[aid].append(
@@ -8268,52 +8871,51 @@ def _simple_link_outcomes(
                 left = qty
                 slices: list[tuple[date, Decimal, Decimal, str, int | None]] = []
 
-                def take_lot(
+                def consume_one(
                     source_aid: int,
                     _slices: list[tuple[date, Decimal, Decimal, str, int | None]] = slices,
                 ) -> None:
                     nonlocal left
                     queue = queues[source_aid]
-                    while left > ZERO and queue:
-                        (
+                    (
+                        lot_day,
+                        lot_units,
+                        lot_cost,
+                        lot_fees,
+                        ev_id,
+                        lot_event_type,
+                        bonus_action_id,
+                        fifo_key,
+                    ) = queue[0]
+                    piece = min(left, lot_units)
+                    if piece >= lot_units:
+                        queue.popleft()
+                        cost_piece = lot_cost
+                        fee_piece = lot_fees
+                    else:
+                        cost_piece, fee_piece = _allocate_cost_and_fees(
+                            lot_cost, lot_fees, piece, lot_units
+                        )
+                        queue[0] = [
                             lot_day,
-                            lot_units,
-                            lot_cost,
-                            lot_fees,
+                            lot_units - piece,
+                            lot_cost - cost_piece,
+                            lot_fees - fee_piece,
                             ev_id,
                             lot_event_type,
                             bonus_action_id,
                             fifo_key,
-                        ) = queue[0]
-                        piece = min(left, lot_units)
-                        if piece >= lot_units:
-                            queue.popleft()
-                            cost_piece = lot_cost
-                            fee_piece = lot_fees
-                        else:
-                            frac = piece / lot_units
-                            cost_piece = lot_cost * frac
-                            fee_piece = lot_fees * frac
-                            queue[0] = [
-                                lot_day,
-                                lot_units - piece,
-                                lot_cost - cost_piece,
-                                lot_fees - fee_piece,
-                                ev_id,
-                                lot_event_type,
-                                bonus_action_id,
-                                fifo_key,
-                            ]
-                        _slices.append(
-                            (
-                                lot_day,
-                                piece,
-                                cost_piece + fee_piece,
-                                lot_event_type,
-                                bonus_action_id,
-                            )
+                        ]
+                    _slices.append(
+                        (
+                            lot_day,
+                            piece,
+                            cost_piece + fee_piece,
+                            lot_event_type,
+                            bonus_action_id,
                         )
-                        left -= piece
+                    )
+                    left -= piece
 
                 gk = group_of.get(aid)
                 fallback = [aid, *[x for x in account_ids if x != aid]]
@@ -8353,52 +8955,12 @@ def _simple_link_outcomes(
                             if take:
                                 best_aid = cand_aid
                                 best_lot = cand_lot
-                        queue = queues[best_aid]
-                        (
-                            lot_day,
-                            lot_units,
-                            lot_cost,
-                            lot_fees,
-                            ev_id,
-                            lot_event_type,
-                            bonus_action_id,
-                            fifo_key,
-                        ) = queue[0]
-                        piece = min(left, lot_units)
-                        if piece >= lot_units:
-                            queue.popleft()
-                            cost_piece = lot_cost
-                            fee_piece = lot_fees
-                        else:
-                            frac = piece / lot_units
-                            cost_piece = lot_cost * frac
-                            fee_piece = lot_fees * frac
-                            queue[0] = [
-                                lot_day,
-                                lot_units - piece,
-                                lot_cost - cost_piece,
-                                lot_fees - fee_piece,
-                                ev_id,
-                                lot_event_type,
-                                bonus_action_id,
-                                fifo_key,
-                            ]
-                        slices.append(
-                            (
-                                lot_day,
-                                piece,
-                                cost_piece + fee_piece,
-                                lot_event_type,
-                                bonus_action_id,
-                            )
-                        )
-                        left -= piece
+                        consume_one(best_aid)
                 if left > ZERO:
                     # Other accounts as today: source account first, then account order.
                     for source_aid in fallback:
-                        if left <= ZERO:
-                            break
-                        take_lot(source_aid)
+                        while left > ZERO and queues[source_aid]:
+                            consume_one(source_aid)
                 buckets: dict[tuple[object, ...], list[Decimal]] = {}
                 cost_total = ZERO
                 for lot_day, piece, cost, lot_event_type, bonus_action_id in slices:
@@ -8502,15 +9064,13 @@ def _broker_for_sale(
     base_links: AccountLinks,
     group,
     sale_account: int,
-    sale_demat: int | None = None,
 ) -> int:
     acc = ledger.accounts.get(sale_account)
     if acc is not None:
         role = _account_role(acc)
         if role == "broker" and sale_account in group.brokers:
             return sale_account
-        if sale_demat is None:
-            sale_demat = base_links.demat_of(sale_account)
+        sale_demat = base_links.demat_of(sale_account)
         if sale_demat is not None:
             for broker_id in group.brokers:
                 if sale_demat in base_links.info(broker_id).possible_demats:
@@ -8704,6 +9264,9 @@ def _replay(
 DAY_CHANGE_MAX_PREVIOUS_DAYS = 5
 
 
+_price_day = attrgetter("as_of")
+
+
 def _price_dates(ledger: Ledger, instrument_id: int, series: list[PricePoint]) -> list[date]:
     memo_key = ("price_dates", instrument_id)
     dates = ledger.memo.get(memo_key)
@@ -8729,6 +9292,7 @@ def _custom_candidates(
     if cached is not None:
         return cached
     inst = ledger.instruments[instrument_id]
+    inst_ccy = normalize_currency(inst.currency)
     by_acc: dict[int, dict[date, dict[str, list]]] = defaultdict(
         lambda: defaultdict(lambda: {"stated": [], "trade": []})
     )
@@ -8756,7 +9320,8 @@ def _custom_candidates(
         acc = ledger.accounts.get(ev.account_id)
         if acc is None or acc.status == "superseded" or acc.superseded_by is not None:
             continue
-        detail = ev.detail if isinstance(ev.detail, dict) else {}
+        detail = ev.raw_detail if isinstance(ev.raw_detail, dict) else {}
+        ev_ccy = normalize_currency(ev.raw_currency)
         day = ev.trade_date
         entry = by_acc[ev.account_id][day]
         units = abs(ev.quantity)
@@ -8765,10 +9330,10 @@ def _custom_candidates(
                 continue
             with localcontext() as ctx:
                 ctx.prec = 60
-                price = ev.amount / units
+                price = ev.raw_amount / units
             if price < ZERO:
                 continue
-            entry["stated"].append((order_of(detail, ev), price))
+            entry["stated"].append((order_of(detail, ev), price, ev_ccy))
             continue
         if ev.event_type == "OPENING_LOT" and (
             detail.get("demat_opening_balance")
@@ -8781,6 +9346,7 @@ def _custom_candidates(
             if q <= ZERO:
                 continue
             stated_price: Decimal | None = None
+            stated_ccy = ev_ccy
             raw_value = detail.get("statement_value")
             if raw_value not in (None, ""):
                 try:
@@ -8796,6 +9362,7 @@ def _custom_candidates(
                 snap = snap_by_key.get((ev.account_id, day))
                 if snap is not None and snap.reported_value is not None:
                     stated_price = abs(snap.reported_value) / q
+                    stated_ccy = inst_ccy
             if stated_price is None:
                 raw_price = detail.get("statement_price")
                 if raw_price not in (None, ""):
@@ -8811,16 +9378,16 @@ def _custom_candidates(
             if stated_price is None and not detail.get(USER_ENTERED_COST_KEY):
                 # An old statement row without the stored statement value: its initial amount
                 # was the statement value, or its price was the statement price.
-                if detail.get(COST_KNOWN_KEY) is False and ev.amount > ZERO:
-                    stated_price = abs(ev.amount) / q
-                elif ev.price > ZERO:
-                    stated_price = ev.price
+                if detail.get(COST_KNOWN_KEY) is False and ev.raw_amount > ZERO:
+                    stated_price = abs(ev.raw_amount) / q
+                elif ev.raw_price > ZERO:
+                    stated_price = ev.raw_price
             if stated_price is not None and stated_price >= ZERO:
-                entry["stated"].append((order_of(detail, ev), stated_price))
+                entry["stated"].append((order_of(detail, ev), stated_price, stated_ccy))
             continue
         if ev.event_type in _CUSTOM_PRICE_EVENTS and ev.event_type != "VALUATION":
-            if ev.price > ZERO:
-                entry["trade"].append(ev.price)
+            if ev.raw_price > ZERO:
+                entry["trade"].append((ev.raw_price, ev_ccy))
     cleaned: dict[int, dict[date, dict[str, list]]] = {}
     for aid, days in by_acc.items():
         kept = {d: e for d, e in days.items() if e["stated"] or e["trade"]}
@@ -8831,25 +9398,29 @@ def _custom_candidates(
 
 
 def _resolve_custom_day(
-    instrument_id: int, day: date, entry: Mapping[str, list]
+    instrument_id: int,
+    day: date,
+    entry: Mapping[str, list],
+    *,
+    currency: str = "INR",
 ) -> PricePoint | None:
     stated = entry.get("stated") or []
     if stated:
-        _order, price = max(stated, key=lambda item: item[0])
+        _order, price, chosen_ccy = max(stated, key=lambda item: item[0])
     else:
         trades = entry.get("trade") or []
         if not trades:
             return None
         # No stated value: one fixed choice among the day's purchases and sales, the highest
         # price, never an average and never dependent on import order.
-        price = max(trades)
+        price, chosen_ccy = max(trades, key=lambda item: item[0])
     return PricePoint(
         instrument_id=instrument_id,
         as_of=day,
         source="custom",
         price=price,
         prev_close=None,
-        currency="INR",
+        currency=chosen_ccy or currency,
     )
 
 
@@ -8974,10 +9545,16 @@ def _custom_price_series(
             for day, entry in candidates.get(aid, {}).items():
                 merged[day]["stated"].extend(entry["stated"])
                 merged[day]["trade"].extend(entry["trade"])
+        inst_ccy = normalize_currency(inst.currency)
         pts = [
             point
             for day in sorted(merged)
-            if (point := _resolve_custom_day(instrument_id, day, merged[day])) is not None
+            if (
+                point := _resolve_custom_day(
+                    instrument_id, day, merged[day], currency=inst_ccy
+                )
+            )
+            is not None
         ]
         if pts:
             own[key_scope] = pts
@@ -9049,7 +9626,57 @@ def _custom_price_series(
     return series
 
 
-def _custom_price_on(
+def _convert_price_point(
+    ledger: Ledger,
+    pt: PricePoint,
+    valuation_date: date,
+    *,
+    adjust_per_unit: bool = True,
+) -> tuple[PricePoint | None, date | None]:
+    """Adjust `pt` for splits/bonuses to `valuation_date` and convert foreign prices on that day.
+
+    A Yahoo close that a split-date conflict makes unsafe is `(None, None)`: the price is missing.
+
+    Returns `(converted_price_point, missing_fx_date)`:
+    - On a native ledger or INR price, returns `(adjusted_pt, None)`.
+    - On a book/tax ledger with a foreign price, adjusts for splits/bonuses FIRST and then looks
+      up the FX rate for `valuation_date` (`book`) or `previous_month_end(valuation_date)` (`tax`).
+      If the FX rate is missing, returns `(None, fx_target)` so callers distinguish a missing rate
+      from a missing price.
+    """
+    if withheld_for_split(ledger, pt):
+        return None, None
+    adj = _per_unit_on(ledger, pt, valuation_date) if adjust_per_unit else pt
+    pt_ccy = normalize_currency(adj.currency)
+    if ledger.basis == LEDGER_BASIS_NATIVE or pt_ccy == "INR":
+        return adj, None
+    fx_target = (
+        valuation_date
+        if ledger.basis == LEDGER_BASIS_BOOK
+        else previous_month_end(valuation_date)
+    )
+    fx = _basis_fx_rate(ledger.fx_store, ledger.basis, pt_ccy, fx_target)
+    if fx is None:
+        return None, fx_target
+    return (
+        replace(
+            adj,
+            price=adj.price * fx.rate,
+            prev_close=None,
+            currency="INR",
+            fx_rate=fx.rate,
+            fx_date=fx.as_of,
+            fx_requested_date=fx_target,
+            fx_source=fx.source,
+            native_price=adj.price,
+            native_prev_close=adj.prev_close,
+            native_currency=pt_ccy,
+        ),
+        None,
+    )
+
+
+def _custom_price_on_raw(
     ledger: Ledger,
     instrument_id: int,
     target: date,
@@ -9068,7 +9695,48 @@ def _custom_price_on(
     idx = bisect_right(dates, target) - 1
     if idx < 0:
         return None
-    return _per_unit_on(ledger, series[idx], target)
+    return series[idx]
+
+
+def latest_price_status(
+    ledger: Ledger,
+    instrument_id: int,
+    on_date: date | None = None,
+    *,
+    max_step_back_days: int | None = 30,
+    pan: str | None = None,
+    account_id: int | None = None,
+) -> tuple[PricePoint | None, date | None]:
+    """Like `latest_price`, also returning the missing FX date when a native price lacks a rate."""
+    target = on_date or ledger.as_of
+    inst = ledger.instruments.get(instrument_id)
+    if inst is not None and inst.kind == "custom":
+        raw_pt = _custom_price_on_raw(ledger, instrument_id, target, account_id, pan=pan)
+        if raw_pt is None:
+            return None, None
+        return _convert_price_point(ledger, raw_pt, target)
+    window = _price_window(ledger, instrument_id, target, pan=pan, account_id=account_id)
+    stored_pt: PricePoint | None = None
+    pt = _last_fitting(ledger.prices_by_inst.get(instrument_id, []), target, window)
+    if pt is not None and (
+        max_step_back_days is None or target - pt.as_of <= timedelta(days=max_step_back_days)
+    ):
+        stored_pt = pt
+    statement_pt: PricePoint | None = None
+    found_stmt = _last_fitting(_statement_price_points(ledger, instrument_id), target, window)
+    if found_stmt is not None and (
+        max_step_back_days is None
+        or target - found_stmt.as_of <= timedelta(days=max_step_back_days)
+    ):
+        statement_pt = found_stmt
+    chosen = (
+        statement_pt
+        if statement_pt is not None and (stored_pt is None or statement_pt.as_of > stored_pt.as_of)
+        else stored_pt
+    )
+    if chosen is None:
+        return None, None
+    return _convert_price_point(ledger, chosen, target)
 
 
 def latest_price(
@@ -9083,38 +9751,585 @@ def latest_price(
     """Deterministic step-back price lookup. Returns None if no price within window (None = any age).
 
     A price from before a split, consolidation or bonus is given per unit as they are on the date asked for.
+    A foreign price is converted using the FX rate of the valuation date (`on_date`), not the price date.
     A custom asset's price comes from its own rows: a custom asset without an ISIN is per account
     holding (pass `account_id`), one with an ISIN is per person (pass `pan` or `account_id`). Its
     price is used however old it is and its date is shown with it.
     """
-    target = on_date or ledger.as_of
+    pt, _fx_missing = latest_price_status(
+        ledger,
+        instrument_id,
+        on_date,
+        max_step_back_days=max_step_back_days,
+        pan=pan,
+        account_id=account_id,
+    )
+    return pt
+
+
+# How far a recorded split may be from the day Yahoo lists and still be taken for the same one.
+_SPLIT_DATE_SLACK_DAYS = 7
+
+
+@dataclass(frozen=True, slots=True)
+class SplitDateConflict:
+    """A split Yahoo lists that is recorded on another day, so closes between the two can't be used."""
+
+    listed_on: date
+    recorded_on: date
+    ratio_known: bool  # False when Yahoo's ratio wasn't saved, so it can't be compared
+
+    def covers(self, price_date: date) -> bool:
+        """Whether a Yahoo close dated `price_date` counts shares differently from the ledger.
+
+        Outside the two days, the recorded split adjusts a close as it should.
+        """
+        first, second = sorted((self.listed_on, self.recorded_on))
+        return first <= price_date < second
+
+
+def split_date_conflicts(ledger: Ledger, instrument_id: int) -> list[SplitDateConflict]:
+    """The splits the US price sync left unexplained that look recorded on a nearby day.
+
+    An action on Yahoo's own day explains its split. No split is applied or moved here.
+    """
     inst = ledger.instruments.get(instrument_id)
-    if inst is not None and inst.kind == "custom":
-        return _custom_price_on(ledger, instrument_id, target, account_id, pan=pan)
-    stored_pt: PricePoint | None = None
-    series = ledger.prices_by_inst.get(instrument_id)
-    if series:
-        dates = _price_dates(ledger, instrument_id, series)
-        idx = bisect_right(dates, target) - 1
-        if idx >= 0:
-            pt = series[idx]
+    meta = inst.metadata if inst is not None and isinstance(inst.metadata, dict) else {}
+    listed = meta.get("yahoo_us_unrecorded_split_dates")
+    if not isinstance(listed, list):
+        return []
+    factors = meta.get("yahoo_us_unrecorded_split_factors")
+    factors = factors if isinstance(factors, dict) else {}
+    actions = ledger.corporate_actions.get(instrument_id, [])
+    explained = {
+        ca.ex_date for ca in actions if ca.action_kind in ("SPLIT", "BONUS", "DEMERGER")
+    }
+    out: list[SplitDateConflict] = []
+    for text in listed:
+        try:
+            day = date.fromisoformat(str(text))
+        except ValueError:
+            continue
+        if day in explained:
+            continue
+        factor = factors.get(str(text))
+        for ca in actions:
             if (
-                max_step_back_days is None
-                or target - pt.as_of <= timedelta(days=max_step_back_days)
+                ca.action_kind != "SPLIT"
+                or ca.ratio_num <= ZERO
+                or ca.ratio_den <= ZERO
+                or abs((ca.ex_date - day).days) > _SPLIT_DATE_SLACK_DAYS
+                or (
+                    factor is not None
+                    and not math.isclose(float(ca.ratio_num / ca.ratio_den), factor, rel_tol=1e-6)
+                )
             ):
-                stored_pt = _per_unit_on(ledger, pt, target)
-    statement_pt: PricePoint | None = None
-    found_stmt = _statement_price_on(ledger, instrument_id, target)
-    if found_stmt is not None and (
-        max_step_back_days is None
-        or target - found_stmt.as_of <= timedelta(days=max_step_back_days)
-    ):
-        statement_pt = _per_unit_on(ledger, found_stmt, target)
-    if statement_pt is not None and (
-        stored_pt is None or statement_pt.as_of > stored_pt.as_of
-    ):
-        return statement_pt
-    return stored_pt
+                continue
+            out.append(SplitDateConflict(day, ca.ex_date, ratio_known=factor is not None))
+    return out
+
+
+def withheld_for_split(ledger: Ledger, pt: PricePoint) -> bool:
+    """Whether a split-date conflict makes this Yahoo close unsafe to use."""
+    return pt.source == "yahoo_us" and any(
+        c.covers(pt.as_of) for c in split_date_conflicts(ledger, pt.instrument_id)
+    )
+
+
+def latest_close_withheld_for_split(ledger: Ledger, instrument_id: int, on: date) -> bool:
+    """Whether the newest stored price by `on` is one that a split-date conflict withholds."""
+    series = ledger.prices_by_inst.get(instrument_id)
+    if not series:
+        return False
+    idx = bisect_right(_price_dates(ledger, instrument_id, series), on) - 1
+    return idx >= 0 and withheld_for_split(ledger, series[idx])
+
+
+def _listed_unrecorded_splits(ledger: Ledger, instrument_id: int) -> tuple[date, ...]:
+    """The days, oldest first, of splits a price source lists that no recorded action explains.
+
+    One recorded on a nearby day (`split_date_conflicts`, `listed_splits`) is recorded, so it isn't
+    here.
+    """
+    days = {s.day for s in ledger.listed_splits.get(instrument_id, ()) if not s.recorded}
+    inst = ledger.instruments.get(instrument_id)
+    meta = inst.metadata if inst is not None and isinstance(inst.metadata, dict) else {}
+    listed = meta.get("yahoo_us_unrecorded_split_dates")
+    if not isinstance(listed, list) or not listed:
+        return tuple(sorted(days))
+    recorded = {
+        ca.ex_date
+        for ca in ledger.corporate_actions.get(instrument_id, [])
+        if ca.action_kind in ("SPLIT", "BONUS", "DEMERGER")
+    } | {c.listed_on for c in split_date_conflicts(ledger, instrument_id)}
+    for text in listed:
+        try:
+            day = date.fromisoformat(str(text))
+        except ValueError:
+            continue
+        if day not in recorded:
+            days.add(day)
+    return tuple(sorted(days))
+
+
+@dataclass(frozen=True, slots=True)
+class _SplitHolder:
+    """One account's units around one unrecorded split."""
+
+    held_before: bool = False  # had units the day before the split, counted as before it
+    # Its first purchase, sale, transfer or merger credit from the split day on. Same-day ones
+    # count as after.
+    changed_on: date | None = None
+    # From this day a statement shows the units counted as after the split (Indian shares).
+    counted_from: date | None = None
+    # Its own trades from before the split were already in the new count, by this factor, so
+    # older closes are divided by it (Indian shares).
+    restate: Fraction | None = None
+
+
+def _split_holders(ledger: Ledger) -> dict[int, dict[date, dict[int, _SplitHolder]]]:
+    """Per share with an unrecorded split, per split day, the accounts it matters to."""
+    cached = ledger.memo.get("split_holders")
+    if cached is not None and cached[0] is ledger.events:
+        return cached[1]
+    splits = {
+        inst_id: days
+        for inst_id in ledger.instruments
+        if (days := _listed_unrecorded_splits(ledger, inst_id))
+    }
+    out: dict[int, dict[date, dict[int, _SplitHolder]]] = {
+        inst_id: {day: {} for day in days} for inst_id, days in splits.items()
+    }
+    if not out:
+        ledger.memo["split_holders"] = (ledger.events, out, {})
+        return out
+    # The rows that can show an Indian share's units are already counted as after its split.
+    counts = [
+        (inst_id, split, [
+            ev
+            for ev in events_for_instrument(ledger, inst_id)
+            if ev.trade_date >= split.day and _may_show_new_count(ev)
+        ])
+        for inst_id, listed in ledger.listed_splits.items()
+        if inst_id in out
+        for split in listed
+        if not split.recorded
+    ]
+    # One replay for every share and split: a replay each would grow with their number.
+    days_wanted = {day - timedelta(days=1) for days in splits.values() for day in days}
+    row_days = {ev.trade_date for _i, _s, rows in counts for ev in rows}
+    days_wanted |= row_days | {day - timedelta(days=1) for day in row_days}
+    checkpoints = sorted(days_wanted | {ledger.as_of})
+    replay, held = _replay(ledger, checkpoints[-1], checkpoints)
+    held_by_share: dict[int, dict[int, list[Checkpoint]]] = defaultdict(dict)
+    for (account_id, inst_id), series in held.items():
+        held_by_share[inst_id][account_id] = series
+        for day, holders in out.get(inst_id, {}).items():
+            point = series[bisect_left(checkpoints, day - timedelta(days=1))]
+            if point[0] + point[4] > HELD_UNITS_MIN:
+                holders[account_id] = _SplitHolder(held_before=True)
+    for inst_id, by_split in out.items():
+        changes = [
+            (ev.account_id, ev.trade_date)
+            for ev in events_for_instrument(ledger, inst_id)
+            if ev.quantity != ZERO and ev.event_type in ACQUISITION_EVENTS | DISPOSAL_EVENTS
+        ]
+        # Shares a recorded merger or demerger credits have no row of their own.
+        changes += [
+            (effect.account_id, effect.ex_date)
+            for effect in replay.share_action_effects
+            if effect.new_instrument_id == inst_id and effect.units_after > ZERO
+        ]
+        for account_id, changed_on in changes:
+            for day, holders in by_split.items():
+                holder = holders.get(account_id, _SplitHolder())
+                if changed_on >= day and (
+                    holder.changed_on is None or changed_on < holder.changed_on
+                ):
+                    holders[account_id] = replace(holder, changed_on=changed_on)
+    units_added: dict[int, Decimal] = {}
+    for inst_id, split, rows in counts:
+        holders = out[inst_id][split.day]
+        _count_by_own_trades(ledger, inst_id, split, holders)
+        for event_id, units in _count_by_statements(
+            ledger, inst_id, split, holders, rows, held_by_share[inst_id], checkpoints
+        ).items():
+            units_added[event_id] = units_added.get(event_id, ZERO) + units
+    for inst_id in {count[0] for count in counts}:
+        # A split that no account's units touch changes nothing.
+        out[inst_id] = {day: holders for day, holders in out[inst_id].items() if holders}
+        if not out[inst_id]:
+            del out[inst_id]
+    ledger.memo["split_holders"] = (ledger.events, out, units_added)
+    return out
+
+
+def _may_show_new_count(ev: LedgerEvent) -> bool:
+    """A statement balance, or units credited for nothing."""
+    return _is_statement_opening(ev) or (
+        ev.event_type in ("BUY", "TRANSFER_IN") and ev.raw_amount == ZERO and ev.raw_fees == ZERO
+    )
+
+
+def _is_market_trade(ev: LedgerEvent) -> bool:
+    return ev.event_type in ("BUY", "SELL") and ev.raw_amount > ZERO and ev.quantity != ZERO
+
+
+def _count_by_own_trades(
+    ledger: Ledger, instrument_id: int, split: ListedSplit, holders: dict[int, _SplitHolder]
+) -> None:
+    """Finds the accounts whose trades from before the split were entered in the new count.
+
+    Such a trade's price is near that day's close divided by the split's factor, not near the
+    close. A small ratio can't be told from a day's price move, so it is never taken for one.
+    """
+    factor = split.factor
+    if Fraction(2, 3) < factor < Fraction(3, 2):
+        return
+
+    def near(price: Decimal, close: Decimal) -> bool:
+        return close * Decimal("0.8") <= price <= close * Decimal("1.25")
+
+    closes = [p for p in ledger.prices_by_inst.get(instrument_id, []) if p.source != "manual"]
+    seen: dict[int, set[bool]] = defaultdict(set)
+    for ev in events_for_instrument(ledger, instrument_id):
+        if ev.trade_date >= split.day or not _is_market_trade(ev):
+            continue
+        idx = bisect_right(closes, ev.trade_date, key=_price_day) - 1
+        if idx < 0 or (ev.trade_date - closes[idx].as_of).days > 4:
+            continue
+        paid = ev.raw_amount / ev.quantity.copy_abs()
+        old = near(paid, closes[idx].price)
+        new = near(paid, closes[idx].price * factor.denominator / factor.numerator)
+        if old != new:
+            seen[ev.account_id].add(new)
+    for account_id, verdicts in seen.items():
+        if verdicts == {True}:
+            holders[account_id] = _SplitHolder(restate=factor)
+
+
+def _settled_together(ledger: Ledger, accounts: Iterable[int]) -> dict[int, int]:
+    """One key per group of accounts that hold the same shares.
+
+    A broker goes with the demat it settles into. When that isn't known, it goes with every demat
+    it may be, as the replay sets a balance on any of them against the broker's units.
+    """
+    links = account_links(ledger)
+    keys = {a: links.demat_of(a) or a for a in accounts}
+    for broker in accounts:
+        if links.demat_of(broker) is not None:
+            continue
+        for demat in links.possible_demats(broker):
+            old, new = keys.setdefault(demat, demat), keys[broker]
+            keys = {a: new if key == old else key for a, key in keys.items()}
+    return keys
+
+
+def _count_by_statements(
+    ledger: Ledger,
+    instrument_id: int,
+    split: ListedSplit,
+    holders: dict[int, _SplitHolder],
+    rows: Sequence[LedgerEvent],
+    held: Mapping[int, Sequence[Checkpoint]],
+    checkpoints: Sequence[date],
+) -> dict[int, Decimal]:
+    """Finds the day from which a statement shows the units are counted as after the split.
+
+    Either a credit or balance adds the units the split gives, or a balance long enough after it is
+    all the units held, whatever trades are missing. Returns the units each such row adds for the
+    split, by event id.
+    """
+    keys = _settled_together(ledger, held)
+    queues: dict[int, list[int]] = defaultdict(list)
+    for account_id in held:
+        queues[keys[account_id]].append(account_id)
+    trades = [
+        ev
+        for ev in events_for_instrument(ledger, instrument_id)
+        if ev.trade_date >= split.day and _is_market_trade(ev)
+    ]
+    whole = uses_whole_units(ledger.instruments[instrument_id])
+    units_added: dict[int, Decimal] = {}
+
+    for key, accounts in queues.items():
+
+        def units_on(day: date, _accounts=accounts) -> Decimal:
+            idx = bisect_left(checkpoints, day)
+            return sum((held[a][idx][0] + held[a][idx][4] for a in _accounts), ZERO)
+
+        before = units_on(split.day - timedelta(days=1))
+        if before <= HELD_UNITS_MIN:
+            continue
+        after = before * split.factor.numerator / split.factor.denominator
+        if whole:
+            after = after.to_integral_value(rounding=ROUND_FLOOR)
+        rows_by_day: dict[date, list[LedgerEvent]] = defaultdict(list)
+        for ev in rows:
+            if keys.get(ev.account_id) == key:
+                rows_by_day[ev.trade_date].append(ev)
+        for day, arrived in sorted(rows_by_day.items()):
+            days_on = (day - split.day).days
+            traded = traded_today = ZERO
+            for t in trades:
+                if t.trade_date <= day and keys.get(t.account_id) == key:
+                    signed = t.quantity.copy_abs() * (1 if t.event_type == "BUY" else -1)
+                    traded += signed
+                    traded_today += signed if t.trade_date == day else ZERO
+            units = units_on(day)
+            balances: dict[int, Decimal] = {}
+            for ev in arrived:
+                if _is_statement_opening(ev):
+                    stated = ev.quantity if ev.statement_units is None else ev.statement_units
+                    balances[ev.account_id] = max(stated, balances.get(ev.account_id, ZERO))
+            # The day's own rise is enough: a depository's row for a sale since the split has no
+            # amount to tell it from a gift or a transfer.
+            added = units - units_on(day - timedelta(days=1)) - traded_today
+            credited = (
+                after != before
+                and (units - traded == after or added == after - before)
+                and (bool(balances) or days_on <= SAME_ACTION_DAYS)
+            )
+            confirmed = days_on >= SAME_ACTION_DAYS and sum(balances.values(), ZERO) == units
+            if not credited and not confirmed:
+                continue
+            for account_id in accounts:
+                if account_id in holders:
+                    holders[account_id] = replace(holders[account_id], counted_from=day)
+            left = min(after - before, added)
+            for ev in arrived:
+                share = min(left, ev.quantity)
+                if share > ZERO:
+                    units_added[ev.id] = share
+                    left -= share
+            break
+    return units_added
+
+
+def units_added_by_split(ledger: Ledger, ev: LedgerEvent) -> Decimal:
+    """Units a statement row adds only because it counts an unrecorded split: nothing came in."""
+    _split_holders(ledger)
+    return min(ledger.memo["split_holders"][2].get(ev.id, ZERO), abs(ev.quantity))
+
+
+def unrecorded_splits(ledger: Ledger, instrument_id: int) -> tuple[date, ...]:
+    """The days, oldest first, of an instrument's splits that aren't recorded."""
+    return tuple(_split_holders(ledger).get(instrument_id, ()))
+
+
+def _in_scope(ledger: Ledger, account_id: int, pan: str | None) -> bool:
+    acc = ledger.accounts.get(account_id)
+    return acc is not None and acc.status != "superseded" and (not pan or acc.owner_pan == pan)
+
+
+def splits_over_held_units(
+    ledger: Ledger,
+    instrument_id: int,
+    *,
+    pan: str | None = None,
+    account_id: int | None = None,
+    on: date | None = None,
+) -> tuple[date, ...]:
+    """The unrecorded split days that leave units in scope in doubt on `on` (the ledger's day).
+
+    Every US one does. An Indian one does only where shares held before it are still counted the
+    old way: a ledger taken from later statements has nothing to record.
+    """
+    on = on or ledger.as_of
+    by_day = _split_holders(ledger).get(instrument_id, {})
+    if instrument_id not in ledger.listed_splits:
+        return tuple(day for day in by_day if day <= on)
+    return tuple(
+        day
+        for day, holders in by_day.items()
+        if day <= on
+        and any(
+            holder.held_before
+            and (holder.counted_from is None or holder.counted_from > on)
+            and account_id in (None, held_by)
+            and _in_scope(ledger, held_by, pan)
+            for held_by, holder in holders.items()
+        )
+    )
+
+
+def accounts_straddling_splits(ledger: Ledger, instrument_id: int, on: date) -> set[int]:
+    """Accounts whose units on `on` mix counts from before and after an unrecorded split.
+
+    They stay mixed even when the ledger says all were sold: it counts shares as they were before
+    the split, so selling that many leaves the new ones held.
+    """
+    return {
+        account_id
+        for holders in _split_holders(ledger).get(instrument_id, {}).values()
+        for account_id, holder in holders.items()
+        if holder.held_before
+        and holder.changed_on is not None
+        and holder.changed_on <= on
+        and (holder.counted_from is None or holder.counted_from > on)
+    }
+
+
+def unrecorded_split_instruments(ledger: Ledger) -> Collection[int]:
+    """The shares with an unrecorded split."""
+    return _split_holders(ledger).keys()
+
+
+def priced_per_account(ledger: Ledger, instrument_id: int) -> bool:
+    """Whether each account's units need a price of their own, not one for the instrument."""
+    inst = ledger.instruments.get(instrument_id)
+    return inst is not None and (
+        inst.kind == "custom" or bool(unrecorded_splits(ledger, instrument_id))
+    )
+
+
+# Prices a person or their statement gave, which no listed split restates or withholds.
+_OWN_PRICE_SOURCES = ("manual", "trade", "statement")
+
+
+@dataclass(frozen=True, slots=True)
+class _PriceWindow:
+    """The price days that count shares as the units do: from `start`, and before `end`.
+
+    A price entered by hand is kept after `end` too, in case the listed split never happened.
+    """
+
+    start: date = date.min
+    end: date = date.max
+    # (split day, factor): closes before the day are per old share, and these units aren't.
+    restated: tuple[tuple[date, Fraction], ...] = ()
+    # Days from the first up to the second, on which sources disagree about the share count.
+    withheld: tuple[tuple[date, date], ...] = ()
+
+    def admits(self, day: date, source: str) -> bool:
+        if day < self.start or (day >= self.end and source != "manual"):
+            return False
+        # Checked for every price walked over, and there is rarely anything to look through.
+        if not self.withheld or source in _OWN_PRICE_SOURCES:
+            return True
+        return not any(a <= day < b for a, b in self.withheld)
+
+    def restate(self, pt: PricePoint) -> PricePoint:
+        factor = math.prod(
+            (f for day, f in self.restated if pt.as_of < day), start=Fraction(1)
+        )
+        if factor == 1 or pt.source in _OWN_PRICE_SOURCES:
+            return pt
+        return replace(
+            pt,
+            price=pt.price * factor.denominator / factor.numerator,
+            prev_close=pt.prev_close * factor.denominator / factor.numerator
+            if pt.prev_close is not None
+            else None,
+        )
+
+
+def _price_window(
+    ledger: Ledger,
+    instrument_id: int,
+    target: date,
+    *,
+    pan: str | None,
+    account_id: int | None,
+) -> _PriceWindow:
+    """Which prices fit the units held on `target`, after unrecorded splits.
+
+    Units held before a split and untouched since take a price from before it. Units that all
+    arrived from the split day on take one from then. A mix takes neither. Without `account_id`
+    the price must fit every account in scope.
+    """
+    start, end = date.min, date.max
+    restated: list[tuple[date, Fraction]] = []
+    for day, holders in _split_holders(ledger).get(instrument_id, {}).items():
+        if day > target:
+            end = min(end, day)
+        asked = [
+            holder
+            for held_by, holder in holders.items()
+            if (
+                held_by == account_id
+                if account_id is not None
+                else _in_scope(ledger, held_by, pan)
+            )
+        ]
+        # Older closes are divided only when everyone asked about counts shares that way.
+        if asked and all(holder.restate for holder in asked):
+            restated.append((day, asked[0].restate))
+        if day > target:
+            continue
+        for holder in asked:
+            if holder.restate:
+                continue
+            if holder.counted_from is not None and holder.counted_from <= target:
+                start = max(start, day)
+                continue
+            if holder.held_before:
+                end = min(end, day)
+            if holder.changed_on is not None and holder.changed_on <= target:
+                start = max(start, day)
+    withheld = tuple(
+        (s.first_day, s.last_day)
+        for s in ledger.listed_splits.get(instrument_id, ())
+        if s.first_day < s.last_day
+    )
+    return _PriceWindow(start, end, tuple(restated), withheld)
+
+
+def _last_fitting(
+    points: Sequence[PricePoint], target: date, window: _PriceWindow
+) -> PricePoint | None:
+    """The newest of `points` (oldest first) by `target` that fits the window."""
+    for i in range(bisect_right(points, target, key=_price_day) - 1, -1, -1):
+        if points[i].as_of < window.start:
+            break
+        if window.admits(points[i].as_of, points[i].source):
+            return window.restate(points[i])
+    return None
+
+
+def _first_fitting(
+    points: Sequence[PricePoint], after: date, window: _PriceWindow
+) -> PricePoint | None:
+    """The oldest of `points` (oldest first) after `after` that fits the window."""
+    first = max(
+        bisect_right(points, after, key=_price_day),
+        bisect_left(points, window.start, key=_price_day),
+    )
+    for i in range(first, len(points)):
+        if window.admits(points[i].as_of, points[i].source):
+            return window.restate(points[i])
+    return None
+
+
+def split_between(ledger: Ledger, instrument_id: int, earlier: date, later: date) -> bool:
+    """Whether a close of `earlier` may count shares differently from one of `later`.
+
+    A split recorded on its own day isn't one: the recorded action adjusts the older close.
+    """
+    return any(
+        earlier < s.last_day
+        and later >= s.first_day
+        and not (s.recorded and s.first_day == s.last_day)
+        for s in ledger.listed_splits.get(instrument_id, ())
+    )
+
+
+def price_per_share_today(ledger: Ledger, pt: PricePoint) -> Decimal | None:
+    """A stored price per share as shares are on the ledger's day, for a price history.
+
+    A split or bonus, recorded or only listed, then draws no crash. None when the price's share
+    count can't be told.
+    """
+    if withheld_for_split(ledger, pt):
+        return None
+    splits = ledger.listed_splits.get(pt.instrument_id, ())
+    if pt.source != "manual" and any(s.first_day <= pt.as_of < s.last_day for s in splits):
+        return None
+    price = pt.price * per_unit_factor(ledger, pt.instrument_id, pt.as_of, ledger.as_of)
+    for s in splits:
+        if not s.recorded and pt.as_of < s.day:
+            price = price * s.missing.denominator / s.missing.numerator
+    return price
 
 
 def per_unit_factor(ledger: Ledger, instrument_id: int, start: date, target: date) -> Decimal:
@@ -9159,13 +10374,11 @@ def _statement_price_points(ledger: Ledger, instrument_id: int) -> list[PricePoi
         ledger.memo[key] = []
         return []
     by_day: dict[date, PricePoint] = {}
-    for ev in ledger.events:
-        if ev.instrument_id != instrument_id:
-            continue
+    for ev in events_for_instrument(ledger, instrument_id):
         acc = ledger.accounts.get(ev.account_id)
         if acc is None or acc.status == "superseded":
             continue
-        detail = ev.detail if isinstance(ev.detail, dict) else {}
+        detail = ev.raw_detail if isinstance(ev.raw_detail, dict) else {}
         raw_value = detail.get("statement_value")
         raw_price = detail.get("statement_price")
         if raw_value in (None, "") and raw_price in (None, ""):
@@ -9193,40 +10406,24 @@ def _statement_price_points(ledger: Ledger, instrument_id: int) -> list[PricePoi
                 source="statement",
                 price=price,
                 prev_close=None,
-                currency="INR",
+                currency=normalize_currency(ev.raw_currency),
             )
     points = [by_day[d] for d in sorted(by_day)]
     ledger.memo[key] = points
     return points
 
 
-def _statement_price_on(ledger: Ledger, instrument_id: int, target: date) -> PricePoint | None:
-    points = _statement_price_points(ledger, instrument_id)
-    dates = [p.as_of for p in points]
-    idx = bisect_right(dates, target) - 1
-    return points[idx] if idx >= 0 else None
-
-
-def _statement_price_after(ledger: Ledger, instrument_id: int, target: date) -> PricePoint | None:
-    points = _statement_price_points(ledger, instrument_id)
-    dates = [p.as_of for p in points]
-    idx = bisect_right(dates, target)
-    return points[idx] if idx < len(points) else None
-
-
 def _trade_price_pairs(
     ledger: Ledger, instrument_id: int, pan: str | None
-) -> list[tuple[date, Decimal]]:
+) -> list[tuple[date, Decimal, str]]:
     key = ("trade_price_series", instrument_id, pan)
     pairs = ledger.memo.get(key)
     if pairs is None:
-        totals: dict[date, tuple[Decimal, Decimal]] = {}
-        for ev in ledger.events:
-            if (
-                ev.instrument_id != instrument_id
-                or ev.event_type not in MARKET_PRICE_EVENTS
-                or ev.price <= ZERO
-            ):
+        inst = ledger.instruments.get(instrument_id)
+        inst_ccy = normalize_currency(inst.currency) if inst is not None else "INR"
+        totals_by_day_ccy: dict[date, dict[str, tuple[Decimal, Decimal]]] = defaultdict(dict)
+        for ev in events_for_instrument(ledger, instrument_id):
+            if ev.event_type not in MARKET_PRICE_EVENTS or ev.raw_price <= ZERO:
                 continue
             acc = ledger.accounts.get(ev.account_id)
             if acc is None or acc.status == "superseded":
@@ -9236,23 +10433,31 @@ def _trade_price_pairs(
             weight = abs(ev.quantity)
             if weight <= ZERO:
                 continue
-            prev = totals.get(ev.trade_date)
+            ccy = normalize_currency(ev.raw_currency)
+            by_ccy = totals_by_day_ccy[ev.trade_date]
+            prev = by_ccy.get(ccy)
             if prev is None:
-                totals[ev.trade_date] = (ev.price * weight, weight)
+                by_ccy[ccy] = (ev.raw_price * weight, weight)
             else:
-                totals[ev.trade_date] = (
-                    prev[0] + ev.price * weight,
+                by_ccy[ccy] = (
+                    prev[0] + ev.raw_price * weight,
                     prev[1] + weight,
                 )
-        by_day = {d: amount / weight for d, (amount, weight) in totals.items()}
-        pairs = sorted(by_day.items())
+        pairs = []
+        for d in sorted(totals_by_day_ccy):
+            by_ccy = totals_by_day_ccy[d]
+            # Prefer the instrument's currency if trades exist in both (legacy mismatched rows);
+            # never average rupees and dollars together or double-convert a legacy INR trade.
+            chosen_ccy = inst_ccy if inst_ccy in by_ccy else sorted(by_ccy)[0]
+            amount, weight = by_ccy[chosen_ccy]
+            pairs.append((d, amount / weight, chosen_ccy))
         ledger.memo[key] = pairs
     return pairs
 
 
 def _trade_price_on(
-    ledger: Ledger, instrument_id: int, target: date, pan: str | None
-) -> tuple[date, Decimal] | None:
+    ledger: Ledger, instrument_id: int, target: date, pan: str | None, window: _PriceWindow
+) -> tuple[date, Decimal, str] | None:
     """Latest trade price on or before target, from live accounts in scope.
 
     Several trade prices on one date are averaged weighted by units, so the chosen price comes
@@ -9260,49 +10465,40 @@ def _trade_price_on(
     """
     pairs = _trade_price_pairs(ledger, instrument_id, pan)
     days = [p[0] for p in pairs]
-    idx = bisect_right(days, target) - 1
-    return pairs[idx] if idx >= 0 else None
+    idx = min(bisect_right(days, target), bisect_left(days, window.end)) - 1
+    return pairs[idx] if idx >= 0 and days[idx] >= window.start else None
 
 
 def _trade_price_after(
-    ledger: Ledger, instrument_id: int, target: date, pan: str | None
-) -> tuple[date, Decimal] | None:
+    ledger: Ledger, instrument_id: int, target: date, pan: str | None, window: _PriceWindow
+) -> tuple[date, Decimal, str] | None:
     """Earliest trade price strictly after target, from live accounts in scope."""
     pairs = _trade_price_pairs(ledger, instrument_id, pan)
     days = [p[0] for p in pairs]
-    idx = bisect_right(days, target)
-    return pairs[idx] if idx < len(pairs) else None
+    idx = max(bisect_right(days, target), bisect_left(days, window.start))
+    return pairs[idx] if idx < len(pairs) and days[idx] < window.end else None
 
 
-def price_on(
+def price_on_status(
     ledger: Ledger,
     instrument_id: int,
     on_date: date,
     *,
     pan: str | None = None,
     account_id: int | None = None,
-) -> PricePoint | None:
-    """One price for a past date (TWR and the wealth chart).
-
-    The newest stored or trade price on or before `on_date`, however old; a stored price wins on
-    the same date. Split/consolidation and bonus ex-dates after the price's date and on or before
-    `on_date` adjust the per-unit price. A demerger in between keeps main's behaviour (a trade
-    price across it is not used; a stored price is left unadjusted). None only when there is no
-    price at all on or before the date.
-    """
+) -> tuple[PricePoint | None, date | None]:
+    """Like `price_on`, also returning the missing FX date when a native price lacks a rate."""
     target = on_date
     inst = ledger.instruments.get(instrument_id)
     if inst is not None and inst.kind == "custom":
-        return _custom_price_on(ledger, instrument_id, target, account_id, pan=pan)
-    series = ledger.prices_by_inst.get(instrument_id) or []
-    stored: PricePoint | None = None
-    if series:
-        dates = _price_dates(ledger, instrument_id, series)
-        idx = bisect_right(dates, target) - 1
-        if idx >= 0:
-            stored = series[idx]
-    trade = _trade_price_on(ledger, instrument_id, target, pan)
-    statement = _statement_price_on(ledger, instrument_id, target)
+        raw_pt = _custom_price_on_raw(ledger, instrument_id, target, account_id, pan=pan)
+        if raw_pt is None:
+            return None, None
+        return _convert_price_point(ledger, raw_pt, target)
+    window = _price_window(ledger, instrument_id, target, pan=pan, account_id=account_id)
+    stored = _last_fitting(ledger.prices_by_inst.get(instrument_id, []), target, window)
+    trade = _trade_price_on(ledger, instrument_id, target, pan, window)
+    statement = _last_fitting(_statement_price_points(ledger, instrument_id), target, window)
     candidates: list[tuple[date, int, PricePoint, bool]] = []
     if stored is not None:
         candidates.append((stored.as_of, 3, stored, False))
@@ -9319,23 +10515,23 @@ def price_on(
                     source="trade",
                     price=trade[1],
                     prev_close=None,
-                    currency="INR",
+                    currency=trade[2],
                 ),
                 True,
             )
         )
     if not candidates:
-        return None
+        return None, None
     _day, _rank, chosen, is_trade = max(candidates, key=lambda item: (item[0], item[1]))
     if is_trade and any(
         ca.action_kind == "DEMERGER" and chosen.as_of < ca.ex_date <= target
         for ca in ledger.corporate_actions.get(instrument_id, [])
     ):
-        return None
-    return _per_unit_on(ledger, chosen, target)
+        return None, None
+    return _convert_price_point(ledger, chosen, target)
 
 
-def price_after(
+def price_on(
     ledger: Ledger,
     instrument_id: int,
     on_date: date,
@@ -9343,21 +10539,41 @@ def price_after(
     pan: str | None = None,
     account_id: int | None = None,
 ) -> PricePoint | None:
-    """Earliest stored or trade price strictly after `on_date`, for arrivals with no day price."""
+    """One price for a past date (TWR and the wealth chart).
+
+    The newest stored or trade price on or before `on_date`, however old; a stored price wins on
+    the same date. Split/consolidation and bonus ex-dates after the price's date and on or before
+    `on_date` adjust the per-unit price. Foreign prices are converted at `on_date`'s FX rate.
+    A demerger in between keeps main's behaviour (a trade price across it is not used; a stored
+    price is left unadjusted). None when no price exists or its FX rate on `on_date` is missing.
+    """
+    pt, _fx_missing = price_on_status(
+        ledger, instrument_id, on_date, pan=pan, account_id=account_id
+    )
+    return pt
+
+
+def price_after_status(
+    ledger: Ledger,
+    instrument_id: int,
+    on_date: date,
+    *,
+    pan: str | None = None,
+    account_id: int | None = None,
+) -> tuple[PricePoint | None, date | None]:
+    """Like `price_after`, also returning the missing FX date when a native price lacks a rate."""
     inst = ledger.instruments.get(instrument_id)
     if inst is not None and inst.kind == "custom":
-        return _custom_price_on(
+        raw_pt = _custom_price_on_raw(
             ledger, instrument_id, on_date, account_id, pan=pan, after=True
         )
-    series = ledger.prices_by_inst.get(instrument_id) or []
-    stored: PricePoint | None = None
-    if series:
-        dates = _price_dates(ledger, instrument_id, series)
-        idx = bisect_right(dates, on_date)
-        if idx < len(dates):
-            stored = series[idx]
-    trade = _trade_price_after(ledger, instrument_id, on_date, pan)
-    statement = _statement_price_after(ledger, instrument_id, on_date)
+        if raw_pt is None:
+            return None, None
+        return _convert_price_point(ledger, raw_pt, raw_pt.as_of, adjust_per_unit=False)
+    window = _price_window(ledger, instrument_id, on_date, pan=pan, account_id=account_id)
+    stored = _first_fitting(ledger.prices_by_inst.get(instrument_id, []), on_date, window)
+    trade = _trade_price_after(ledger, instrument_id, on_date, pan, window)
+    statement = _first_fitting(_statement_price_points(ledger, instrument_id), on_date, window)
     candidates: list[tuple[date, int, PricePoint]] = []
     if stored is not None:
         candidates.append((stored.as_of, 3, stored))
@@ -9374,14 +10590,29 @@ def price_after(
                     source="trade",
                     price=trade[1],
                     prev_close=None,
-                    currency="INR",
+                    currency=trade[2],
                 ),
             )
         )
     if not candidates:
-        return None
+        return None, None
     _day, _rank, chosen = min(candidates, key=lambda item: (item[0], -item[1]))
-    return chosen
+    return _convert_price_point(ledger, chosen, chosen.as_of, adjust_per_unit=False)
+
+
+def price_after(
+    ledger: Ledger,
+    instrument_id: int,
+    on_date: date,
+    *,
+    pan: str | None = None,
+    account_id: int | None = None,
+) -> PricePoint | None:
+    """Earliest stored or trade price strictly after `on_date`, for arrivals with no day price."""
+    pt, _fx_missing = price_after_status(
+        ledger, instrument_id, on_date, pan=pan, account_id=account_id
+    )
+    return pt
 
 
 def previous_distinct_price(
@@ -9394,6 +10625,9 @@ def previous_distinct_price(
     date must also be within `DAY_CHANGE_MAX_PREVIOUS_DAYS` calendar days of `latest`; otherwise
     there is no day change.
     """
+    inst = ledger.instruments.get(instrument_id)
+    if inst is not None and normalize_currency(inst.currency) != "INR":
+        return None
     series = ledger.prices_by_inst.get(instrument_id)
     if not series:
         return None
@@ -9436,6 +10670,8 @@ def automatic_fund_class(ledger: Ledger, instrument_id: int) -> FundClass:
             sub_category=inst.sub_category,
             ticker=inst.ticker,
             isin=inst.isin,
+            metadata=inst.metadata,
+            amfi_code=inst.amfi_code,
         )
         ledger.memo[key] = found
     return found
@@ -9473,9 +10709,12 @@ def open_lot_tax_context(
     Used by Holdings, Lots, MCP, tax harvesting and the data-quality model so a lot's tax reading
     and quality reason are the same everywhere (#17, #68, #21).
     """
+    from chavanni.core.tax.foreign import foreign_lot_no_term_reason, is_foreign_currency
     from chavanni.core.tax.fund_class import GUESSED_NOTE
     from chavanni.core.tax.rules import (
+        classify_foreign_share,
         guessed_term_unknown_note,
+        lot_is_gain,
         open_lot_term,
         split_term_unknown_note,
     )
@@ -9488,11 +10727,22 @@ def open_lot_tax_context(
         from chavanni.core.nps import NPS_TAX_NOTE
 
         return None, NPS_TAX_NOTE, cls
-    if requires_manual_tax(inst.kind, inst.isin):
-        # The app has no tax rule for custom assets or bonds; no term or rate is shown for them.
-        return None, None, cls
     mv = lot.remaining_units * price if price is not None else None
     cost = lot.cost_with_fees if lot.cost_known else None
+    if is_foreign_currency(inst):
+        if not lot.acquired_known or foreign_lot_no_term_reason(ledger, lot, day) is not None:
+            return None, None, cls
+        foreign = classify_foreign_share(
+            acq_date=lot.acq_date,
+            sell_date=day,
+            # Only the days of a split lot depend on this; its term is the same either way.
+            gain=mv is not None and cost is not None and lot_is_gain(sale=mv, sell_costs=ZERO, cost=cost),
+            split_date=lot.split_date,
+        )
+        return foreign, foreign.not_verified_note, cls
+    if instrument_requires_manual_tax(inst):
+        # The app has no tax rule for custom assets, bonds or shares with unknown/non-Indian listing.
+        return None, None, cls
     decision = (
         open_lot_term(
             kind=inst.effective_kind,
@@ -9604,13 +10854,12 @@ def compute_unmatched_sales(
                 instrument_name=inst.name,
                 instrument_isin=inst.isin,
                 instrument_kind=inst.effective_kind,
-                instrument_bucket=inst.bucket,
                 account_id=acc.id,
                 account_label=format_account_label(acc.institution, acc.external_id, acc.kind),
                 sell_date=ud.date,
                 units=ud.units,
                 event_type=ud.event_type,
-                cause=UNMATCHED_SALE_NOTE,
+                cause=unmatched_sale_note(ledger, rep, ud),
                 still_held=ud.instrument_id in open_inst_ids,
             )
         )
@@ -9670,7 +10919,7 @@ def compute_holdings(
         pending_due_on = min((e.credited_on for e in pending_effects), default=None)
         pending_note = pending_bonus_summary(
             pending_effects,
-            whole_units=inst.effective_kind in BONUS_WHOLE_UNIT_KINDS,
+            whole_units=uses_whole_units(inst),
         ) if pending_units > ZERO else None
 
         own_left = returns_left_out(
@@ -9745,7 +10994,9 @@ def compute_holdings(
                     acquired_known=True,
                     balance_only=summary_deposit,
                     quality_note=_join_notes(
-                        UNMATCHED_SALE_NOTE if unmatched_by_inst.get(inst_id) else None,
+                        unmatched_by_inst[inst_id][0].cause
+                        if unmatched_by_inst.get(inst_id)
+                        else None,
                         (
                             (
                                 (
@@ -9823,7 +11074,7 @@ def compute_holdings(
             )
         )
         if unmatched and quality_note is None:
-            quality_note = UNMATCHED_SALE_NOTE
+            quality_note = unmatched[0].cause
         cost_basis: Decimal | None = (
             sum((lot.paid_cost_with_fees for lot in inst_lots), ZERO) if cost_known else None
         )
@@ -9877,39 +11128,50 @@ def compute_holdings(
         display_pt: PricePoint | None = None
         price_display_date: date | None = None
         price_display_source: str | None = None
+        fx_rate_val: Decimal | None = None
+        fx_rate_date: date | None = None
+        fx_missing_date: date | None = None
+        holding_ccy = (
+            normalize_currency(inst.currency)
+            if ledger.basis == LEDGER_BASIS_NATIVE
+            else "INR"
+        )
         market_val: Decimal | None
-        if inst.kind == "custom":
-            # Price every holding in its own scope: per account without an ISIN, per person with
-            # one. A family value is the sum of those holdings' values and never one person's
-            # price applied to another person's units.
+        priced_part: tuple[int, int, Decimal] | None = None
+        if priced_per_account(ledger, inst_id):
+            # Price every holding in its own scope: per account, or per person for a custom asset
+            # with an ISIN. A family value is the sum of those holdings' values and never one
+            # person's price applied to another person's units.
+            by_person = inst.kind == "custom" and bool(inst.isin)
             scopes: dict[tuple[str, object], list[object]] = defaultdict(list)
             for lot in inst_lots:
                 aid = lot.account_id
                 acc = ledger.accounts.get(aid)
-                if inst.isin:
+                if by_person:
                     owner = lot.owner_pan or (acc.owner_pan if acc is not None else None)
                     skey: tuple[str, object] = ("pan", owner or f"account:{aid}")
                 else:
                     skey = ("account", aid)
-                scopes[skey].append((lot.remaining_units, aid, owner if inst.isin else None))
+                scopes[skey].append((lot.remaining_units, aid, owner if by_person else None))
             for e in pending_effects:
                 aid = e.account_id
                 acc = ledger.accounts.get(aid)
-                if inst.isin:
+                if by_person:
                     owner = acc.owner_pan if acc is not None else None
                     skey = ("pan", owner or f"account:{aid}")
                 else:
                     skey = ("account", aid)
-                scopes[skey].append((e.credited_units, aid, owner if inst.isin else None))
+                scopes[skey].append((e.credited_units, aid, owner if by_person else None))
             scope_pts: list[PricePoint] = []
-            total_market: Decimal | None = ZERO
+            total_market = ZERO
+            unpriced = 0
             for (_skind, _sval), entries in scopes.items():
                 scope_units = sum((u for u, _aid, _owner in entries), ZERO)
                 if scope_units <= ZERO:
                     continue
                 first_aid = entries[0][1]
                 first_pan = entries[0][2]
-                pt_scope = latest_price(
+                pt_scope, scope_fx_missing = latest_price_status(
                     ledger,
                     inst_id,
                     ledger.as_of,
@@ -9918,15 +11180,27 @@ def compute_holdings(
                     account_id=first_aid,
                 )
                 if pt_scope is None:
-                    total_market = None
-                    break
+                    unpriced += 1
+                    if scope_fx_missing is not None:
+                        fx_missing_date = scope_fx_missing
+                    if inst.kind == "custom":
+                        break
+                    continue
                 scope_pts.append(pt_scope)
                 total_market += scope_units * pt_scope.price
-            market_val = total_market
+            market_val = None if unpriced else total_market
+            if unpriced and inst.kind != "custom":
+                # No price, date or gain for the row: they would be those of part of it.
+                if scope_pts:
+                    priced_part = (unpriced, unpriced + len(scope_pts), total_market)
+                    scope_pts = []
             if scope_pts:
                 oldest_pt = min(scope_pts, key=lambda p: p.as_of)
                 price_display_date = oldest_pt.as_of
                 price_display_source = oldest_pt.source
+                if oldest_pt.fx_date is not None:
+                    fx_rate_date = oldest_pt.fx_date
+                    fx_rate_val = oldest_pt.fx_rate
             if scope_pts and all(
                 p.as_of == scope_pts[0].as_of and p.price == scope_pts[0].price
                 for p in scope_pts
@@ -9935,7 +11209,7 @@ def compute_holdings(
             else:
                 display_pt = None
         else:
-            display_pt = latest_price(
+            display_pt, fx_missing_date = latest_price_status(
                 ledger, inst_id, ledger.as_of, max_step_back_days=None, pan=pan
             )
             market_val = (
@@ -9943,6 +11217,9 @@ def compute_holdings(
             )
             price_display_date = display_pt.as_of if display_pt is not None else None
             price_display_source = display_pt.source if display_pt is not None else None
+            if display_pt is not None:
+                fx_rate_val = display_pt.fx_rate
+                fx_rate_date = display_pt.fx_date
         price_val = display_pt.price if display_pt is not None else None
         day_chg: Decimal | None = None
         day_chg_pct: Decimal | None = None
@@ -9953,16 +11230,72 @@ def compute_holdings(
             # previous close; without it there is no day change (an older stored price could be
             # from before a split or bonus, or a hand-entered/statement price).
             is_fund = inst.effective_kind == "mutual_fund" or display_pt.source == "amfi_nav"
-            if is_fund:
+            inst_native_ccy = normalize_currency(inst.currency)
+            if (
+                ledger.basis == LEDGER_BASIS_BOOK
+                and inst_native_ccy != "INR"
+                and not is_fund
+            ):
+                # Foreign day change converts each session's close at that session's own FX rate
+                # (#332): price(P) * fx(P) - prev_close_adj * fx(P_prev).
+                if (
+                    display_pt.native_prev_close is not None
+                    and display_pt.native_prev_close > ZERO
+                    and display_pt.native_price is not None
+                    and ledger.fx_store is not None
+                ):
+                    # Find P_prev only among stored rows from the same feed source so a typed
+                    # weekend price never picks the wrong session's FX rate.
+                    prev_session_d: date | None = None
+                    for cand in reversed(ledger.prices_by_inst.get(inst_id, ())):
+                        if cand.as_of >= display_pt.as_of:
+                            continue
+                        if cand.source != display_pt.source:
+                            continue
+                        if (display_pt.as_of - cand.as_of).days <= DAY_CHANGE_MAX_PREVIOUS_DAYS:
+                            prev_session_d = cand.as_of
+                        break
+                    if prev_session_d is None:
+                        prev_session_d = display_pt.as_of - timedelta(days=1)
+                    fx_curr = ledger.fx_store.lookup(inst_native_ccy, display_pt.as_of)
+                    fx_prev = ledger.fx_store.lookup(inst_native_ccy, prev_session_d)
+                    if fx_curr is not None and fx_prev is not None:
+                        ex_mult = _ex_date_prev_close_multiplier(ledger, inst_id, display_pt.as_of)
+                        nat_prev = (
+                            display_pt.native_prev_close / ex_mult
+                            if ex_mult > ZERO
+                            else display_pt.native_prev_close
+                        )
+                        inr_curr = display_pt.native_price * fx_curr.rate
+                        inr_prev = nat_prev * fx_prev.rate
+                        if inr_prev > ZERO:
+                            prev_price = inr_prev
+                            day_chg = (inr_curr - inr_prev) * valued_units
+                            day_chg_pct = (inr_curr - inr_prev) / inr_prev * HUNDRED
+            elif is_fund:
                 prev_pt = previous_distinct_price(ledger, inst_id, display_pt)
-                if prev_pt is not None and prev_pt.price > ZERO:
+                if (
+                    prev_pt is not None
+                    and prev_pt.price > ZERO
+                    and not split_between(ledger, inst_id, prev_pt.as_of, display_pt.as_of)
+                ):
                     prev_price = prev_pt.price
-            elif display_pt.prev_close is not None and display_pt.prev_close > ZERO:
+            elif (
+                display_pt.prev_close is not None
+                and display_pt.prev_close > ZERO
+                # A previous close from before a split is per old share.
+                and not split_between(
+                    ledger, inst_id, display_pt.as_of - timedelta(days=1), display_pt.as_of
+                )
+            ):
                 ex_mult = _ex_date_prev_close_multiplier(ledger, inst_id, display_pt.as_of)
                 prev_price = (
                     display_pt.prev_close / ex_mult if ex_mult > ZERO else display_pt.prev_close
                 )
-            if prev_price is not None:
+            if (
+                prev_price is not None
+                and day_chg is None
+            ):
                 day_chg = (display_pt.price - prev_price) * valued_units
                 day_chg_pct = (display_pt.price - prev_price) / prev_price * HUNDRED
 
@@ -10060,11 +11393,85 @@ def compute_holdings(
                 bonus_stripping_note=bonus_note,
                 demat_link_note=link_note,
                 demat_link_account_id=link_account_id,
+                currency=holding_ccy,
+                fx_rate=fx_rate_val,
+                fx_rate_date=fx_rate_date,
+                fx_missing_date=fx_missing_date,
+                priced_part=priced_part,
             )
         )
 
     results.sort(key=lambda h: (h.market_value if h.market_value is not None else ZERO), reverse=True)
     return results
+
+
+def foreign_holding_breakdowns(
+    book_ledger: Ledger,
+    native_ledger: Ledger | None,
+    book_holdings: list[HoldingSummary],
+    *,
+    native_replay: ReplayResult | None = None,
+    pan: str | None = None,
+    bucket: str | None = None,
+) -> dict[int, ForeignHoldingBreakdown]:
+    """Join book-basis and native-basis holdings to produce USD figures and INR gain split (#332).
+
+    Shared by the web API and MCP so both emit identical native amounts and paisa-exact gain
+    splits (`share_gain_inr + fx_gain_inr == to_paisa(unrealized_gain)`).
+    """
+    if native_ledger is None or not book_ledger.has_foreign_currency or not book_holdings:
+        return {}
+    foreign_book = [
+        h
+        for h in book_holdings
+        if (inst := book_ledger.instruments.get(h.instrument_id)) is not None
+        and normalize_currency(inst.currency) != "INR"
+    ]
+    if not foreign_book:
+        return {}
+    native_holdings = compute_holdings(
+        native_ledger,
+        native_replay,
+        pan=pan,
+        bucket=bucket,
+    )
+    nat_by_id = {h.instrument_id: h for h in native_holdings}
+    out: dict[int, ForeignHoldingBreakdown] = {}
+    for bh in foreign_book:
+        nh = nat_by_id.get(bh.instrument_id)
+        if nh is None:
+            continue
+        inst = book_ledger.instruments[bh.instrument_id]
+        nat_ccy = normalize_currency(inst.currency)
+        share_inr: Decimal | None = None
+        fx_inr: Decimal | None = None
+        if (
+            bh.cost_known
+            and nh.cost_known
+            and bh.market_value is not None
+            and bh.tax_cost_basis is not None
+            and bh.unrealized_gain is not None
+            and bh.fx_rate is not None
+            and nh.market_value is not None
+            and nh.tax_cost_basis is not None
+        ):
+            total_inr = to_paisa(bh.unrealized_gain)
+            share_inr = to_paisa((nh.market_value - nh.tax_cost_basis) * bh.fx_rate)
+            fx_inr = total_inr - share_inr
+        out[bh.instrument_id] = ForeignHoldingBreakdown(
+            native_currency=nat_ccy,
+            native_avg_cost=nh.avg_cost,
+            native_cost_basis=nh.cost_basis,
+            native_latest_price=nh.latest_price,
+            native_market_value=nh.market_value,
+            native_day_change=nh.day_change,
+            native_day_change_pct=nh.day_change_pct,
+            native_unrealized_gain=nh.unrealized_gain,
+            native_unrealized_gain_pct=nh.unrealized_gain_pct,
+            share_gain_inr=share_inr,
+            fx_gain_inr=fx_inr,
+        )
+    return out
 
 
 def compute_reconcile(
@@ -10229,10 +11636,31 @@ def compute_reconcile(
             continue
         if acc.kind == "mf_folio" and acc.owner_pan:
             groups[("folio", acc.owner_pan, inst_id)].append(snap)
-        elif acc.owner_pan and acc.kind in DEPOSITORY_ACCOUNT_KINDS:
+        elif (
+            acc.owner_pan
+            and acc.kind in DEPOSITORY_ACCOUNT_KINDS
+            and normalize_currency(inst.currency) == "INR"
+            and instrument_listing_status(inst) != LISTING_STATUS_NOT_INDIAN
+        ):
             groups[("pan", acc.owner_pan, inst_id)].append(snap)
         else:
             groups[("account", acc_id, inst_id)].append(snap)
+
+    def _snap_reported_value(sn: StatementSnapshot, inst: Instrument) -> Decimal | None:
+        if sn.reported_value is None:
+            return None
+        inst_ccy = normalize_currency(inst.currency)
+        if ledger.basis == LEDGER_BASIS_NATIVE or inst_ccy == "INR":
+            return sn.reported_value
+        fx_target = (
+            sn.as_of
+            if ledger.basis == LEDGER_BASIS_BOOK
+            else previous_month_end(sn.as_of)
+        )
+        fx = _basis_fx_rate(ledger.fx_store, ledger.basis, inst_ccy, fx_target)
+        if fx is None:
+            return None
+        return sn.reported_value * fx.rate
 
     # Reconcile each group at its statement date(s) using one forward replay pass.
     group_dates = {gk: max(sn.as_of for sn in sns) for gk, sns in groups.items()}
@@ -10445,7 +11873,7 @@ def compute_reconcile(
                         reported_units=sn.reported_units,
                         computed_units=computed_units,
                         diff_units=diff_units,
-                        reported_value=sn.reported_value,
+                        reported_value=_snap_reported_value(sn, inst),
                         status=status,
                         scope="account",
                         breakdown=(),
@@ -10540,7 +11968,7 @@ def compute_reconcile(
                 parts = tuple(parts_list)
                 computed = sum((pt.computed_units for pt in parts), ZERO)
                 reported = sum((sn.reported_units for sn in sns), ZERO)
-                values = [sn.reported_value for sn in sns]
+                values = [_snap_reported_value(sn, inst) for sn in sns]
                 reported_value = (
                     sum((v for v in values if v is not None), ZERO)
                     if all(v is not None for v in values)
@@ -10661,7 +12089,7 @@ def compute_reconcile(
                 )
                 reported = sum((sn.reported_units for sn in sns), ZERO)
                 computed = sum((pt.computed_units for pt in parts), ZERO)
-                values = [sn.reported_value for sn in sns]
+                values = [_snap_reported_value(sn, inst) for sn in sns]
                 reported_value = (
                     sum((v for v in values if v is not None), ZERO)
                     if all(v is not None for v in values)
@@ -10724,7 +12152,7 @@ def compute_reconcile(
         )
         computed = sum((pt.computed_units for pt in parts), ZERO)
         reported = sum((sn.reported_units for sn in sns), ZERO)
-        values = [sn.reported_value for sn in sns]
+        values = [_snap_reported_value(sn, inst) for sn in sns]
         reported_value = sum((v for v in values if v is not None), ZERO) if all(v is not None for v in values) else None
         diff = computed - reported
         status = "match" if abs(diff) <= Decimal("0.005") else "mismatch"

@@ -145,8 +145,8 @@ test("Open lots table scrolls inside its box with an opaque sticky first column 
   }
 });
 
-test("Reconcile Action column is not fixed over account numbers at 390 px", async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
+test("Reconcile Action column is not fixed over account numbers at 800 px", async ({ page }) => {
+  await page.setViewportSize({ width: 800, height: 844 });
   await openApp(page, "/reconcile");
   await expect(
     page.getByRole("heading", { name: "Reconcile statements vs computed ledger" })
@@ -171,6 +171,71 @@ test("Reconcile Action column is not fixed over account numbers at 390 px", asyn
     .filter({ has: page.getByRole("columnheader", { name: "Action" }) })
     .first();
   expect(await wrapper.getAttribute("tabindex")).toBe("0");
+});
+
+test("Reconcile on a phone shows a mismatch's figures and its fix without scrolling sideways", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 360, height: 844 });
+  await page.route("**/api/reconcile*", async (route) => {
+    const response = await route.fetch();
+    const [row] = await response.json();
+    await route.fulfill({
+      response,
+      json: [
+        {
+          ...row,
+          reported_units: "2371.1610",
+          computed_units: "2121.1610",
+          diff_units: "-250.0000",
+          status: "mismatch",
+        },
+      ],
+    });
+  });
+  await openApp(page, "/reconcile");
+  const card = page.getByTestId("reconcile-cards").getByRole("article");
+  await expect(card).toHaveCount(1);
+  await card.scrollIntoViewIfNeeded();
+  await expect(card.getByText("▼ −250 units")).toBeInViewport({ ratio: 1 });
+  await expect(card.getByText("Statement 2,371.161 · Computed 2,121.161")).toBeInViewport({ ratio: 1 });
+  await expect(card.getByRole("button", { name: /Inspect \/ fix/ })).toBeInViewport({ ratio: 1 });
+});
+
+test("Recent activity on a phone shows the amount and units, and opens the holding", async ({ page }) => {
+  let name = "";
+  await page.setViewportSize({ width: 360, height: 844 });
+  await page.route("**/api/overview*", async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    // A holding still held, so its panel has something to open.
+    const [held] = body.top_holdings;
+    name = held.name;
+    body.recent_events = [
+      {
+        ...body.recent_events[0],
+        instrument_id: held.instrument_id,
+        instrument_name: name,
+        account_label: "Zerodha · ZRD-1",
+        event_type: "BUY",
+        instrument_kind: "equity",
+        cost_known: true,
+        currency: "INR",
+        quantity: "253.165",
+        amount: "124965000.00",
+      },
+    ];
+    await route.fulfill({ response, json: body });
+  });
+  await openApp(page, "/overview");
+  const row = page.getByTestId("recent-activity-cards").getByRole("button");
+  await expect(row).toHaveCount(1);
+  await row.scrollIntoViewIfNeeded();
+  await expect(row.getByText("₹12,49,65,000")).toBeInViewport({ ratio: 1 });
+  await expect(row.getByText("253.165 units")).toBeInViewport({ ratio: 1 });
+  await expect(row.getByText(/^Buy · .* · Zerodha · ZRD-1$/)).toBeInViewport({ ratio: 1 });
+  await row.click();
+  await expect(page.getByRole("complementary", { name })).toBeVisible();
 });
 
 test("Overview Unrealized P&L stays inside its cell, also for crores", async ({ page }) => {
@@ -203,6 +268,120 @@ test("Overview Unrealized P&L stays inside its cell, also for crores", async ({ 
       expect(space, `${figure} at ${width} px`).toBeGreaterThanOrEqual(8);
     }
   }
+});
+
+test("Unrealized P&L in crores is not cut off on the narrowest phones", async ({ page }) => {
+  await page.route("**/api/overview*", async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    await route.fulfill({
+      response,
+      json: { ...body, total_gain: "-124965000", total_gain_pct: "-90.0" },
+    });
+  });
+  await signInWithCreateSession(server, page.context());
+  // Quartz has the least room and clips whatever runs over.
+  for (const look of ["passbook", "quartz"]) {
+    await page.goto(`${server.url}/overview`);
+    await page.evaluate((name) => localStorage.setItem("chavanni_look", name), look);
+    await page.reload();
+    await expect(page.locator("html")).toHaveAttribute("data-look", look);
+    for (const width of [320, 340, 360]) {
+      await page.setViewportSize({ width, height: 844 });
+      const cell = page.getByText("Unrealized P&L", { exact: true }).locator("..");
+      await expect(cell).toContainText("90.0%");
+      const space = await cell.evaluate((el) => {
+        const edge = el.getBoundingClientRect().right;
+        const parts = Array.from(el.querySelectorAll("span"));
+        return edge - Math.max(...parts.map((part) => part.getBoundingClientRect().right));
+      });
+      // Half a pixel for rounding.
+      expect(space, `${look} at ${width} px`).toBeGreaterThanOrEqual(-0.5);
+    }
+  }
+});
+
+test("Asset allocation on a phone shows weight and gain, and a dash for an unknown weight", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("**/api/overview*", async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    const [row] = body.allocation_rows;
+    body.allocation_rows = [
+      { ...row, label: "Priced bucket", pct: "61.5", unrealized_gain: "4321.00", unrealized_gain_pct: "12.3" },
+      { ...row, label: "Unpriced bucket", pct: null, market_value: null, unrealized_gain: null, unrealized_gain_pct: null },
+    ];
+    await route.fulfill({ response, json: body });
+  });
+  await openApp(page, "/overview");
+  const table = page.locator("table").filter({ has: page.getByRole("columnheader", { name: "Bucket" }) });
+  const priced = table.getByRole("row", { name: /^Priced bucket/ });
+  await priced.scrollIntoViewIfNeeded();
+  await expect(priced.getByText("61.5%").filter({ visible: true })).toBeInViewport({ ratio: 1 });
+  await expect(priced.getByText(/4,321/).filter({ visible: true })).toBeInViewport({ ratio: 1 });
+  await expect(
+    table.getByRole("row", { name: /^Unpriced bucket/ }).getByRole("cell").first()
+  ).toHaveText(/^Unpriced bucket\s*—/);
+});
+
+test("Look-through on a phone shows each company's total and keeps rows without an ISIN apart", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const company = (
+    name: string,
+    isin: string | null,
+    value: string,
+    pct: string,
+    no_isin = isin === null
+  ) => ({
+    isin,
+    name,
+    sector: "Technology",
+    market_cap: "Large Cap",
+    direct_value: value,
+    fund_value: "0.00",
+    total_value: value,
+    direct_pct: pct,
+    fund_pct: "0.0",
+    total_pct: pct,
+    via_names: [],
+    no_isin,
+    note: null,
+  });
+  await page.route("**/api/analytics/look-through*", async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    body.underlying_stocks = [
+      // First in the list, because repeated keys leave a row behind only when it comes before a match.
+      company("Same Name Ltd", null, "300.00", "30.0"),
+      company("Same Name Ltd", null, "200.00", "20.0"),
+      // Two funds list the same code, which isn't an ISIN.
+      company("Local One Ltd", "LOCAL123", "150.00", "15.0", true),
+      company("Local Two Ltd", "LOCAL123", "50.00", "5.0", true),
+      company("Wipro Ltd", "INE075A01022", "300.00", "30.0"),
+    ];
+    await route.fulfill({ response, json: body });
+  });
+  await openApp(page, "/overlap");
+  const cards = page.getByTestId("underlying-companies-cards").getByRole("article");
+  await expect(cards).toHaveCount(5);
+  await cards.nth(1).scrollIntoViewIfNeeded();
+  for (const [i, pct, value] of [[0, "30.0%", "₹300"], [1, "20.0%", "₹200"]] as const) {
+    await expect(cards.nth(i).getByText(pct, { exact: true })).toBeInViewport({ ratio: 1 });
+    await expect(cards.nth(i).getByText(value, { exact: true })).toBeInViewport({ ratio: 1 });
+  }
+
+  const search = page.getByPlaceholder("Search company, ISIN, sector, or fund…");
+  await search.fill("Wipro");
+  await expect(cards).toHaveCount(1);
+  await expect(cards).toContainText("Wipro Ltd");
+  await search.fill("");
+  await expect(cards).toHaveCount(5);
+  await page.getByRole("button", { name: /^(Privacy|Masked)/ }).first().click();
+  await expect(page.getByTestId("underlying-companies-cards")).not.toContainText(/₹\d/);
 });
 
 test("Show as table works on the income chart, Overview and holding panel", async ({ page }) => {
@@ -357,7 +536,7 @@ test("keyboard focus is visible and not hidden under fixed bars; popup notes are
   page,
 }) => {
   test.setTimeout(120_000);
-  await page.setViewportSize({ width: 390, height: 500 });
+  await page.setViewportSize({ width: 390, height: 440 });
   await openApp(page, "/overview");
   await expect(page.getByText("Invested Capital")).toBeVisible();
 
@@ -577,7 +756,7 @@ test("NPS holdings table and forms fit and pass axe in light and dark", async ({
     }
   }
   // Settings lists the NPS accounts and PRAN ownership in its Family & PANs accounts table.
-  await page.goto(`${server.url}/settings`);
+  await page.goto(`${server.url}/#settings?tab=family`);
   await expect(page.getByRole("heading", { name: "Add or rename family PAN" })).toBeVisible();
   await expect(page.getByRole("cell", { name: /NPS Tier I/ }).first()).toBeVisible();
   await addOverflowFailures(page, "Settings NPS accounts @390", failures);
@@ -822,9 +1001,9 @@ test("Esc on a phone closes a panel even when pressed right after opening it", a
   await expect(details).toBeFocused();
 });
 
-test("at 1500px the holding panel is non-modal; below 1500 it still traps focus", async ({ page }) => {
+test("at 1440px the holding panel is non-modal; below 1440 it still traps focus", async ({ page }) => {
   test.setTimeout(120_000);
-  await page.setViewportSize({ width: 1500, height: 900 });
+  await page.setViewportSize({ width: 1440, height: 900 });
   await openApp(page, "/holdings");
   await expect(page.getByRole("tab", { name: /Positions \(/ })).toBeVisible();
   const positionsTable = page
@@ -850,7 +1029,7 @@ test("at 1500px the holding panel is non-modal; below 1500 it still traps focus"
   expect(await row.evaluate((el) => el === document.activeElement)).toBe(true);
 
   // Just below the non-modal width, Tab still stays inside the panel.
-  await page.setViewportSize({ width: 1499, height: 900 });
+  await page.setViewportSize({ width: 1439, height: 900 });
   await page.goto(`${server.url}/holdings`);
   await expect(page.getByRole("tab", { name: /Positions \(/ })).toBeVisible();
   row = page.getByRole("row", { name: new RegExp(HOLDING.name) });

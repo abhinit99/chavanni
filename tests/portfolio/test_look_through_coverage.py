@@ -5,7 +5,6 @@ All PANs, names and numbers here are made up.
 
 from __future__ import annotations
 
-import asyncio
 import random
 import sqlite3
 from datetime import UTC, date, datetime
@@ -14,59 +13,32 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fastapi.testclient import TestClient
 
 from chavanni.core import clock
-from chavanni.core.analytics.lookthrough import compute_look_through
+from chavanni.core.analytics.lookthrough import compute_look_through, lookthrough_payload
 from chavanni.core.analytics.risk_notes import compute_risk_notes
-from chavanni.core.config import Config
-from chavanni.core.db.connect import connect_rw, write_tx
-from chavanni.core.db.migrate import migrate
+from chavanni.core.db.connect import write_tx
 from chavanni.core.ledger.engine import load_ledger
 from chavanni.core.pans import pan_ids
-from chavanni.mcp.server import create_mcp_server
-from chavanni.web.app import create_app
-from chavanni.web.auth import create_session, session_cookie_name
+from tests.support.app import client_for as _client
+from tests.support.app import fresh_db as _setup
+from tests.support.app import mcp_call as _mcp
 
 PAN_A = "QQQQQ1111Q"  # allow-listed made-up sample PAN
 PAN_B = "WWWWW1234W"  # allow-listed made-up sample PAN
 TODAY = date(2026, 12, 15)
-ORIGIN = {"Origin": "https://localhost"}
 
 HDFC = "INE040A01034"
 INFY = "INE009A01021"
 RELIANCE = "INE002A01018"
 TCS = "INE467B01029"
 ITC = "INE154A01025"
-CO = "INE000A01001"
-NEWCO = "INE000A01002"
 
 
 @pytest.fixture(autouse=True)
 def _pinned_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     fixed = datetime.combine(TODAY, datetime.min.time(), tzinfo=UTC).replace(hour=6)
     monkeypatch.setattr(clock, "now_utc", lambda: fixed)
-
-
-def _setup(tmp_path: Path) -> tuple[Config, sqlite3.Connection]:
-    cfg = Config.load(data_dir=tmp_path / "data", config_dir=tmp_path / "cfg")
-    cfg.ensure_dirs()
-    migrate(cfg.db_path)
-    return cfg, connect_rw(cfg.db_path)
-
-
-def _client(cfg: Config, conn: sqlite3.Connection) -> TestClient:
-    sess = create_session(conn, scope="full")
-    client = TestClient(create_app(cfg), base_url="https://localhost")
-    client.cookies.set(session_cookie_name(cfg), sess.session_id)
-    return client
-
-
-def _mcp(cfg: Config, tool: str, args: dict[str, Any]) -> Any:
-    res = asyncio.run(create_mcp_server(cfg).call_tool(tool, args))
-    sc = getattr(res, "structured_content", None)
-    assert isinstance(sc, dict)
-    return sc.get("result", sc)
 
 
 def _pan(conn: sqlite3.Connection, pan: str = PAN_A, label: str = "Sample") -> None:
@@ -202,10 +174,6 @@ def _report(conn: sqlite3.Connection, pan: str | None = PAN_A, bucket: str | Non
     if pan is None:
         return compute_look_through(ledger, bucket=bucket)
     return compute_look_through(ledger, pan=pan, bucket=bucket)
-
-
-def _dec(v: str) -> Decimal:
-    return Decimal(v)
 
 
 def _uncovered_by_name(lt) -> dict[str, Any]:
@@ -1700,8 +1668,16 @@ def test_scheme_name_drops_notes_and_descriptions_however_they_are_written() -> 
     )
 
 
+def _matched_entry(held: list[Any], feed: list[Any], *, latest_month: dict[str, str] | None = None, **maps: Any) -> dict[int, str]:
+    """The feed entry each held fund is read from, picked in the two steps the sync uses."""
+    from chavanni.core.feeds.mf_portfolios import _candidate_scheme_ids, _newest_entry
+
+    candidates = _candidate_scheme_ids(held, feed, **maps)
+    return {held_id: _newest_entry(entries, latest_month or {}) for held_id, entries in candidates.items()}
+
+
 def test_a_renamed_fund_is_matched_to_the_entry_that_still_gets_disclosures() -> None:
-    from chavanni.core.feeds.mf_portfolios import _candidate_scheme_ids, _match_held_to_scheme_id
+    from chavanni.core.feeds.mf_portfolios import _candidate_scheme_ids
 
     held: list[Any] = [
         {
@@ -1716,24 +1692,22 @@ def test_a_renamed_fund_is_matched_to_the_entry_that_still_gets_disclosures() ->
     ]
     assert _candidate_scheme_ids(held, feed, isin_map={}, amfi_map={}) == {1: ["MID", "NEW"]}
     months = {"OLD": "2025-05", "MID": "2025-06", "NEW": "2026-11"}
-    assert _match_held_to_scheme_id(held, feed, isin_map={}, amfi_map={}, latest_month=months) == {
+    assert _matched_entry(held, feed, isin_map={}, amfi_map={}, latest_month=months) == {
         1: "NEW"
     }
     # Level months, or months not known: the first entry listed, as before.
     level = {"MID": "2026-11", "NEW": "2026-11"}
-    assert _match_held_to_scheme_id(held, feed, isin_map={}, amfi_map={}, latest_month=level) == {
+    assert _matched_entry(held, feed, isin_map={}, amfi_map={}, latest_month=level) == {
         1: "MID"
     }
-    assert _match_held_to_scheme_id(held, feed, isin_map={}, amfi_map={}) == {1: "MID"}
+    assert _matched_entry(held, feed, isin_map={}, amfi_map={}) == {1: "MID"}
     # An entry with no readable month never wins over one that has a month.
-    assert _match_held_to_scheme_id(
+    assert _matched_entry(
         held, feed, isin_map={}, amfi_map={}, latest_month={"NEW": "2019-01"}
     ) == {1: "NEW"}
 
 
 def test_a_plan_word_that_is_part_of_another_funds_name_does_not_merge_the_two() -> None:
-    from chavanni.core.feeds.mf_portfolios import _match_held_to_scheme_id
-
     feed: list[Any] = [
         {"scheme_id": "REGSAV", "amc": "Sample AMC", "name": "Sample Regular Savings Fund"},
         {"scheme_id": "SAV", "amc": "Sample AMC", "name": "Sample Savings Fund"},
@@ -1747,7 +1721,7 @@ def test_a_plan_word_that_is_part_of_another_funds_name_does_not_merge_the_two()
     ]
     # The other fund has the newer month each time; the name still decides.
     months = {"REGSAV": "2026-11", "SAV": "2026-10", "MONTHLY": "2026-11", "ANNUAL": "2026-10"}
-    assert _match_held_to_scheme_id(held, feed, isin_map={}, amfi_map={}, latest_month=months) == {
+    assert _matched_entry(held, feed, isin_map={}, amfi_map={}, latest_month=months) == {
         1: "SAV",
         2: "REGSAV",
         3: "ANNUAL",
@@ -1866,8 +1840,6 @@ def test_scheme_name_drops_the_fund_houses_own_code_before_it() -> None:
 
 
 def test_entries_with_one_house_code_are_one_fund_even_when_the_name_is_shortened() -> None:
-    from chavanni.core.feeds.mf_portfolios import _match_held_to_scheme_id
-
     feed: list[Any] = [
         {"scheme_id": "FULL", "amc": "Sample AMC", "name": "IB21-Sample Non-Cyclical Consumer Fund"},
         {"scheme_id": "SHORT", "amc": "Sample AMC", "name": "IB21-Sample Non-Cycl Consumer Fund"},
@@ -1881,12 +1853,12 @@ def test_entries_with_one_house_code_are_one_fund_even_when_the_name_is_shortene
         }
     ]
     months = {"FULL": "2026-10", "SHORT": "2026-11", "OTHER_CODE": "2026-12", "OTHER_HOUSE": "2026-12"}
-    assert _match_held_to_scheme_id(held, feed, isin_map={}, amfi_map={}, latest_month=months) == {
+    assert _matched_entry(held, feed, isin_map={}, amfi_map={}, latest_month=months) == {
         1: "SHORT"
     }
     # With no fund house given, the same code could be another house's fund: only the name counts.
     no_house = [{**entry, "amc": ""} for entry in feed]
-    assert _match_held_to_scheme_id(held, no_house, isin_map={}, amfi_map={}, latest_month=months) == {
+    assert _matched_entry(held, no_house, isin_map={}, amfi_map={}, latest_month=months) == {
         1: "FULL"
     }
 
@@ -1924,6 +1896,53 @@ def test_sync_reads_the_entry_that_has_a_code_before_the_funds_name(tmp_path: Pa
     conn.close()
 
 
+def test_sync_matches_on_the_amfi_name_and_falls_back_to_the_saved_name(tmp_path: Path) -> None:
+    from chavanni.core.feeds.mf_portfolios import sync_mf_portfolios
+
+    cfg, conn = _setup(tmp_path)
+    _pan(conn)
+    acc = _account(conn, external_id="STK-1", kind="demat")
+
+    def held(isin: str, name: str, amfi_name: str) -> int:
+        inst = _inst(conn, kind="etf", isin=isin, name=name)
+        _event(conn, acc, inst, "10")
+        with write_tx(conn):
+            conn.execute(
+                "UPDATE instruments SET amc = 'SMP Mutual Fund', metadata = json_object('amfi_name', ?) WHERE id = ?",
+                (amfi_name, inst),
+            )
+        return inst
+
+    # Saved under NSE's short name, which matches nothing in the feed.
+    midcap = held("INF000A94001", "SMPAMC - SMPMID150ETF", "Sample Nifty Midcap 150 ETF")
+    # NSE's short name is closer to another fund of the same house than to this one.
+    gold = held("INF000A94002", "SMP MF - SMP GOLD ETF", "Sample MF Gold Exchange Traded Fund")
+    renamed = held("INF000A94003", "Sample Bank ETF", "Sample Nifty Bank Index Exchange Traded Scheme")
+    # Neither name is in the feed, so it stays unmatched instead of taking a namesake's holdings.
+    held("INF000A94004", "SMP MF - SMP LIQUID ETF", "Unlisted Overnight Liquid Scheme")
+
+    def row(sid: str, isin: str) -> tuple[object, ...]:
+        return (sid, "2026-11", "2026-11-30", "Equity & Equity Related", "Listed", "Company", isin, "Banks", 1, 1, 90, None)
+
+    zst = _sync_feed(
+        tmp_path,
+        [
+            ("MID", "Sample AMC", "Sample Nifty Midcap 150 ETF", ""),
+            ("GROWTH", "SMP Mutual Fund", "SMP MF GROWTH FUND", ""),
+            ("GOLD", "Sample AMC", "Sample MF Gold Exchange Traded Fund", ""),
+            ("BANK", "Sample AMC", "Sample Bank ETF", ""),
+        ],
+        [row("MID", HDFC), row("GROWTH", INFY), row("GOLD", RELIANCE), row("BANK", TCS)],
+    )
+    sync_mf_portfolios(conn, local_zst_path=zst)
+    stored = {
+        int(r["scheme_id"]): r["holding_isin"]
+        for r in conn.execute("SELECT scheme_id, holding_isin FROM mf_portfolio_holdings")
+    }
+    assert stored == {midcap: HDFC, gold: RELIANCE, renamed: TCS}
+    conn.close()
+
+
 @pytest.mark.parametrize(
     "option",
     [
@@ -1940,8 +1959,6 @@ def test_sync_reads_the_entry_that_has_a_code_before_the_funds_name(tmp_path: Pa
     ],
 )
 def test_every_option_of_a_fund_is_matched_to_the_same_entry(option: str) -> None:
-    from chavanni.core.feeds.mf_portfolios import _match_held_to_scheme_id
-
     # The second fund's name shares words with the option, and must not be taken for it.
     feed: list[Any] = [
         {"scheme_id": "INCOME", "amc": "Sample AMC", "name": "Sample Large Cap Income Fund"},
@@ -1951,4 +1968,348 @@ def test_every_option_of_a_fund_is_matched_to_the_same_entry(option: str) -> Non
         {"id": 1, "isin": None, "amfi_code": None, "amc": "", "name": f"Sample Large Cap Fund - Direct Plan - {option}"},
         {"id": 2, "isin": None, "amfi_code": None, "amc": "", "name": f"Sample Large Cap Income Fund - Direct Plan - {option}"},
     ]
-    assert _match_held_to_scheme_id(held, feed, isin_map={}, amfi_map={}) == {1: "LARGE", 2: "INCOME"}
+    assert _matched_entry(held, feed, isin_map={}, amfi_map={}) == {1: "LARGE", 2: "INCOME"}
+
+
+def test_plan_audit_reads_a_direct_plan_with_a_regular_payout_as_direct(tmp_path: Path) -> None:
+    _cfg, conn = _setup(tmp_path)
+    _pan(conn)
+    acc = _account(conn, kind="mf_folio")
+    names = {
+        "INF000A02011": "Sample Arbitrage Fund - Direct Plan - Regular IDCW Payout",
+        "INF000A02012": "Sample Arbitrage Fund - Regular Plan - Growth",
+    }
+    for isin, name in names.items():
+        fund = _inst(conn, kind="mutual_fund", isin=isin, name=name, category="Equity Scheme")
+        _event(conn, acc, fund, "10")
+        _price(conn, fund, "100")
+
+    lt = _report(conn)
+    assert {p.isin: (p.plan_type, p.estimated_annual_drag) for p in lt.plan_audit} == {
+        "INF000A02011": ("direct", None),
+        "INF000A02012": ("regular", None),
+    }
+    conn.close()
+
+
+def _fund(
+    conn: sqlite3.Connection,
+    acc: int,
+    isin: str,
+    name: str,
+    *,
+    price: str | None = "100",
+    saved_plan: str | None = None,
+    amfi_plan: str | None = None,
+) -> int:
+    fund = _inst(conn, kind="mutual_fund", isin=isin, name=name, category="Equity Scheme")
+    with write_tx(conn):
+        conn.execute("UPDATE instruments SET plan_type = ? WHERE id = ?", (saved_plan, fund))
+        if amfi_plan:
+            conn.execute(
+                "UPDATE instruments SET metadata = json_object("
+                "'amfi_plan', json_object('isin', isin, 'plan', ?)) WHERE id = ?",
+                (amfi_plan, fund),
+            )
+    _event(conn, acc, fund, "10")
+    if price is not None:
+        _price(conn, fund, price)
+    return fund
+
+
+@pytest.mark.parametrize(
+    ("name", "saved_plan", "amfi_plan", "plan"),
+    [
+        # A saved plan alone may be the statement parser's guess, or another ISIN's.
+        ("Sample Fund - Growth", "direct", None, "unknown"),
+        ("Sample Fund - Growth", None, None, "unknown"),
+        ("Sample Fund - Growth", "direct", "direct", "direct"),
+        ("Sample Fund - Growth", "regular", None, "unknown"),
+        ("Sample Fund - Growth", "direct", "regular", "regular"),
+        ("Sample Fund - Dir - Growth", None, None, "direct"),
+        ("Sample Fund - Reg - Growth", "direct", None, "regular"),
+        ("Sample Regular Savings Fund - Growth", "regular", None, "unknown"),
+        ("Sample Regular Saving Fund - Direct Plan", None, None, "direct"),
+        ("Sample Regular Savings Fund - Regular Plan", None, None, "regular"),
+        ("Sample Fund - Regular IDCW", "regular", None, "unknown"),
+        ("Sample Fund - Regular Dividend", None, None, "unknown"),
+        ("Sample Regular Income Fund", None, None, "unknown"),
+        ("Sample Fund - Regular - IDCW Payout", None, None, "regular"),
+        ("Sample Fund - Direct Plan - Regular IDCW Payout", None, None, "direct"),
+        ("Sample Fund - Regular Plan - Payout - Direct", "regular", None, "unknown"),
+        ("Sample Fund - Regular Plan - Payout - Direct", None, "direct", "unknown"),
+        # AMFI's plan and a name that clearly says the other one.
+        ("Sample Fund - Regular Plan - Growth", None, "direct", "unknown"),
+        ("Sample Fund - Direct Growth", "direct", "regular", "unknown"),
+    ],
+)
+def test_plan_audit_reads_the_plan_from_amfi_and_the_name(
+    tmp_path: Path, name: str, saved_plan: str | None, amfi_plan: str | None, plan: str
+) -> None:
+    _cfg, conn = _setup(tmp_path)
+    _pan(conn)
+    acc = _account(conn, kind="mf_folio")
+    _fund(conn, acc, "INF000A02011", name, saved_plan=saved_plan, amfi_plan=amfi_plan)
+
+    assert [p.plan_type for p in _report(conn).plan_audit] == [plan]
+    conn.close()
+
+
+def test_plan_audit_ignores_amfis_plan_for_an_isin_the_fund_no_longer_has(tmp_path: Path) -> None:
+    _cfg, conn = _setup(tmp_path)
+    _pan(conn)
+    acc = _account(conn, kind="mf_folio")
+    fund = _fund(conn, acc, "INF000A02011", "Sample Fund - Growth", amfi_plan="direct")
+    assert _report(conn).all_direct is True
+    with write_tx(conn):
+        conn.execute("UPDATE instruments SET isin = 'INF000A02012' WHERE id = ?", (fund,))
+
+    lt = _report(conn)
+    assert ([p.plan_type for p in lt.plan_audit], lt.all_direct) == (["unknown"], False)
+    conn.close()
+
+
+def test_plan_audit_says_what_it_cannot_tell(tmp_path: Path) -> None:
+    _cfg, conn = _setup(tmp_path)
+    _pan(conn)
+    acc = _account(conn, kind="mf_folio")
+    _fund(conn, acc, "INF000A02011", "Small Fund - Regular Plan", price="50")
+    _fund(conn, acc, "INF000A02012", "Unpriced Fund - Regular Plan", price=None)
+    _fund(conn, acc, "INF000A02013", "Big Fund - Regular Plan", price="100")
+    _fund(conn, acc, "INF000A02014", "Plain Fund - Growth", saved_plan="direct")
+    _fund(conn, acc, "INF000A02015", "Sure Fund - Direct Plan", price="900")
+
+    lt = _report(conn)
+    assert [(p.scheme_name, p.plan_type, p.market_value) for p in lt.plan_audit] == [
+        ("Big Fund - Regular Plan", "regular", Decimal("1000")),
+        ("Small Fund - Regular Plan", "regular", Decimal("500")),
+        ("Unpriced Fund - Regular Plan", "regular", None),
+        ("Plain Fund - Growth", "unknown", Decimal("1000")),
+        ("Sure Fund - Direct Plan", "direct", Decimal("9000")),
+    ]
+    assert lt.regular_plan_value == Decimal("1500")
+    assert lt.estimated_annual_commission_drag is None
+    assert lt.all_direct is False
+    assert lt.plan_audit_notes == [
+        "Expense ratios are missing, so the yearly extra cost isn't known.",
+        "The Regular total leaves out 1 fund with no price.",
+        "1 fund doesn't say whether it is Regular or Direct, so the Regular total may be incomplete.",
+    ]
+    payload = lookthrough_payload(lt)
+    assert payload["regular_plan_value"] == "1500.00"
+    assert payload["estimated_annual_commission_drag"] is None
+    assert payload["plan_audit"][2]["market_value"] is None
+    conn.close()
+
+
+def test_plan_audit_gives_no_regular_total_when_no_regular_fund_has_a_price(tmp_path: Path) -> None:
+    _cfg, conn = _setup(tmp_path)
+    _pan(conn)
+    acc = _account(conn, kind="mf_folio")
+    _fund(conn, acc, "INF000A02012", "Unpriced Fund - Regular Plan", price=None)
+
+    lt = _report(conn)
+    assert [p.market_value for p in lt.plan_audit] == [None]
+    assert lt.regular_plan_value is None
+    assert lt.estimated_annual_commission_drag is None
+    assert lt.all_direct is False
+    conn.close()
+
+
+def test_plan_audit_says_all_direct_only_when_every_fund_is_known_direct(tmp_path: Path) -> None:
+    _cfg, conn = _setup(tmp_path)
+    _pan(conn)
+    lt = _report(conn)
+    assert (lt.all_direct, lt.estimated_annual_commission_drag, lt.plan_audit_notes) == (False, None, [])
+    assert lt.regular_plan_value == Decimal("0")
+
+    acc = _account(conn, kind="mf_folio")
+    _fund(conn, acc, "INF000A02011", "Sample Fund - Direct Plan")
+    _fund(conn, acc, "INF000A02012", "Unpriced Fund - Direct Plan", price=None)
+    lt = _report(conn)
+    assert (lt.all_direct, lt.estimated_annual_commission_drag, lt.plan_audit_notes) == (
+        True,
+        Decimal("0"),
+        [],
+    )
+    assert lt.regular_plan_value == Decimal("0")
+    conn.close()
+
+
+def _ratios(
+    conn: sqlite3.Connection,
+    code: str,
+    isin: str | None,
+    regular: str | None = "1.20",
+    direct: str | None = "0.60",
+    *,
+    on: str | None = "2026-12-10",
+    isin2: str | None = None,
+) -> None:
+    with write_tx(conn):
+        conn.execute(
+            "INSERT INTO fund_expense_ratios (scheme_code, isin, isin2, ter_regular, ter_direct, "
+            "ter_date, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (code, isin, isin2, regular, direct, on, TODAY.isoformat()),
+        )
+
+
+def _plan_rows(lt) -> dict[str, Any]:
+    return {p.isin: p for p in lt.plan_audit}
+
+
+def test_plan_audit_uses_published_ratios_for_the_yearly_extra_cost(tmp_path: Path) -> None:
+    _cfg, conn = _setup(tmp_path)
+    _pan(conn)
+    acc = _account(conn, kind="mf_folio")
+    _fund(conn, acc, "INF000A02011", "Sample Fund - Regular Plan", price="10000")
+    _fund(conn, acc, "INF000A02012", "Fine Fund - Regular Plan", price="10000")
+    _fund(conn, acc, "INF000A02013", "Level Fund - Regular Plan", price="10000")
+    _fund(conn, acc, "INF000A02014", "Sure Fund - Direct Plan", price="10000")
+    _ratios(conn, "1", "INF000A02011")
+    _ratios(conn, "2", "INF000A02012", "1.2345", "0.5", on="2026-10-31")  # exactly 45 days old
+    _ratios(conn, "3", "INF000A02013", "0.50", "0.50")
+    _ratios(conn, "4", "INF000A02014", "0.90", "0.40", on="2026-12-15")
+
+    _fund(conn, acc, "INF000A02015", "Lone Fund - Direct Plan", price="10000")
+    _ratios(conn, "5", "INF000A02015", None, "0.37", on="2026-12-15")
+
+    lt = _report(conn)
+    rows = _plan_rows(lt)
+    assert {isin: (p.estimated_annual_drag, p.ter, p.cost_note) for isin, p in rows.items()} == {
+        "INF000A02015": (None, Decimal("0.37"), "Already a Direct plan."),
+        "INF000A02011": (Decimal("600.00"), Decimal("1.20"), None),
+        "INF000A02012": (Decimal("734.50"), Decimal("1.2345"), None),
+        "INF000A02013": (Decimal("0.00"), Decimal("0.50"), None),
+        "INF000A02014": (None, Decimal("0.40"), "Already a Direct plan."),
+    }
+    assert lt.estimated_annual_commission_drag == Decimal("1334.50")
+    assert lt.all_direct is False
+    assert lt.plan_audit_notes == []
+
+    payload = lookthrough_payload(lt)
+    assert payload["expense_ratio_source"] == {
+        "name": "TigZig, from AMFI filings",
+        "url": "https://www.tigzig.com/apis/mf-nav",
+        "oldest_date": "2026-10-31",
+        "newest_date": "2026-12-15",
+    }
+    first = next(p for p in payload["plan_audit"] if p["isin"] == "INF000A02011")
+    assert (first["regular_ter"], first["direct_ter"], first["ter_date"], first["ter"]) == (
+        "1.20",
+        "0.60",
+        "2026-12-10",
+        "1.20",
+    )
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    ("published", "shown", "note"),
+    [
+        ([], None, "No published expense ratio."),
+        ([("1.20", None, "2026-12-10")], "1.20", "Only the Regular ratio is published."),
+        ([(None, "0.60", "2026-12-10")], None, "Only the Direct ratio is published."),
+        ([(None, None, "2026-12-10")], None, "No published expense ratio."),
+        ([("1.20", "0.60", None)], None, "The published ratio has no date."),
+        (
+            [("1.20", "0.60", "2026-10-30")],
+            None,
+            "The published ratio is from 30 Oct 2026, over 45 days old.",
+        ),
+        (
+            [("1.20", "0.60", "2026-12-16")],
+            None,
+            "The published ratio is from 16 Dec 2026, after this report's date.",
+        ),
+        ([("0.60", "1.20", "2026-12-10")], "0.60", "The published Regular ratio is below the Direct ratio."),
+        (
+            [("1.20", "0.60", "2026-12-10"), ("1.30", "0.60", "2026-12-10")],
+            None,
+            "Published ratios for this ISIN disagree.",
+        ),
+        (
+            [("1.20", "0.60", "2026-12-10"), ("1.20", "0.60", "2026-12-09")],
+            None,
+            "Published ratios for this ISIN disagree.",
+        ),
+    ],
+)
+def test_plan_audit_says_why_a_yearly_extra_cost_is_unknown(
+    tmp_path: Path, published: list[tuple[str | None, ...]], shown: str | None, note: str
+) -> None:
+    _cfg, conn = _setup(tmp_path)
+    _pan(conn)
+    acc = _account(conn, kind="mf_folio")
+    _fund(conn, acc, "INF000A02011", "Sample Fund - Regular Plan")
+    for code, (regular, direct, on) in enumerate(published):
+        _ratios(conn, str(code), "INF000A02011", regular, direct, on=on)
+
+    lt = _report(conn)
+    row = lt.plan_audit[0]
+    assert (row.cost_note, row.estimated_annual_drag) == (note, None)
+    assert row.ter == (Decimal(shown) if shown else None)
+    assert lt.estimated_annual_commission_drag is None
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    ("isin", "amfi_code", "published", "cost"),
+    [
+        # Every scheme listing the ISIN agrees; one without ratios says nothing.
+        (
+            "INF000A02011",
+            None,
+            [("1", "INF000A02011", None, "1.20"), ("2", None, "INF000A02011", "1.20"), ("3", "INF000A02011", None, None)],
+            Decimal("6.00"),
+        ),
+        ("INF000A02011", None, [("1", "INF000A09999", "INF000A02011", "1.20")], Decimal("6.00")),
+        (None, "100123", [("100123", "INF000A09999", None, "1.20")], Decimal("6.00")),
+        # A fund with an ISIN is never matched by its AMFI code.
+        ("INF000A02011", "100123", [("100123", "INF000A09999", None, "1.20")], None),
+    ],
+)
+def test_plan_audit_matches_published_ratios_by_isin_then_amfi_code(
+    tmp_path: Path,
+    isin: str | None,
+    amfi_code: str | None,
+    published: list[tuple[str, str | None, str | None, str | None]],
+    cost: Decimal | None,
+) -> None:
+    _cfg, conn = _setup(tmp_path)
+    _pan(conn)
+    acc = _account(conn, kind="mf_folio")
+    fund = _inst(
+        conn, kind="mutual_fund", isin=isin, amfi_code=amfi_code, name="Sample Fund - Regular Plan"
+    )
+    _event(conn, acc, fund, "10")
+    _price(conn, fund, "100")
+    for code, first, second, regular in published:
+        _ratios(conn, code, first, regular, "0.60" if regular else None, isin2=second)
+
+    assert _report(conn).plan_audit[0].estimated_annual_drag == cost
+    conn.close()
+
+
+def test_plan_audit_names_what_a_partial_total_leaves_out(tmp_path: Path) -> None:
+    _cfg, conn = _setup(tmp_path)
+    _pan(conn)
+    acc = _account(conn, kind="mf_folio")
+    _fund(conn, acc, "INF000A02011", "Sample Fund - Regular Plan", price="10000")
+    _fund(conn, acc, "INF000A02012", "Unlisted Fund - Regular Plan")
+    _fund(conn, acc, "INF000A02013", "Unpriced Fund - Regular Plan", price=None)
+    _ratios(conn, "1", "INF000A02011")
+    _ratios(conn, "3", "INF000A02013")
+
+    lt = _report(conn)
+    assert lt.estimated_annual_commission_drag == Decimal("600.00")
+    assert _plan_rows(lt)["INF000A02013"].cost_note == "No price."
+    assert lt.plan_audit_notes == [
+        "The yearly extra cost leaves out 2 Regular funds. The table says why.",
+        "The Regular total leaves out 1 fund with no price.",
+    ]
+    # A report for an earlier date can't use a ratio filed after it.
+    earlier = compute_look_through(load_ledger(conn, as_of=date(2026, 12, 9)), pan=PAN_A)
+    assert earlier.estimated_annual_commission_drag is None
+    assert earlier.expense_ratio_source is None
+    conn.close()

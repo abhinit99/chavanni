@@ -38,6 +38,7 @@ Restore steps
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -60,9 +61,14 @@ from chavanni.core.db.backup import (
     run_backup,
     write_checked_backup,
 )
-from chavanni.core.db.connect import SCHEMA_VERSION, connect_rw
+from chavanni.core.db.connect import SCHEMA_VERSION, connect_rw, read_schema_version
 from chavanni.core.db.migrate import MigrationError, migrate
-from chavanni.core.permissions import ensure_private_dir, open_private_lock_file
+from chavanni.core.permissions import (
+    ensure_private_dir,
+    is_link,
+    open_private_lock_file,
+    primary_sqlite_code,
+)
 
 LOCK_FILENAME = "database.lock"
 RESTORE_MUTEX_FILENAME = "restore.lock"
@@ -175,6 +181,27 @@ class DatabaseAccessLock:
                         self._exclusive = False
 
 
+def remove_stopped_restore_folders(config: Config) -> None:
+    """Remove the folders of restores that were killed. Only while holding the database lock.
+
+    A restore works in its folder under the exclusive lock, so no restore is using one now.
+    """
+    try:
+        folders = [
+            path
+            for path in config.data_dir.iterdir()
+            if re.fullmatch(r"\.restore-[a-z0-9_]{8,16}", path.name)
+            and path.is_dir()
+            and not is_link(path)
+        ]
+    except OSError:
+        return
+    if os.path.lexists(config.data_dir / RESTORE_JOURNAL_FILENAME):
+        return  # a restore that is still to be finished or undone needs its folder
+    for folder in folders:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 @contextmanager
 def database_access_lock(
     config: Config, *, exclusive: bool = False, recovering: bool = False
@@ -249,7 +276,7 @@ def _inspect(staged: Path, source: Path) -> int:
         conn = sqlite3.connect(str(staged))
         try:
             problems = integrity_problems(conn)
-            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            version = read_schema_version(conn)
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         finally:
             conn.close()
@@ -282,32 +309,35 @@ def _inspect(staged: Path, source: Path) -> int:
     return version
 
 
-def _finish_running_jobs(staged: Path) -> None:
-    """Mark jobs that were still running when a backup was taken as interrupted by the restore.
+def _finish_running_jobs(conn: sqlite3.Connection, now: str) -> None:
+    """Finish jobs that were still running when a backup was taken.
 
     A backup taken while the backup job (or any other job) was running contains its `running`
-    row with no finish time. Restoring that copy must not leave the job looking alive.
+    row with no finish time. Restoring that copy must not leave the job looking alive. The backup
+    job's own latest row counts as successful, because the checked file being restored is what it
+    wrote; every other job was interrupted.
     """
-    conn = sqlite3.connect(str(staged), isolation_level=None)
-    try:
-        now = datetime.now(UTC).isoformat()
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute(
-            """
-            UPDATE job_runs
-            SET status = 'failed',
-                finished_at = ?,
-                error = CASE
-                    WHEN error IS NULL OR trim(error) = '' THEN 'Interrupted by restore'
-                    ELSE error
-                END
-            WHERE status = 'running'
-            """,
-            (now,),
-        )
-        conn.execute("COMMIT")
-    finally:
-        conn.close()
+    conn.execute(
+        """
+        UPDATE job_runs
+        SET status = 'ok', finished_at = started_at
+        WHERE status = 'running'
+          AND id = (SELECT MAX(id) FROM job_runs WHERE job_name = 'backup')
+        """
+    )
+    conn.execute(
+        """
+        UPDATE job_runs
+        SET status = 'failed',
+            finished_at = ?,
+            error = CASE
+                WHEN error IS NULL OR trim(error) = '' THEN 'Interrupted by restore'
+                ELSE error
+            END
+        WHERE status = 'running'
+        """,
+        (now,),
+    )
 
 
 def _pause_mcp_tokens(conn: sqlite3.Connection, now: str) -> None:
@@ -388,6 +418,8 @@ def _pause_user_plugins_and_clear_cards(conn: sqlite3.Connection, now: str) -> N
         )
     if "plugin_cards" in tables:
         conn.execute("DELETE FROM plugin_cards")
+        # Bundled plugins that are on run again when Summary is opened.
+        conn.execute("UPDATE plugin_state SET input_version = NULL")
 
 
 def finalize_staged_database(
@@ -397,11 +429,11 @@ def finalize_staged_database(
 ) -> None:
     """Finalize a staged, migrated database before saving the live DB or swapping files.
 
-    Marks any in-flight `job_runs` rows as interrupted, pauses active MCP tokens, pauses enabled
-    alert webhooks and user-installed WASM plugins, clears cached plugin cards, and when `post_stage_hook` is provided, runs it inside a
-    single IMMEDIATE transaction on the staged database.
+    Finishes any in-flight `job_runs` rows, pauses active MCP tokens, pauses enabled alert
+    webhooks and user-installed WASM plugins, clears cached plugin cards, and when
+    `post_stage_hook` is provided, runs it inside a single IMMEDIATE transaction on the staged
+    database.
     """
-    _finish_running_jobs(staged)
     conn = sqlite3.connect(str(staged), isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
@@ -409,6 +441,7 @@ def finalize_staged_database(
         conn.execute("BEGIN IMMEDIATE")
         try:
             now = datetime.now(UTC).isoformat()
+            _finish_running_jobs(conn, now)
             _pause_mcp_tokens(conn, now)
             _pause_alert_webhook(conn, now)
             _pause_user_plugins_and_clear_cards(conn, now)
@@ -441,10 +474,6 @@ def check_backup_file(source: Path) -> None:
         _inspect(staged, source)
 
 
-def _primary_code(exc: sqlite3.Error) -> int:
-    return int(getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF
-
-
 def _save_current(config: Config) -> tuple[Path | None, bool]:
     """Save the live database before it is replaced. Returns (where, checked).
 
@@ -475,7 +504,7 @@ def _save_current(config: Config) -> tuple[Path | None, bool]:
     except BackupError:
         pass  # The copy failed its integrity check: the live database is damaged.
     except sqlite3.DatabaseError as exc:
-        if _primary_code(exc) not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+        if primary_sqlite_code(exc) not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
             raise RestoreError(
                 f"Could not save the current database before restoring ({exc}). {_NOTHING_CHANGED}"
             ) from exc
@@ -563,7 +592,7 @@ def _install(staged: Path, live: Path, *, live_existed: bool, live_damaged: bool
     except (sqlite3.DatabaseError, BackupBusyError) as exc:
         busy = isinstance(exc, BackupBusyError) or (
             isinstance(exc, sqlite3.DatabaseError)
-            and _primary_code(exc) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+            and primary_sqlite_code(exc) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
         )
         hint = " Another program is holding a lock on the database." if busy else ""
         raise RestoreError(f"Could not write the backup into {live} ({exc}).{hint} {_NOTHING_CHANGED}") from exc
@@ -625,7 +654,7 @@ def restore_database(
         conn = connect_rw(live)
         try:
             problems = integrity_problems(conn)
-            restored_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            restored_version = read_schema_version(conn)
         finally:
             conn.close()
         if problems:

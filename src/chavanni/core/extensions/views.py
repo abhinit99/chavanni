@@ -22,7 +22,7 @@ from chavanni.core.ledger.engine import (
     load_ledger,
     scheme_class_on,
 )
-from chavanni.core.ledger.models import classify_asset_label
+from chavanni.core.ledger.models import classify_asset_label, is_government_bond_saved_as_share
 from chavanni.core.log_redaction import mask_pans_in_text, redact_prans, redact_text
 from chavanni.core.nps import nps_details_for_instrument
 
@@ -85,6 +85,8 @@ def classify_holding_asset_class(ledger: Ledger, holding: HoldingSummary) -> tup
     hybrids, arbitrage funds, and equity savings funds are NEVER misclassified as pure equity.
     """
     kind = holding.kind
+    if is_government_bond_saved_as_share(kind, holding.isin):
+        return ("debt", "isin")
     if kind == "equity":
         return ("equity", "kind")
     if kind == "sgb":
@@ -147,13 +149,10 @@ def _collect_known_identifiers(
             if len(digits) == 12:
                 prans.add(digits)
     if conn is not None:
-        try:
-            for row in conn.execute("SELECT external_id FROM accounts WHERE kind = 'nps'").fetchall():
-                digits = "".join(ch for ch in str(row[0] or "") if ch.isdigit())
-                if len(digits) == 12:
-                    prans.add(digits)
-        except sqlite3.Error:
-            pass
+        for row in conn.execute("SELECT external_id FROM accounts WHERE kind = 'nps'").fetchall():
+            digits = "".join(ch for ch in str(row[0] or "") if ch.isdigit())
+            if len(digits) == 12:
+                prans.add(digits)
     return known_pans, frozenset(prans)
 
 
@@ -193,6 +192,7 @@ def build_holdings_view(
         alloc_label = classify_asset_label(
             h.kind,
             h.scheme_basis,
+            isin=h.isin,
             name=h.name,
             category=h.category,
             sub_category=h.sub_category,
@@ -259,6 +259,7 @@ def build_overview_view(ledger: Ledger, holdings: list[HoldingSummary]) -> dict[
         lbl = classify_asset_label(
             h.kind,
             h.scheme_basis,
+            isin=h.isin,
             name=h.name,
             category=h.category,
             sub_category=h.sub_category,
@@ -372,11 +373,11 @@ def build_sample_plugin_views(
                     "instrument_id": 101,
                     "name": "Nifty 50 Index Direct Growth",
                     "kind": "mutual_fund",
-                    "bucket": "equity",
+                    "bucket": "mutual_funds",
                     "allocation_label": "Equity Mutual Funds",
                     "asset_class": "equity",
-                    "asset_class_source": "amfi_category",
-                    "category": "Equity",
+                    "asset_class_source": "amfi",
+                    "category": "Other Scheme",
                     "sub_category": "Index Funds",
                     "units": "5000",
                     "cost_basis": "850000",
@@ -406,8 +407,8 @@ def build_sample_plugin_views(
                     "instrument_id": 103,
                     "name": "PPF Account",
                     "kind": "ppf",
-                    "bucket": "fixed_income",
-                    "allocation_label": "PPF",
+                    "bucket": "fixed_gold",
+                    "allocation_label": "Provident & Fixed (EPF/PPF)",
                     "asset_class": "debt",
                     "asset_class_source": "kind",
                     "category": None,
@@ -423,7 +424,7 @@ def build_sample_plugin_views(
                     "instrument_id": 104,
                     "name": "Sovereign Gold Bond 2028",
                     "kind": "sgb",
-                    "bucket": "gold",
+                    "bucket": "fixed_gold",
                     "allocation_label": "Gold & SGB",
                     "asset_class": "gold",
                     "asset_class_source": "kind",
@@ -440,11 +441,11 @@ def build_sample_plugin_views(
                     "instrument_id": 105,
                     "name": "Sample Aggressive Hybrid Direct Growth",
                     "kind": "mutual_fund",
-                    "bucket": "hybrid",
-                    "allocation_label": "Hybrid & Other MFs",
+                    "bucket": "mutual_funds",
+                    "allocation_label": "Equity Mutual Funds",
                     "asset_class": "hybrid",
                     "asset_class_source": "amfi_category",
-                    "category": "Hybrid",
+                    "category": "Hybrid Scheme",
                     "sub_category": "Aggressive Hybrid Fund",
                     "units": "1000",
                     "cost_basis": "200000",
@@ -457,8 +458,8 @@ def build_sample_plugin_views(
                     "instrument_id": 106,
                     "name": "Sample Unlisted Bond",
                     "kind": "custom",
-                    "bucket": "other",
-                    "allocation_label": "Other",
+                    "bucket": "fixed_gold",
+                    "allocation_label": "Other Assets",
                     "asset_class": "unknown",
                     "asset_class_source": "kind",
                     "category": None,
@@ -487,13 +488,13 @@ def build_sample_plugin_views(
             "allocation_rows": [
                 {
                     "label": "Equity Mutual Funds",
-                    "count": 1,
-                    "priced_count": 1,
+                    "count": 2,
+                    "priced_count": 2,
                     "unpriced_count": 0,
-                    "market_value": "1200000",
+                    "market_value": "1450000",
                 },
                 {
-                    "label": "PPF",
+                    "label": "Provident & Fixed (EPF/PPF)",
                     "count": 1,
                     "priced_count": 1,
                     "unpriced_count": 0,
@@ -507,13 +508,6 @@ def build_sample_plugin_views(
                     "market_value": "340000",
                 },
                 {
-                    "label": "Hybrid & Other MFs",
-                    "count": 1,
-                    "priced_count": 1,
-                    "unpriced_count": 0,
-                    "market_value": "250000",
-                },
-                {
                     "label": "Gold & SGB",
                     "count": 1,
                     "priced_count": 1,
@@ -521,7 +515,7 @@ def build_sample_plugin_views(
                     "market_value": "190000",
                 },
                 {
-                    "label": "Other",
+                    "label": "Other Assets",
                     "count": 1,
                     "priced_count": 0,
                     "unpriced_count": 1,

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import logging
-
 from fastapi import (
     APIRouter,
     Query,
@@ -21,7 +19,6 @@ from chavanni.web.auth import (
     require_full_session,
 )
 from chavanni.web.presenters import (
-    _pan_id_for,
     _quality_dto,
     _s,
     _scope_pan,
@@ -36,9 +33,6 @@ from chavanni.web.schemas import (
     ReconcileAccountPartDto,
     ReconcileRowDto,
 )
-
-log = logging.getLogger(__name__)
-
 
 router = APIRouter()
 
@@ -63,9 +57,8 @@ def get_reconcile(
         ReconcileRowDto(
             quality=_quality_dto(
                 reconcile_row_quality(
-                    r, ledger=ledger, pan_id=_pan_id_for(ledger, r.owner_pan)
+                    r, ledger=ledger
                 ),
-                pan_id=_pan_id_for(ledger, r.owner_pan),
             ),
             account_id=r.account_id,
             account_label=r.account_label,

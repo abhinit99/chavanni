@@ -12,7 +12,7 @@ const merge = extendTailwindMerge({
         "accent-soft", "indicator", "focus", "check", "check-edge", "check-ink", "highlight",
         "highlight-soft", "gain", "gain-soft", "loss", "loss-soft", "loss-ink", "warning",
         "warning-ink", "warning-soft", "error", "error-soft", "scrim", "chart-main", "chart-compare",
-        "chart-1", "chart-2", "chart-3", "chart-4", "chart-5", "chart-6", "brand",
+        "chart-1", "chart-2", "chart-3", "chart-4", "chart-5", "chart-6", "chart-7", "chart-8", "chart-9", "chart-10", "brand",
         "brand-ink", "brand-ink-muted", "brand-ink-subtle", "brand-line", "brand-icon", "seal", "seal-ring",
         "seal-ink",
       ],
@@ -27,20 +27,4 @@ const merge = extendTailwindMerge({
 /** Joins class names, skipping empty ones; when two set the same property, the later one wins. */
 export function cx(...parts: Array<string | string[] | false | null | undefined>): string {
   return merge(parts.flat().filter(Boolean).join(" "));
-}
-
-/**
- * Base UI passes `className` either as a string or as a function of the component's state.
- * This keeps the component's own classes and appends the caller's in both cases.
- */
-export function mergeClassName<State>(
-  base: string | ((state: State) => string),
-  extra: string | ((state: State) => string) | undefined,
-): string | ((state: State) => string) {
-  if (!extra && typeof base === "string") return base;
-  return (state: State) =>
-    cx(
-      typeof base === "function" ? base(state) : base,
-      typeof extra === "function" ? extra(state) : extra,
-    );
 }

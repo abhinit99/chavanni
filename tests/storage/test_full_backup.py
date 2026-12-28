@@ -12,10 +12,12 @@ from fastapi.testclient import TestClient
 
 from chavanni.cli.main import main as cli_main
 from chavanni.core.config import Config
+from chavanni.core.db import full_backup as fb
 from chavanni.core.db.connect import connect_rw, write_tx
 from chavanni.core.db.full_backup import (
     FULL_BACKUP_MAGIC,
     MIN_PASSPHRASE_LENGTH,
+    SCRYPT_N,
     PassphraseError,
     create_full_backup_bytes,
     create_full_backup_file,
@@ -31,6 +33,15 @@ from chavanni.web.auth import create_session, session_cookie_name
 from tests.support.permissions import assert_private
 
 PASS = "a long test passphrase 33"
+
+
+@pytest.fixture(autouse=True)
+def _fast_scrypt_for_non_kdf_tests(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep production SCRYPT_N for the end-to-end backup/restore test; speed up edge-case tests."""
+    if request.node.name != "test_full_backup_contains_no_plaintext_and_restores_everything_on_empty_folder":
+        monkeypatch.setattr(fb, "SCRYPT_N", 2**10)
 
 
 def _cfg(tmp_path: Path, name: str) -> Config:
@@ -80,6 +91,7 @@ def _made_backup(tmp_path: Path) -> tuple[Config, Path]:
 def test_full_backup_contains_no_plaintext_and_restores_everything_on_empty_folder(
     tmp_path: Path,
 ) -> None:
+    assert fb.SCRYPT_N == SCRYPT_N == 2**15
     cfg, backup = _made_backup(tmp_path)
     assert is_encrypted_full_backup_file(backup)
     assert backup.read_bytes().startswith(FULL_BACKUP_MAGIC)
@@ -265,6 +277,19 @@ def test_cli_encrypted_backup_and_restore_new_machine_and_overwrite_flag(
     assert "Wrote encrypted full backup" in out and PASS not in out
     assert is_encrypted_full_backup_file(dest)
     assert not any("passphrase" in arg.lower() for arg in sys.argv)
+
+    # --overwrite replaces an earlier backup and nothing else, and says so before the passphrase.
+    monkeypatch.setattr(sys, "stdin", io.StringIO(PASS + "\n"))
+    cli_main(["backup-encrypted", str(dest), "--overwrite"])
+    notes = tmp_path / "notes.txt"
+    notes.write_text("mine")
+    monkeypatch.setattr(sys, "stdin", None)
+    for precious in (cfg.db_path, cfg.config_dir / "master.key", cfg.locks_dir / "database.lock", notes):
+        before = precious.read_bytes()
+        with pytest.raises(SystemExit):
+            cli_main(["backup-encrypted", str(precious), "--overwrite"])
+        assert "was not replaced" in capsys.readouterr().err
+        assert precious.read_bytes() == before
 
 
 def test_web_full_backup_endpoint_needs_full_session_and_short_passphrase_is_clean(

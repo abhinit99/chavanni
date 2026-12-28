@@ -38,8 +38,7 @@ from chavanni.core.nps import NPS_TAX_NOTE
 from chavanni.core.seed_demo import seed_demo_data
 from chavanni.core.settings import set_app_settings
 from chavanni.mcp.server import create_mcp_server
-from chavanni.web.app import create_app
-from chavanni.web.auth import create_session, session_cookie_name
+from tests.support.app import client_with_own_connection as _client
 
 PAN = "ABCDE1234F"
 OTHER_PAN = "FGHIJ5678K"
@@ -60,17 +59,6 @@ def _cfg(tmp_path: Path, name: str = "a") -> Config:
     cfg.ensure_dirs()
     migrate(cfg.db_path)
     return cfg
-
-
-def _client(cfg: Config) -> TestClient:
-    conn = connect_rw(cfg.db_path)
-    try:
-        sess = create_session(conn, scope="full")
-    finally:
-        conn.close()
-    client = TestClient(create_app(cfg), base_url="https://localhost")
-    client.cookies.set(session_cookie_name(cfg), sess.session_id)
-    return client
 
 
 def _meta_pan_id(client: TestClient, pan: str = PAN) -> str:
@@ -301,9 +289,9 @@ def test_tier_i_and_tier_ii_accounts_contributions_valuation_allocation_and_priv
         headers=ORIGIN,
     )
     assert err.status_code == 400 and "12345" not in err.text
-    mcp_holdings = _mcp(cfg, "get_holdings")
+    mcp_holdings = _mcp(cfg, "get_holdings")["rows"]
     mcp_pans = _mcp(cfg, "list_pans")
-    mcp_events = _mcp(cfg, "list_events")
+    mcp_events = _mcp(cfg, "list_events")["rows"]
     for payload in (mcp_holdings, mcp_pans, mcp_events):
         assert PRAN not in json.dumps(payload)
     assert any(h.get("nps_details", {}).get("locked") for h in mcp_holdings if h["kind"] == "nps")
@@ -322,7 +310,7 @@ def test_nps_lots_show_tax_not_supported_not_a_term(tmp_path: Path) -> None:
     assert nps_lot["term_status"] is None
     assert nps_lot["rule_note"] == NPS_TAX_NOTE
     assert "******0041" in nps_lot["account_label"]
-    mcp_lots = _mcp(cfg, "get_lots")
+    mcp_lots = _mcp(cfg, "get_lots")["rows"]
     assert any(row["kind"] == "nps" and row["rule_note"] == NPS_TAX_NOTE for row in mcp_lots)
 
 
@@ -535,9 +523,34 @@ def test_nps_withdrawal_and_tier_ii_sale_show_not_supported_never_a_figure(tmp_p
         headers=ORIGIN,
     )
     assert sale.status_code == 200, sale.text
+    charged = client.post(
+        "/api/manual-events",
+        json={
+            "pan": PAN,
+            "pran": PRAN,
+            "nps_tier": "II",
+            "kind": "nps",
+            "scheme_code": "SM002003",
+            "pension_fund_manager": "SBI Pension Funds",
+            "asset_class": "E",
+            "name": "NPS Tier II Scheme E",
+            "event_type": "WITHDRAWAL",
+            "trade_date": "2026-06-10",
+            "quantity": "10",
+            "price": "25",
+            "amount": "250",
+            "fees": "2",
+        },
+        headers=ORIGIN,
+    )
+    assert charged.status_code == 200, charged.text
     gains = client.get(f"/api/gains?fy=2026-27&pan_id={pid}").json()
     assert gains["rows"] == []
     assert gains["excluded_sales_count"] == 0
+    fees_by_day = {
+        r["sell_date"]: r["transfer_expenses"] for r in gains["incomplete_rows"] if r["kind"] == "nps"
+    }
+    assert fees_by_day == {"2026-05-10": None, "2026-06-10": "2.00"}
     row = next(r for r in gains["incomplete_rows"] if r["kind"] == "nps")
     assert row["status"] == "nps_tax_unsupported"
     assert row["unsupported"] is True
@@ -825,6 +838,23 @@ def test_nps_feed_parser_and_sync_are_strict_and_update_only_held_schemes(tmp_pa
     finally:
         conn.close()
 
+    # A file that also lists a scheme's NAV for an earlier day: each is saved under its own date.
+    two_days = [
+        "12/18/2026,PFM001,SBI PENSION FUNDS PRIVATE LIMITED,SM001003,SBI PENSION FUND SCHEME E - TIER I POP,60.5",
+        "12/17/2026,PFM001,SBI PENSION FUNDS PRIVATE LIMITED,SM001003,SBI PENSION FUND SCHEME E - TIER I POP,59.0291",
+    ]
+    conn = connect_rw(cfg.db_path)
+    try:
+        conn.execute("DELETE FROM prices")
+        two_day_zip = _nps_zip(two_days, name="NAV_File_18122026.out")
+        res = sync_nps_nav(conn, raw_zip=two_day_zip, today=date(2026, 12, 18))
+        assert res["prices_upserted"] == 2
+        assert res["data_date"] == "2026-12-18"
+        stored = conn.execute("SELECT as_of, price FROM prices ORDER BY as_of").fetchall()
+        assert [tuple(r) for r in stored] == [("2026-12-17", "59.0291"), ("2026-12-18", "60.5")]
+    finally:
+        conn.close()
+
     # Plain GET with a generic User-Agent; 404 for the latest unpublished day falls back to the prior weekday.
     seen: list[tuple[str, str]] = []
 
@@ -942,3 +972,69 @@ def test_seed_demo_includes_tier_i_and_tier_ii_nps(tmp_path: Path) -> None:
     gains = client.get(f"/api/gains?fy=2026-27&pan_id={pid}").json()
     assert all(r["kind"] != "nps" for r in gains["rows"])
     assert all(r["kind"] != "nps" for r in gains["incomplete_rows"])
+
+
+def test_sync_nps_nav_uses_safe_egress_and_rejects_tiny_200_and_redirects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import chavanni.core.feeds.nps as nps_feed
+    from chavanni.core.egress import SafeEgressRedirectError, SafeHttpResponse
+
+    cfg = _cfg(tmp_path)
+    client = _client(cfg)
+    assert _contribute(client, scheme_code="SM001003", qty="10", price="50", amount="500").status_code == 200
+    good_rows = [
+        "12/17/2026,PFM001,SBI PENSION FUNDS PRIVATE LIMITED,SM001003,SBI PENSION FUND SCHEME E - TIER I POP,59.0291",
+    ]
+    good_archive = _nps_zip(good_rows, name="NAV_File_17122026.out")
+
+    conn = connect_rw(cfg.db_path)
+    try:
+        set_app_settings(conn, {"nps_nav_feed_enabled": "true"})
+
+        # 1. Production path (http=None) goes through safe_request with GET-only NPS policy.
+        calls: list[tuple[str, str, object]] = []
+
+        def fake_safe_request(method: str, url: str, *, headers=None, content=None, policy=None, ssl_context=None):
+            calls.append((method, url, policy))
+            if "17122026" in url:
+                return SafeHttpResponse(status_code=200, headers={}, body=good_archive)
+            return SafeHttpResponse(status_code=404, headers={}, body=b"")
+
+        monkeypatch.setattr(nps_feed, "safe_request", fake_safe_request)
+        res = sync_nps_nav(conn, today=date(2026, 12, 18))
+        assert res["prices_upserted"] == 1
+        assert len(calls) == 2
+        assert all(m == "GET" for m, _u, _p in calls)
+        assert all(p == nps_feed.NPS_EGRESS_POLICY for _m, _u, p in calls)
+
+        # 2. HTTP 200 tiny HTML error page or empty body must fail immediately, not walk back days.
+        for bad_body in (b"<html>Not Found</html>", b""):
+            bad_calls: list[str] = []
+
+            def bad_safe_request(
+                _method: str,
+                url: str,
+                *,
+                _calls: list[str] = bad_calls,
+                _body: bytes = bad_body,
+                **_kw,
+            ):
+                _calls.append(url)
+                return SafeHttpResponse(status_code=200, headers={}, body=_body)
+
+            monkeypatch.setattr(nps_feed, "safe_request", bad_safe_request)
+            with pytest.raises(ValueError, match="ZIP"):
+                sync_nps_nav(conn, today=date(2026, 12, 18))
+            assert len(bad_calls) == 1
+
+        # 3. Redirects refused by safe_request raise a Protean-specific RuntimeError (no "webhook" wording).
+        def redirect_safe_request(_method: str, _url: str, **_kw):
+            raise SafeEgressRedirectError(302)
+
+        monkeypatch.setattr(nps_feed, "safe_request", redirect_safe_request)
+        with pytest.raises(RuntimeError, match="redirect") as excinfo:
+            sync_nps_nav(conn, today=date(2026, 12, 18))
+        assert "webhook" not in str(excinfo.value).lower()
+    finally:
+        conn.close()

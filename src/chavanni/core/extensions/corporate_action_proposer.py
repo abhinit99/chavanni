@@ -10,22 +10,24 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import sqlite3
-from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from typing import Any
 
-from chavanni.core.change_sets import all_ops_already_recorded
-from chavanni.core.clock import today_ist
-from chavanni.core.feeds.ca_ratios import match_price_ratio
+from chavanni.core.alerts import close_review_item_alert
+from chavanni.core.change_sets import all_ops_already_recorded, change_set_dedup_key
+from chavanni.core.clock import now_utc, today_ist
+from chavanni.core.db.connect import write_tx
+from chavanni.core.feeds.ca_ratios import match_price_ratio, parse_nse_purpose
+from chavanni.core.feeds.corporate_actions_nse import ticker_is_another_companys
 from chavanni.core.feeds.corporate_actions_sync import BUILTIN_CA_PROPOSER_ENABLED_KEY
 from chavanni.core.ledger.engine import load_ledger, replay_checkpoints
 from chavanni.core.ledger.isin_history import (
     canonical_instrument_id,
     clean_isin,
+    resolve_isin_id,
     resolve_isin_row,
     valid_isin_format,
 )
@@ -34,16 +36,6 @@ from chavanni.core.review_queue import enqueue_change_set
 
 PRODUCER = "builtin:corporate_actions"
 PRODUCER_LABEL = "Built-in corporate-action proposer"
-
-# Strict official NSE purpose parsers (zero silent guessing).
-_BONUS_RATIO_RE = re.compile(r"\bBONUS\s+(\d+)\s*:\s*(\d+)\b", re.IGNORECASE)
-_FV_SPLIT_RE = re.compile(
-    r"\b(?:FV\s*SPLT|FVSPLT|FACE\s+VALUE\s+SPLIT(?:\s*\(SUB-?DIVISION\))?|SUB[-\s]?DIVISION|"
-    r"CONSOLIDATION)\b"
-    r".*?\b(?:FRM|FROM)\s*(?:RS\.?|RE\.?|INR)?\s*(\d+(?:\.\d+)?)\s*/?-?"
-    r"(?:\s*(?:PER\s+SHARE|EACH))?\s*TO\s*(?:RS\.?|RE\.?|INR)?\s*(\d+(?:\.\d+)?)\b",
-    re.IGNORECASE,
-)
 
 _NOTICE_KIND_MAP: dict[str, str] = {
     "demerger": "DEMERGER",
@@ -54,61 +46,112 @@ _NOTICE_KIND_MAP: dict[str, str] = {
 }
 
 
-@dataclass(frozen=True, slots=True)
-class ParsedNsePurpose:
-    split_ratio: tuple[str, str] | None = None
-    bonus_ratio: tuple[str, str] | None = None
-    unparseable: bool = False
+def _only_record_date(row: sqlite3.Row) -> bool:
+    """NSE gave no ex-date, and the row's `ex_date` is its record date."""
+    return bool(json.loads(str(row["detail_json"] or "{}")).get("ex_date_from_record_date"))
 
 
-def _reduce_ratio(num_val: Decimal, den_val: Decimal) -> tuple[str, str] | None:
-    if num_val <= ZERO or den_val <= ZERO or num_val == den_val:
-        return None
-    f = Fraction(num_val) / Fraction(den_val)
-    if f <= 0:
-        return None
-    return str(f.numerator), str(f.denominator)
+def _drop_replaced_notices(
+    conn: sqlite3.Connection, row: sqlite3.Row, *, isin: str, instrument_id: int, dates: set[str]
+) -> None:
+    """Resolve pending notices about `row` from before its kind or its ex-date was known."""
+    kinds = {"UNPARSEABLE", _NOTICE_KIND_MAP.get(str(row["event_category"]), "UNPARSEABLE")}
+    keys = [
+        change_set_dedup_key(
+            conn,
+            [
+                {
+                    "op": "corporate_action_notice",
+                    "notice_kind": kind,
+                    "isin": isin,
+                    "instrument_id": instrument_id,
+                    "ex_date": day,
+                    "purpose_text": str(row["raw_purpose"]),
+                }
+            ],
+        )
+        for kind in sorted(kinds)
+        for day in sorted(dates)
+    ]
+    if not keys:
+        return
+    with write_tx(conn):
+        for item in conn.execute(
+            f"""
+            SELECT id FROM review_items
+            WHERE state = 'pending' AND producer = ? AND dedup_key IN ({",".join("?" * len(keys))})
+            """,
+            (PRODUCER, *keys),
+        ).fetchall():
+            _mark_replaced(conn, int(item["id"]))
 
 
-def parse_nse_purpose(purpose: str, *, event_category: str) -> ParsedNsePurpose:
-    """Strictly parse official NSE `bc` split/bonus ratios. Anything ambiguous -> unparseable."""
-    text = " ".join((purpose or "").split())
-    split_ratio: tuple[str, str] | None = None
-    bonus_ratio: tuple[str, str] | None = None
+def _mark_replaced(conn: sqlite3.Connection, item_id: int) -> None:
+    now = now_utc().isoformat()
+    conn.execute(
+        """
+        UPDATE review_items
+        SET state = 'rejected', error = 'Replaced by a newer item', updated_at = ?, resolved_at = ?
+        WHERE id = ?
+        """,
+        (now, now, item_id),
+    )
+    close_review_item_alert(conn, item_id)
 
-    bm = _BONUS_RATIO_RE.search(text)
-    if bm:
-        try:
-            b_num = Decimal(bm.group(1))
-            b_den = Decimal(bm.group(2))
-            if b_num > ZERO and b_den > ZERO:
-                f = Fraction(b_num) / Fraction(b_den)
-                bonus_ratio = (str(f.numerator), str(f.denominator))
-        except (InvalidOperation, ZeroDivisionError):
-            bonus_ratio = None
 
-    sm = _FV_SPLIT_RE.search(text)
-    if sm:
-        try:
-            old_fv = Decimal(sm.group(1))
-            new_fv = Decimal(sm.group(2))
-            split_ratio = _reduce_ratio(old_fv, new_fv)
-        except (InvalidOperation, ZeroDivisionError):
-            split_ratio = None
+def _replace_proposals_without_isin_change(
+    conn: sqlite3.Connection, ops: list[dict[str, Any]], *, instrument_id: int
+) -> None:
+    """Resolve pending proposals with the same split or bonus as `ops` but not its ISIN change."""
 
-    if event_category == "split_and_bonus":
-        if split_ratio is None or bonus_ratio is None:
-            return ParsedNsePurpose(split_ratio=split_ratio, bonus_ratio=bonus_ratio, unparseable=True)
-        return ParsedNsePurpose(split_ratio=split_ratio, bonus_ratio=bonus_ratio, unparseable=False)
-    if event_category == "split":
-        if split_ratio is None:
-            return ParsedNsePurpose(unparseable=True)
-        return ParsedNsePurpose(split_ratio=split_ratio, unparseable=False)
-    if event_category == "bonus":
-        if bonus_ratio is None:
-            return ParsedNsePurpose(unparseable=True)
-        return ParsedNsePurpose(bonus_ratio=bonus_ratio, unparseable=False)
-    return ParsedNsePurpose(unparseable=True)
+    def actions(some_ops: list[dict[str, Any]]) -> list[tuple[str, str, Fraction]]:
+        return sorted(
+            (
+                str(op.get("action_kind")),
+                str(op.get("ex_date")),
+                Fraction(str(op.get("ratio_num", "1"))) / Fraction(str(op.get("ratio_den", "1"))),
+            )
+            for op in some_ops
+        )
+
+    wanted = actions([op for op in ops if op["action_kind"] != "ISIN_CHANGE"])
+    if not wanted or len(wanted) == len(ops):
+        return
+    with write_tx(conn):
+        # The complete proposal isn't waiting if it was rejected before.
+        if conn.execute(
+            "SELECT 1 FROM review_items WHERE state = 'pending' AND dedup_key = ?",
+            (change_set_dedup_key(conn, ops),),
+        ).fetchone() is None:
+            return
+        for item in conn.execute(
+            "SELECT id, payload_json FROM review_items WHERE kind = 'change_set' AND state = 'pending'"
+        ).fetchall():
+            options = json.loads(item["payload_json"]).get("options") or []
+            if len(options) != 1:
+                continue
+            item_ops = options[0]["operations"]
+            if any(op.get("op") != "corporate_action" for op in item_ops) or actions(item_ops) != wanted:
+                continue
+            if any(_op_instrument_id(conn, op) != instrument_id for op in item_ops):
+                continue
+            _mark_replaced(conn, int(item["id"]))
+
+
+def _op_instrument_id(conn: sqlite3.Connection, op: dict[str, Any]) -> int | None:
+    if op.get("instrument_id") is not None:
+        return canonical_instrument_id(conn, int(op["instrument_id"]))
+    return resolve_isin_id(conn, op.get("isin"))
+
+
+def _notice_name(notice_kind: str, row: sqlite3.Row) -> str:
+    known = {
+        "split": "Split or consolidation",
+        "bonus": "Bonus",
+        "split_and_bonus": "Split and bonus",
+        "other_unparsed": "Corporate action",
+    }
+    return known.get(str(row["event_category"])) or notice_kind.replace("_", " ").title()
 
 
 def _retry_key(prefix: str, payload: Any) -> str:
@@ -134,6 +177,7 @@ def _price_ratio_on_ex_date(
         SELECT price, prev_close FROM prices
         WHERE instrument_id IN ({ph}) AND as_of = ?
           AND prev_close IS NOT NULL
+          AND upper(trim(coalesce(currency, 'INR'))) = 'INR'
         ORDER BY CASE source WHEN 'nse_bhavcopy' THEN 1 WHEN 'bse_bhavcopy' THEN 2 ELSE 3 END ASC
         LIMIT 1
         """,
@@ -187,7 +231,12 @@ def _resolve_feed_row_instrument(
     inst_row: sqlite3.Row | None = None
     if raw_isin and valid_isin_format(raw_isin):
         inst_row = resolve_isin_row(conn, raw_isin)
+        if inst_row is None:
+            # Not a share in this ledger. One with the same ticker can be another company's.
+            return None
     if inst_row is None and row["symbol"]:
+        from chavanni.core.tax.fund_class import indian_listed_answer, is_indian_isin
+
         sym = str(row["symbol"]).strip().upper()
         matches = conn.execute(
             """
@@ -197,7 +246,17 @@ def _resolve_feed_row_instrument(
             """,
             (sym,),
         ).fetchall()
-        canon_ids = {canonical_instrument_id(conn, int(m["id"])) for m in matches}
+        canon_ids: set[int] = set()
+        for m in matches:
+            if not is_indian_isin(m["isin"]) or ticker_is_another_companys(conn, sym, m["isin"]):
+                continue
+            try:
+                meta = json.loads(m["metadata"] or "{}")
+            except (TypeError, ValueError):
+                meta = {}
+            if indian_listed_answer(meta if isinstance(meta, dict) else {}) is False:
+                continue
+            canon_ids.add(canonical_instrument_id(conn, int(m["id"])))
         if len(canon_ids) == 1:
             cid = next(iter(canon_ids))
             inst_row = conn.execute("SELECT * FROM instruments WHERE id = ?", (cid,)).fetchone()
@@ -382,6 +441,9 @@ def run_corporate_action_proposer(
 
         for r in nse_rows:
             cat = str(r["event_category"])
+            if _only_record_date(r):
+                nse_notice_rows.append((_NOTICE_KIND_MAP.get(cat, "UNPARSEABLE"), r))
+                continue
             if cat in ("split", "bonus", "split_and_bonus"):
                 parsed = parse_nse_purpose(str(r["raw_purpose"]), event_category=cat)
                 if parsed.unparseable:
@@ -449,6 +511,14 @@ def run_corporate_action_proposer(
         nse_covered_split_or_bonus = nse_split is not None or nse_bonus is not None
         nse_covered_isin_change = nse_new_isin is not None
 
+        for r in nse_exec_rows:
+            _drop_replaced_notices(
+                conn,
+                r,
+                isin=canon_isin,
+                instrument_id=canon_id,
+                dates={ex_iso, str(r["record_date"] or ex_iso)},
+            )
         if nse_ops:
             # Handle partially recorded compounds: submit only the missing compatible actions.
             remaining_ops = [op for op in nse_ops if not all_ops_already_recorded(conn, [op])]
@@ -497,13 +567,29 @@ def run_corporate_action_proposer(
                         },
                     )
                 )
+                _replace_proposals_without_isin_change(conn, remaining_ops, instrument_id=canon_id)
 
         # Enqueue standalone "Needs details" notices for NSE demerger/merger/rights/unparseable.
         for nkind, r in nse_notice_rows:
             purpose_text = str(r["raw_purpose"])
+            only_record_date = _only_record_date(r)
+            if not only_record_date and r["record_date"]:
+                _drop_replaced_notices(
+                    conn,
+                    r,
+                    isin=canon_isin,
+                    instrument_id=canon_id,
+                    dates={str(r["record_date"])} - {ex_iso},
+                )
+            if only_record_date:
+                announced = f"(record date {ex_iso}) without an ex-date"
+                enter = "the ex-date and the exact terms"
+            else:
+                announced = f"(ex-date {ex_iso})"
+                enter = "the exact terms"
             guidance = (
-                f"NSE announced '{purpose_text}' (ex-date {ex_iso}). "
-                "Open this holding to enter the exact terms from the official circular, "
+                f"NSE announced '{purpose_text}' {announced}. "
+                f"Open this holding to enter {enter} from the official circular, "
                 "or ask an AI agent connected via MCP to propose the full details."
             )
             notice_op: dict[str, Any] = {
@@ -517,6 +603,12 @@ def run_corporate_action_proposer(
             }
             if r["record_date"]:
                 notice_op["record_date"] = str(r["record_date"])
+            if nkind != "UNPARSEABLE" and conn.execute(
+                "SELECT 1 FROM review_items WHERE dedup_key = ?",
+                (change_set_dedup_key(conn, [{**notice_op, "notice_kind": "UNPARSEABLE"}]),),
+            ).fetchone():
+                # The same announcement is in the Inbox from before Chavanni knew its kind.
+                continue
             notice_ev = [_row_evidence(r)]
             _record_notice(
                 enqueue_change_set(
@@ -529,7 +621,10 @@ def run_corporate_action_proposer(
                         f"builtin:ca:notice:{canon_isin}:{ex_iso}:{nkind}",
                         {"op": notice_op, "evidence": notice_ev},
                     ),
-                    title=f"{inst_name}: {nkind.replace('_', ' ').title()} needs details ({ex_iso})",
+                    title=(
+                        f"{inst_name}: {_notice_name(nkind, r)} needs details "
+                        f"({'record date ' if only_record_date else ''}{ex_iso})"
+                    ),
                     proposal_meta={
                         "inferred_from_prices": False,
                         "warnings": [],

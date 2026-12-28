@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import logging
 import sqlite3
 import tempfile
 from collections import defaultdict
@@ -19,6 +20,8 @@ from chavanni.core.db.connect import write_tx
 from chavanni.core.feeds.lookups import per_holding_lookups_enabled
 from chavanni.core.ledger.isin_history import isin_map
 from chavanni.core.ledger.scope import instruments_that_matter
+
+log = logging.getLogger(__name__)
 
 HISTORICAL_MF_RELEASE_API = (
     "https://api.github.com/repos/captn3m0/historical-mf-data/releases/latest"
@@ -93,6 +96,29 @@ def _extract_amfi_code(info: object) -> str | None:
     return None
 
 
+def parse_mfapi_nav_rows(payload: dict) -> list[tuple[str, Decimal]]:
+    """Parse mfapi.in JSON payload into valid positive ``(iso_date, nav_decimal)`` pairs."""
+    raw_data = payload.get("data")
+    if not isinstance(raw_data, list) or not raw_data:
+        return []
+    out: list[tuple[str, Decimal]] = []
+    for entry in raw_data:
+        if not isinstance(entry, dict):
+            continue
+        d_raw = str(entry.get("date") or "").strip()
+        nav_raw = str(entry.get("nav") or "").strip()
+        if not d_raw or not nav_raw:
+            continue
+        try:
+            d_iso = datetime.strptime(d_raw, "%d-%m-%Y").date().isoformat()
+            nav_val = Decimal(nav_raw)
+        except (ValueError, InvalidOperation):
+            continue
+        if nav_val.is_finite() and nav_val > Decimal("0"):
+            out.append((d_iso, nav_val))
+    return out
+
+
 def _sync_from_mfapi(
     conn: sqlite3.Connection,
     client: httpx.Client,
@@ -113,26 +139,13 @@ def _sync_from_mfapi(
                 if resp.status_code == 429 or 500 <= resp.status_code < 600:
                     errored_ids.append(inst_id)
                 continue
-            raw_data = resp.json().get("data")
-            if not isinstance(raw_data, list) or not raw_data:
+            parsed_navs = parse_mfapi_nav_rows(resp.json())
+            if not parsed_navs:
                 remaining[code] = inst_id
                 continue
             batch: list[tuple[int, str, str]] = []
-            for entry in raw_data:
-                if not isinstance(entry, dict):
-                    continue
-                d_raw = str(entry.get("date") or "").strip()
-                nav_raw = str(entry.get("nav") or "").strip()
-                if not d_raw or not nav_raw:
-                    continue
-                try:
-                    d_iso = datetime.strptime(d_raw, "%d-%m-%Y").date().isoformat()
-                    nav_val = Decimal(nav_raw)
-                except (ValueError, InvalidOperation):
-                    continue
+            for d_iso, nav_val in parsed_navs:
                 if scheme_cutoff and d_iso < scheme_cutoff:
-                    continue
-                if not nav_val.is_finite() or nav_val <= Decimal("0"):
                     continue
                 if (inst_id, d_iso) in existing_amfi_dates:
                     continue
@@ -150,7 +163,8 @@ def _sync_from_mfapi(
                     batch,
                 )
             upserted += len(batch)
-        except Exception:
+        except Exception as exc:
+            log.warning("Older NAVs of instrument #%s failed: %s", inst_id, type(exc).__name__)
             remaining[code] = inst_id
             errored_ids.append(inst_id)
 
@@ -228,14 +242,14 @@ def sync_historical_mf_navs(
                 for iid, isin_val in missing_amfi:
                     try:
                         info = isin_db.direct_isin_lookup(isin_val)
-                    except Exception:
+                    except Exception:  # a fund the bundled list cannot look up stays without a code
                         info = None
                     code = _extract_amfi_code(info)
                     if code:
                         amfi_to_id[code] = iid
                         resolved_updates.append((code, iid))
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("AMFI codes could not be looked up offline: %s", type(exc).__name__)
         if resolved_updates:
             with write_tx(conn):
                 for code, iid in resolved_updates:

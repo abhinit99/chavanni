@@ -137,9 +137,9 @@ def fmv_2018_value_allowed(ledger, instrument_id: int) -> tuple[bool, str | None
     inst = ledger.instruments.get(instrument_id)
     if inst is None:
         return False, "Instrument not found."
-    from chavanni.core.tax.fund_class import requires_manual_tax
+    from chavanni.core.tax.fund_class import instrument_requires_manual_tax
 
-    if requires_manual_tax(inst.kind, inst.isin):
+    if instrument_requires_manual_tax(inst):
         return False, (
             "The 31-Jan-2018 value applies only to listed shares, equity ETFs/funds and "
             "REIT/InvIT units; the app has no checked tax rule for this bond or custom asset."
@@ -211,8 +211,6 @@ def fmv_2018_source_label(source: str | None) -> str | None:
         return None
     if source in _SOURCE_LABELS:
         return _SOURCE_LABELS[source]
-    if source.endswith("_seed"):
-        return "Recorded 31 Jan 2018 value"
     return "Recorded 31 Jan 2018 value"
 
 

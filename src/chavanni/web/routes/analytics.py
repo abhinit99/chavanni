@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from datetime import date
 
 from fastapi import (
@@ -18,7 +17,6 @@ from chavanni.web.auth import (
     require_full_session,
 )
 from chavanni.web.presenters import (
-    _pan_id_for,
     _scope_pan,
     _staleness_limits,
 )
@@ -31,9 +29,6 @@ from chavanni.web.routes.common import (
 from chavanni.web.schemas import (
     LookThroughResponse,
 )
-
-log = logging.getLogger(__name__)
-
 
 router = APIRouter()
 
@@ -93,7 +88,7 @@ def get_look_through(
             replay=rep,
         )
         return LookThroughResponse(
-            **lookthrough_payload(lt, pan_id=_pan_id_for(ledger, pan or None))
+            **lookthrough_payload(lt)
         )
 
     return ledger_cache.derived(ledger, key, build, key_check=key_check)

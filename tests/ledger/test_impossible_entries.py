@@ -5,12 +5,10 @@ All PANs, names, accounts and statements here are made up.
 
 from __future__ import annotations
 
-import asyncio
 import sqlite3
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -25,9 +23,9 @@ from chavanni.core.ingest.parsers.chavanni_csv import parse_chavanni_csv
 from chavanni.core.ingest.pipeline import commit_import, preview_import
 from chavanni.core.ledger.engine import compute_holdings, load_ledger
 from chavanni.core.pans import pan_ids
-from chavanni.mcp.server import create_mcp_server
 from chavanni.web.app import create_app
 from chavanni.web.auth import create_session, session_cookie_name
+from tests.support.app import mcp_call as _mcp
 
 PAN = "QQQQQ1111Q"  # allow-listed made-up sample PAN
 FY = "2026-27"
@@ -102,13 +100,6 @@ def _pid(conn: sqlite3.Connection) -> str:
 
 def _event_rows(conn: sqlite3.Connection) -> int:
     return int(conn.execute("SELECT COUNT(*) FROM ledger_events").fetchone()[0])
-
-
-def _mcp(cfg: Config, tool: str, args: dict[str, Any]) -> Any:
-    res = asyncio.run(create_mcp_server(cfg).call_tool(tool, args))
-    sc = getattr(res, "structured_content", None)
-    assert isinstance(sc, dict)
-    return sc.get("result", sc)
 
 
 # --------------------------------------------------------------------------------------
@@ -482,7 +473,7 @@ def test_holding_shows_unmatched_sale_units_and_cause(env) -> None:
     det = client.get(f"/api/holdings/{inst_id}?pan_id={_pid(conn)}").json()
     assert det["holding"]["unmatched_sales"] == h["unmatched_sales"]
 
-    mcp_h = _mcp(cfg, "get_holdings", {"pan": PAN})
+    mcp_h = _mcp(cfg, "get_holdings", {"pan": PAN})["rows"]
     m = next(x for x in mcp_h if x["isin"] == "INE009A01021")
     assert len(m["unmatched_sales"]) == 1
     assert Decimal(m["unmatched_sales"][0]["units"]) == Decimal("5")
@@ -547,7 +538,7 @@ def test_sold_out_holding_with_unmatched_sale_is_separate_and_detail_stays_open(
     assert any(ev["event_type"] == "SELL" for ev in det.json()["events"])
     assert any(ev["event_type"] == "BUY" for ev in det.json()["events"])
 
-    mcp_h = _mcp(cfg, "get_holdings", {"pan": PAN})
+    mcp_h = _mcp(cfg, "get_holdings", {"pan": PAN})["rows"]
     assert all(x["isin"] != "INE009A01021" for x in mcp_h)
     mcp_sales = _mcp(cfg, "get_unmatched_sales", {"pan": PAN})
     (msale,) = mcp_sales
@@ -571,7 +562,7 @@ def test_sell_only_csv_import_holding_shows_unmatched_sale(env) -> None:
     assert Decimal(unmatched["units"]) == Decimal("5")
     assert unmatched["still_held"] is False
     assert client.get(f"/api/holdings/{inst_id}?pan_id={_pid(conn)}").status_code == 200
-    mcp_h = _mcp(cfg, "get_holdings", {"pan": PAN})
+    mcp_h = _mcp(cfg, "get_holdings", {"pan": PAN})["rows"]
     assert all(x["isin"] != "INE009A01021" for x in mcp_h)
     mcp_sales = _mcp(cfg, "get_unmatched_sales", {"pan": PAN})
     assert any(x["instrument_id"] == inst_id for x in mcp_sales)
@@ -838,7 +829,7 @@ def test_holding_quality_reasons_include_unmatched_disposal(env) -> None:
     )
     assert "unmatched_disposal" in h["quality_reasons"]
     m = next(
-        x for x in _mcp(cfg, "get_holdings", {"pan": PAN}) if x["isin"] == "INE009A01021"
+        x for x in _mcp(cfg, "get_holdings", {"pan": PAN})["rows"] if x["isin"] == "INE009A01021"
     )
     assert "unmatched_disposal" in m["quality_reasons"]
 
@@ -1446,4 +1437,4 @@ def test_holdings_detail_and_mcp_lots_use_held_units_rule(env) -> None:
     assert detail.status_code == 200, detail.text
     assert detail.json()["lots"] == []
     assert client.get(f"/api/lots?pan_id={pid}").json() == []
-    assert _mcp(cfg, "get_lots", {"pan": PAN}) == []
+    assert _mcp(cfg, "get_lots", {"pan": PAN})["rows"] == []

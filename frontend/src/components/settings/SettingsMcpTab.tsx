@@ -31,7 +31,7 @@ const PRESET_OPTIONS: Array<{
     label: "Submit only",
     permissionsLabel: "submit",
     description:
-      "Can submit statement-v1 payloads to Inbox for your approval. Cannot read your portfolio.",
+      "Can send statements to the Inbox for your approval. Cannot read your portfolio.",
   },
   {
     id: "ai_agent",
@@ -153,7 +153,10 @@ export const SettingsMcpTab: React.FC<{
                 {summary?.mcp_http_url || "/mcp"}
               </span>{" "}
               and REST at{" "}
-              <span className="font-mono-code text-ink">/api/ext</span> using a Bearer
+              <span className="font-mono-code text-ink">
+                {summary?.mcp_http_url.replace(/\/mcp$/, "/api/ext") || "/api/ext"}
+              </span>{" "}
+              using a Bearer
               token. Also available standalone via{" "}
               <span className="font-mono-code">chavanni mcp --http --port 8766</span>, which listens
               on this machine only and serves plain HTTP; put a TLS proxy in front before using it
@@ -334,7 +337,7 @@ export const SettingsMcpTab: React.FC<{
 
           <fieldset className="text-sm" disabled={sampleMode}>
             <legend className="text-ink-muted mb-1">
-              Which PANs can this token read?{" "}
+              Which PANs is this token for?{" "}
               {tokenPanIds.length === 0 ? (
                 <span className="text-ink">All PANs</span>
               ) : (
@@ -360,7 +363,7 @@ export const SettingsMcpTab: React.FC<{
             </div>
             <p className="mt-1 text-ink-muted">
               Leave all unticked to allow every PAN. A limited token cannot see, or ask for, any
-              other PAN in any tool.
+              other PAN. A statement it sends for another PAN is marked in the Inbox.
             </p>
           </fieldset>
         </form>
@@ -411,7 +414,7 @@ export const SettingsMcpTab: React.FC<{
                 : "Never expires."}{" "}
               {createdToken.allowed_pans
                 ? `Limited to ${createdToken.allowed_pans.map((p) => maskPanText(p.label)).join(", ")}.`
-                : "Can read all PANs."}
+                : "For all PANs."}
             </div>
           </div>
         )}

@@ -31,6 +31,7 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import sqlite3
 import stat
 from collections.abc import Sequence
 from pathlib import Path
@@ -108,7 +109,7 @@ def open_private_lock_file(path: Path, mode: str = "a") -> IO[str]:
         if os.name == "nt":
             windows_files.tighten(path)
         else:
-            _tighten_fd(fd)
+            _tighten_fd(fd, path)
     except OSError as exc:
         if os.name == "nt":
             os.close(fd)
@@ -117,11 +118,11 @@ def open_private_lock_file(path: Path, mode: str = "a") -> IO[str]:
     return os.fdopen(fd, mode)
 
 
-def _tighten_fd(fd: int) -> None:
+def _tighten_fd(fd: int, path: Path) -> None:
     st = os.fstat(fd)
     mode = stat.S_IMODE(st.st_mode)
     if mode & _GROUP_OTHER:
-        _require_owner(st)
+        _require_owner(st, path)
         os.fchmod(fd, mode & ~_GROUP_OTHER)
 
 
@@ -140,9 +141,9 @@ def _effective_uid() -> int:
     return os.geteuid()
 
 
-def _require_owner(st: os.stat_result) -> None:
+def _require_owner(st: os.stat_result, path: Path) -> None:
     if st.st_uid != _effective_uid():
-        raise PermissionError(errno.EPERM, "owned by another user")
+        raise PermissionError(errno.EPERM, "owned by another user", str(path))
 
 
 def _tighten(path: Path) -> None:
@@ -156,7 +157,7 @@ def _tighten(path: Path) -> None:
     st = path.stat()
     current = stat.S_IMODE(st.st_mode)
     if current & _GROUP_OTHER:
-        _require_owner(st)
+        _require_owner(st, path)
         os.chmod(path, current & ~_GROUP_OTHER)
 
 
@@ -231,3 +232,84 @@ def harden_owned_paths(
                 if not p.is_symlink():
                     fix(p)
     return warnings
+
+
+def primary_sqlite_code(exc: sqlite3.Error) -> int:
+    return int(getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF
+
+
+def fsync_dir(path: Path) -> None:
+    """Flush a directory entry change (rename/unlink) to disk where the platform allows it."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def file_sha256(path: Path) -> str:
+    """SHA-256 hex digest of a file, streamed in 1 MiB chunks."""
+    import hashlib
+
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+_DISK_FULL = "The disk is full. Free some space, then try again."
+_DAMAGED = (
+    "The database is damaged. Restore a copy from the `backups` folder in your data folder: "
+    "`chavanni restore <file>`."
+)
+_SQLITE_PROBLEMS = {
+    sqlite3.SQLITE_BUSY: "The database is busy: another Chavanni process is writing to it. Try again in a moment.",
+    sqlite3.SQLITE_LOCKED: "The database is busy. Try again in a moment.",
+    sqlite3.SQLITE_FULL: _DISK_FULL,
+    sqlite3.SQLITE_READONLY: "Chavanni can't change the database. Check the permissions of the data folder.",
+    sqlite3.SQLITE_CANTOPEN: "Chavanni can't open the database. Check the permissions of the data folder.",
+    sqlite3.SQLITE_IOERR: "Chavanni can't read or write the database. Check the disk and its free space.",
+    sqlite3.SQLITE_CORRUPT: _DAMAGED,
+    sqlite3.SQLITE_NOTADB: _DAMAGED,
+}
+
+
+DATABASE_BUSY = "Chavanni is busy with another change. Try again in a moment."
+
+
+def is_database_busy(exc: BaseException) -> bool:
+    """Whether another write held the database for too long. Nothing was saved."""
+    return isinstance(exc, sqlite3.Error) and primary_sqlite_code(exc) in (
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+    )
+
+
+def plain_error(exc: BaseException) -> str:
+    """The error for a person, in plain words where the cause is known."""
+    return known_problem(exc) or str(exc)
+
+
+def known_problem(exc: BaseException) -> str | None:
+    """What went wrong, for problems with the disk or the database that the user can act on."""
+    if isinstance(exc, sqlite3.Error):
+        # `run_read_only` explains some problems itself.
+        written = str(exc) if str(exc).startswith("Could not read ") else None
+        return written or _SQLITE_PROBLEMS.get(primary_sqlite_code(exc))
+    if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT):
+        return _DISK_FULL
+    if isinstance(exc, OSError) and exc.filename:
+        path = os.fspath(exc.filename)
+        if not os.path.exists(path):  # it couldn't be made, so the folder is what to look at
+            path = os.path.dirname(path) or path
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            return f"Chavanni has no permission to use {path}. Check who owns it and its permissions."
+        if exc.errno == errno.EROFS:
+            return f"Chavanni can't change {path}: the disk is read-only."
+    return None

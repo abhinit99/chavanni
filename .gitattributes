@@ -1,2 +1,13 @@
+# Parallel branches routinely append bullets under [Unreleased]; keep both sides on local merge/rebase.
+# Note: union merge applies to the whole file, so conflicting edits to the same existing line or
+# heading keep both variants — review `git diff CHANGELOG.md` after merging or rebasing.
+CHANGELOG.md merge=union
+
+# Reference output fixtures include CSVs with CRLF line endings; compare exact bytes across OSes.
+tests/fixtures/reference_output/** -text
+
+# Bundled SBI TT buying rate CSV keeps upstream CRLF bytes so its SHA-256 stays stable across OSes.
+src/chavanni/data/sbi_tt_buy_usd.csv -text
+
 # The exact bytes of this valuation table are verified before use.
 /src/chavanni/data/fmv_2018_01_31.csv text eol=lf

@@ -7,6 +7,7 @@ isolated subprocess with minimal environment variables and strict resource limit
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -16,7 +17,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import ExitStack
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -59,6 +60,7 @@ def _adaptive_rlimit_as_bytes(requested: int) -> int:
     return requested
 
 _WASM_CHILD_LOCK = threading.Lock()
+_MAX_STDERR_BYTES = 2000
 
 
 class WasmSandboxError(RuntimeError):
@@ -92,6 +94,27 @@ class WasmExecutionResult:
     peak_rss_bytes: int
     stdout_bytes: int
     stderr_excerpt: str
+
+
+def _stderr_tail(path: Path) -> str:
+    """The end of what the plugin printed on stderr, where a panic is."""
+    try:
+        with path.open("rb") as fh:
+            fh.seek(max(0, path.stat().st_size - _MAX_STDERR_BYTES))
+            text = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    printable = "".join(c if c in "\n\t" or c.isprintable() else " " for c in text)
+    return redact_text(printable.strip())
+
+
+@contextlib.contextmanager
+def _stderr_on_errors(path: Path) -> Iterator[None]:
+    try:
+        yield
+    except WasmSandboxError as exc:
+        exc.stderr_excerpt = exc.stderr_excerpt or _stderr_tail(path)
+        raise
 
 
 def _check_json_depth(value: Any, *, max_depth: int = MAX_JSON_DEPTH, _depth: int = 0) -> None:
@@ -129,7 +152,7 @@ def _unix_rss_bytes(pid: int) -> int | None:
             text = proc.stdout.strip()
             if text.isdigit():
                 return int(text) * 1024
-        except Exception:
+        except Exception:  # no reading this time; the next check asks again
             return None
     return None
 
@@ -141,7 +164,7 @@ def _kill_process(proc: subprocess.Popen[bytes]) -> None:
         pass
     try:
         proc.wait(timeout=5.0)
-    except Exception:
+    except Exception:  # asked to stop; waiting longer would hold up the caller
         pass
 
 
@@ -176,9 +199,13 @@ def run_wasm_plugin(
             error_kind="input_limit",
         )
 
-    started = time.monotonic()
     with _WASM_CHILD_LOCK:
-        with tempfile.TemporaryDirectory(prefix="chavanni-wasm-") as tmpdir, ExitStack() as stack:
+        started = time.monotonic()  # waiting for another plugin isn't this one's time
+        with (
+            tempfile.TemporaryDirectory(prefix="chavanni-wasm-") as tmpdir,
+            _stderr_on_errors(Path(tmpdir) / "err.log"),
+            contextlib.ExitStack() as stack,
+        ):
             tmp_path = Path(tmpdir)
             try:
                 ensure_private_dir(tmp_path)
@@ -338,7 +365,7 @@ def run_wasm_plugin(
                     parsed_env = json.loads(raw_stdout.decode("utf-8"))
                     if isinstance(parsed_env, dict):
                         envelope = parsed_env
-                except Exception:
+                except Exception:  # reported below as a protocol error
                     envelope = None
 
             if envelope is None:
@@ -361,7 +388,6 @@ def run_wasm_plugin(
             duration_ms = int(envelope.get("duration_ms") or elapsed_ms)
             peak_rss = max(int(envelope.get("peak_rss_bytes") or 0), peak_rss_observed[0])
             stdout_bytes = int(envelope.get("stdout_bytes") or 0)
-            stderr_excerpt = redact_text(str(envelope.get("stderr_excerpt") or ""))[:500]
 
             if not envelope.get("ok"):
                 err_kind = str(envelope.get("error_kind") or "runtime_error")
@@ -373,7 +399,6 @@ def run_wasm_plugin(
                     duration_ms=duration_ms,
                     peak_rss_bytes=peak_rss,
                     stdout_bytes=stdout_bytes,
-                    stderr_excerpt=stderr_excerpt,
                 )
 
             if not out_path.exists():
@@ -433,5 +458,5 @@ def run_wasm_plugin(
                 duration_ms=duration_ms,
                 peak_rss_bytes=peak_rss,
                 stdout_bytes=actual_stdout_bytes,
-                stderr_excerpt=stderr_excerpt,
+                stderr_excerpt=_stderr_tail(err_path),
             )

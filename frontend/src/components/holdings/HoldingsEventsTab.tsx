@@ -6,14 +6,18 @@ import { LedgerTable } from "../common/LedgerTable";
 import { HoldingsEventEditForm } from "./HoldingsEventEditForm";
 import type { HoldingsEventsState } from "../../hooks/useHoldingsEvents";
 import type { EventEditPayload } from "../../lib/eventEdit";
-import { Button, SegmentedControl } from "../ui";
+import { Button, Callout, SegmentedControl, Spinner } from "../ui";
 
 export const HoldingsEventsTab: React.FC<{
   ev: HoldingsEventsState;
+  loaded: number;
+  total: number;
+  loadError: string | null;
+  onRetryLoad: () => void;
   onEditEvent: (eventId: number, payload: EventEditPayload) => Promise<void>;
   onSelectInstrument: (id: number | null) => void;
   onBulkDeleteEvents: (eventIds: number[], confirmShortfall?: boolean) => Promise<void>;
-}> = ({ ev, onEditEvent, onSelectInstrument, onBulkDeleteEvents }) => {
+}> = ({ ev, loaded, total, loadError, onRetryLoad, onEditEvent, onSelectInstrument, onBulkDeleteEvents }) => {
   const {
     evFilter,
     setEvFilter,
@@ -26,9 +30,11 @@ export const HoldingsEventsTab: React.FC<{
     setActionErr,
     setActionMsg,
     setDeleteShortfall,
+    allEvents,
     filteredEvents,
     eventColumns,
     selectedHasSchemeChange,
+    selectedLinkedCoverCount,
     confirmDeleteEvId,
     setConfirmDeleteEvId,
     onDeleteEvent,
@@ -50,6 +56,31 @@ export const HoldingsEventsTab: React.FC<{
   return (
     <div className="space-y-3">
       <HoldingsEventEditForm ev={ev} onEditEvent={onEditEvent} />
+      {loadError ? (
+        <Callout
+          tone="error"
+          title={
+            loaded < total
+              ? `Only the newest ${loaded.toLocaleString("en-IN")} of ${total.toLocaleString("en-IN")} transactions are shown`
+              : "This list may be out of date"
+          }
+          action={
+            <Button size="sm" onClick={onRetryLoad}>
+              Try again
+            </Button>
+          }
+        >
+          {loadError}
+        </Callout>
+      ) : (
+        loaded < total && (
+          <p role="status" className="text-sm text-ink-muted flex items-center gap-2">
+            <Spinner className="size-3 text-accent" />
+            Newest {loaded.toLocaleString("en-IN")} of {total.toLocaleString("en-IN")}{" "}
+            transactions. Loading the rest…
+          </p>
+        )
+      )}
           <LedgerTable
             data={filteredEvents}
             columns={eventColumns}
@@ -59,6 +90,7 @@ export const HoldingsEventsTab: React.FC<{
                 : "No transactions match this filter."
             }
             getRowId={(r) => r.id}
+            rowsAtOnce={500}
             numericColumnIds={["quantity", "price", "amount"]}
             onRowClick={(e) => onSelectInstrument(e.instrument_id)}
             isRowExpanded={(r) => confirmDeleteEvId === r.id}
@@ -67,6 +99,24 @@ export const HoldingsEventsTab: React.FC<{
                 <span className="font-semibold text-ink">
                   {evRow.nps_scheme_change
                     ? "Delete the whole NPS scheme change (all its rows)?"
+                    : evRow.event_type === "RSU_VEST" &&
+                      evRow.rsu_vest_key &&
+                      !allEvents.some(
+                        (other) =>
+                          other.id !== evRow.id &&
+                          other.event_type === "RSU_VEST" &&
+                          other.instrument_id === evRow.instrument_id &&
+                          (other.owner_pan ?? "") === (evRow.owner_pan ?? "") &&
+                          other.rsu_vest_key === evRow.rsu_vest_key
+                      ) &&
+                      allEvents.some(
+                        (other) =>
+                          other.event_type === "SELL" &&
+                          other.instrument_id === evRow.instrument_id &&
+                          (other.owner_pan ?? "") === (evRow.owner_pan ?? "") &&
+                          other.linked_vest_key === evRow.rsu_vest_key
+                      )
+                    ? "Delete this RSU vest and its linked cover sales?"
                     : "Delete this transaction?"}
                 </span>
                 <Button
@@ -143,7 +193,7 @@ export const HoldingsEventsTab: React.FC<{
                       setSelectedEventIds(new Set(filtered.map((r) => r.id)));
                     }}
                   >
-                    Select visible ({filtered.length})
+                    Select all ({filtered.length})
                   </Button>
                 )}
                 {selectedEventIds.size > 0 && (
@@ -159,13 +209,21 @@ export const HoldingsEventsTab: React.FC<{
                     </Button>
                     {!confirmBulkDelete ? (
                       <Button variant="danger-quiet" size="sm" icon={<Trash2 />} onClick={() => setConfirmBulkDelete(true)}>
-                        <span>Delete selected ({selectedEventIds.size})</span>
+                        <span>
+                          Delete selected ({selectedEventIds.size + selectedLinkedCoverCount})
+                        </span>
                       </Button>
                     ) : (
                       <span className="inline-flex flex-wrap items-center gap-1">
                         {selectedHasSchemeChange && (
                           <span className="text-xs font-semibold text-warning">
                             Includes NPS scheme changes: all rows of each change will be deleted.
+                          </span>
+                        )}
+                        {selectedLinkedCoverCount > 0 && (
+                          <span className="text-xs font-semibold text-warning">
+                            Also deletes {selectedLinkedCoverCount} linked cover sale
+                            {selectedLinkedCoverCount === 1 ? "" : "s"}.
                           </span>
                         )}
                         <Button
@@ -184,6 +242,8 @@ export const HoldingsEventsTab: React.FC<{
                               setActionMsg(
                                 selectedHasSchemeChange
                                   ? "Deleted the selected transactions, including every row of each NPS scheme change."
+                                  : selectedLinkedCoverCount > 0
+                                  ? `Deleted ${ids.length} selected transaction(s) and ${selectedLinkedCoverCount} linked cover sale(s).`
                                   : `Deleted ${ids.length} selected transaction(s).`
                               );
                             } catch (err) {

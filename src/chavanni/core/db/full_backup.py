@@ -34,16 +34,17 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
-from chavanni.core.backup_folders import STATEMENT_TEMP_RE, write_second_copy_metadata
+from chavanni.core.backup_folders import STATEMENT_TEMP_RE
 from chavanni.core.config import Config, ConfigError, validate_config_toml_bytes
 from chavanni.core.db.atomic_restore import (
+    AtomicRestoreResult,
     StateToInstall,
     install_state_atomically,
-    recover_restore_journal,
     safe_import_relpath,
     validate_db_bytes,
 )
 from chavanni.core.db.backup import BackupError, fsync_dir, integrity_problems, run_backup
+from chavanni.core.db.connect import read_schema_version
 from chavanni.core.db.restore import DatabaseAccessLock, RestoreError
 from chavanni.core.installation import installation_id
 from chavanni.core.permissions import LINK_KIND, PRIVATE_FILE_MODE, is_link, secure_open_file
@@ -73,18 +74,7 @@ class PassphraseError(ValueError):
     """The passphrase is missing, too short or not encodable (never includes the passphrase)."""
 
 
-@dataclass(frozen=True, slots=True)
-class FullRestoreResult:
-    source: Path
-    source_version: int
-    restored_version: int
-    saved_current: Path | None
-    saved_current_verified: bool
-    master_key_restored: bool
-    statements_restored: int
-    config_restored: bool
-    saved_master_key: Path | None
-    saved_config: Path | None
+FullRestoreResult = AtomicRestoreResult
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,10 +100,6 @@ def check_passphrase(passphrase: str) -> None:
         raise PassphraseError(
             f"The passphrase must be at least {MIN_PASSPHRASE_LENGTH} characters long."
         )
-
-
-def is_encrypted_full_backup_bytes(data: bytes) -> bool:
-    return data.startswith(FULL_BACKUP_MAGIC)
 
 
 def is_encrypted_full_backup_file(path: Path) -> bool:
@@ -444,7 +430,7 @@ def _write_full_backup(
         "format": FULL_BACKUP_FORMAT,
         "format_version": FULL_BACKUP_FORMAT_VERSION,
         "created_at": datetime.now(UTC).isoformat(),
-        "schema_version": int(conn.execute("PRAGMA user_version").fetchone()[0]),
+        "schema_version": read_schema_version(conn),
         "includes_master_key": master_key is not None,
         "includes_config": config_bytes is not None,
         "imports": [rel for rel, _path in imports],
@@ -495,6 +481,24 @@ def create_full_backup_bytes(config: Config, conn: sqlite3.Connection, passphras
     return out.getvalue()
 
 
+def check_backup_destination(destination: Path, *, overwrite: bool) -> None:
+    """Refuse a file that a backup must not replace, such as the database itself."""
+    if not destination.exists():
+        return
+    if destination.is_dir():
+        raise BackupError(f"{destination} is a folder; choose a file path for the encrypted backup.")
+    if not overwrite:
+        raise BackupError(
+            f"{destination} already exists. Choose another file or pass --overwrite to replace it. "
+            "Nothing was changed."
+        )
+    if not destination.is_file() or not is_encrypted_full_backup_file(destination):
+        raise BackupError(
+            f"{destination} is not an encrypted Chavanni backup, so it was not replaced. Choose "
+            "another file. Nothing was changed."
+        )
+
+
 def create_full_backup_file(
     config: Config,
     conn: sqlite3.Connection,
@@ -507,13 +511,7 @@ def create_full_backup_file(
     from chavanni.core.data_mode import guard_sample_write
 
     destination = guard_sample_write(config, destination.expanduser())
-    if destination.exists() and destination.is_dir():
-        raise BackupError(f"{destination} is a folder; choose a file path for the encrypted backup.")
-    if destination.exists() and not overwrite:
-        raise BackupError(
-            f"{destination} already exists. Choose another file or pass --overwrite to replace it. "
-            "Nothing was changed."
-        )
+    check_backup_destination(destination, overwrite=overwrite)
     check_passphrase(passphrase)
     parent = destination.parent
     if not parent.is_dir():
@@ -708,7 +706,7 @@ def restore_full_backup(
     state = prepare_full_backup_state(
         source, passphrase, validate_config=should_validate_config
     )
-    result = install_state_atomically(
+    return install_state_atomically(
         config,
         state,
         source=source,
@@ -717,18 +715,6 @@ def restore_full_backup(
         db_lock=db_lock,
         post_stage_hook=post_stage_hook,
         _step_hook=_step_hook,
-    )
-    return FullRestoreResult(
-        source=source,
-        source_version=result.source_version,
-        restored_version=result.restored_version,
-        saved_current=result.saved_current,
-        saved_current_verified=result.saved_current_verified,
-        master_key_restored=result.master_key_restored,
-        statements_restored=result.statements_restored,
-        config_restored=result.config_restored,
-        saved_master_key=result.saved_master_key,
-        saved_config=result.saved_config,
     )
 
 
@@ -745,15 +731,13 @@ __all__ = [
     "FullRestoreResult",
     "PassphraseError",
     "RestoreError",
+    "check_backup_destination",
     "check_passphrase",
     "create_full_backup_bytes",
     "create_full_backup_file",
     "installation_id",
-    "is_encrypted_full_backup_bytes",
     "is_encrypted_full_backup_file",
     "prepare_full_backup_state",
-    "recover_restore_journal",
     "restore_full_backup",
     "verify_full_backup",
-    "write_second_copy_metadata",
 ]

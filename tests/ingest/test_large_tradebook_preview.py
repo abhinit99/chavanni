@@ -71,8 +71,9 @@ def test_new_rows_do_not_each_cost_queries_or_replays(tmp_path: Path):
     large, large_queries, large_replays = _preview(conn, _tradebook(1500))
     assert [len(p.diff_events) for p in (small, large)] == [300, 1500]
     assert {d.status for d in large.diff_events} == {"new"}
-    # The trial import checks and writes each row once; nothing else asks the database per row.
-    assert large_queries - small_queries <= 2 * 1200 + 120
+    # The trial import checks and writes each row once (plus the currency-consistency BEFORE
+    # INSERT trigger fires one trace callback per insert); nothing else asks the database per row.
+    assert large_queries - small_queries <= 3 * 1200 + 120
     # One replay serves every note of the preview.
     assert small_replays <= 2
     assert large_replays == small_replays
@@ -101,14 +102,6 @@ def test_quoted_and_plain_files_preview_the_same(tmp_path: Path):
     quoted = _preview(conn, _tradebook(60, quoted=True))[0]
     assert plain.diff_events == quoted.diff_events
     conn.close()
-
-
-def _read(text: str):
-    """The rows with their line numbers, or the refusal's words."""
-    try:
-        return read_csv_strict(text, ",", "CSV")
-    except IngestionError as exc:
-        return str(exc)
 
 
 def test_plain_lines_read_like_quoted_ones():

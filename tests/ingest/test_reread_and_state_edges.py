@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import sqlite3
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -305,10 +306,11 @@ def test_state_fingerprint_ignores_price_and_nav_refresh_writes(tmp_path: Path) 
     # catalogue instruments, portfolio holdings, official 2018 FMV, and feed-state settings.
     with write_tx(conn):
         conn.execute(
-            "UPDATE instruments SET amfi_code = '999999', ticker = 'HDFCBANK', amc = 'AMC', "
+            "UPDATE instruments SET name = 'HDFC BANK LTD', amfi_code = '999999', ticker = 'HDFCBANK', amc = 'AMC', "
             "category = 'Equity Scheme', sub_category = 'Large Cap', plan_type = 'direct', "
             "option_type = 'growth', sector = 'Financials', market_cap = 'Large Cap', "
-            "metadata = json_set(metadata, '$.amfi_name', 'Official Name') WHERE isin = ?",
+            "metadata = json_set(metadata, '$.amfi_name', 'Official Name', '$.amfi_plan', 'direct') "
+            "WHERE isin = ?",
             (ig.HDFC,),
         )
         conn.execute(
@@ -358,6 +360,18 @@ def test_state_fingerprint_ignores_price_and_nav_refresh_writes(tmp_path: Path) 
     set_app_settings(conn2, {"staleness_cas_days": "20"})
     assert state_fingerprint(conn2) != base3
     conn2.close()
+
+
+def test_state_fingerprint_refuses_a_table_it_cannot_read(tmp_path: Path) -> None:
+    from chavanni.core.ingest.pipeline.reread import state_fingerprint
+
+    _, conn = ig.setup(tmp_path)
+    try:
+        conn.execute("ALTER TABLE ledger_events RENAME TO unreadable")
+        with pytest.raises(sqlite3.OperationalError, match="no such table: ledger_events"):
+            state_fingerprint(conn)
+    finally:
+        conn.close()
 
 
 # 4. Remembered skips include the partner row of a scheme change.
@@ -971,6 +985,73 @@ def test_nps_charge_cancelling_every_unit_carries_cost_to_next_contribution(tmp_
     ov = client.get("/api/overview").json()
     assert ov["total_invested"] == "450.00"
     assert ov["total_gain"] == "-200.00"
+
+
+def test_nps_pending_charge_carries_across_transfer_in_and_further_scheme_change(
+    tmp_path: Path,
+) -> None:
+    """Cancelled-unit NPS charge cost carries into an incoming scheme change as well as BUY (#375)."""
+    client = nps._client(nps._cfg(tmp_path))
+    inst_a = nps._contribute(client, day="2025-01-01", qty="100", price="10")["instrument_id"]
+    inst_b = nps._contribute(
+        client,
+        day="2025-01-01",
+        qty="20",
+        price="10",
+        scheme_code="SM001004",
+        asset_class="C",
+        name="SBI NPS Scheme C Tier I",
+    )["instrument_id"]
+    # Cancel all units of Scheme A via nps_charge -> ₹1,000 waits in pending_charge.
+    ch_charge = client.post(
+        "/api/nps/charges",
+        json={
+            "pan": nps.PAN,
+            "pran": nps.PRAN,
+            "instrument_id": inst_a,
+            "trade_date": "2025-02-01",
+            "quantity": "100",
+        },
+        headers=nps.ORIGIN,
+    )
+    assert ch_charge.status_code == 200, ch_charge.text
+    # Scheme change Scheme B (₹200) -> Scheme A (TRANSFER_IN): Scheme A must absorb ₹1,000 immediately.
+    move_b_to_a = nps._change(
+        client,
+        from_instrument_id=inst_b,
+        units_out="20",
+        units_in="20",
+        day="2025-03-01",
+        to_scheme_code="SM001003",
+        to_asset_class="E",
+        to_manager="SBI Pension Funds",
+    )
+    assert move_b_to_a.status_code == 200, move_b_to_a.text
+    nps._set_nav(client, inst_a, "10")
+    h_after_transfer = nps._holdings(client)[inst_a]
+    assert h_after_transfer["cost_basis"] == "1200.00", h_after_transfer
+
+    # A subsequent ₹50 contribution must add only ₹50 (not double-pop pending_charge).
+    nps._contribute(client, day="2025-04-01", qty="5", price="10")
+    h_after_buy = nps._holdings(client)[inst_a]
+    assert h_after_buy["cost_basis"] == "1250.00", h_after_buy
+
+    # Switching Scheme A -> Scheme C carries the full ₹1,250 forward.
+    move_a_to_c = nps._change(
+        client,
+        from_instrument_id=inst_a,
+        units_out="25",
+        units_in="25",
+        day="2025-05-01",
+        to_scheme_code="SM001005",
+        to_asset_class="G",
+        to_manager="SBI Pension Funds",
+    )
+    assert move_a_to_c.status_code == 200, move_a_to_c.text
+    inst_c = move_a_to_c.json()["to_instrument_id"]
+    nps._set_nav(client, inst_c, "10")
+    h_c = nps._holdings(client)[inst_c]
+    assert h_c["cost_basis"] == "1250.00", h_c
 
 
 # 11. NPS Data Health: one cause through a chain, and no Enter cost link on a known contribution.

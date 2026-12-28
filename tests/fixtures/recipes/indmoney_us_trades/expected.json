@@ -1,0 +1,8 @@
+{
+  "recipe_id": "indmoney_us_trades",
+  "events": [
+    {"event_type": "SELL", "isin": null, "trade_date": "2026-06-16", "quantity": "0.123456789", "amount": "30.86"},
+    {"event_type": "BUY", "isin": null, "trade_date": "2026-05-04", "quantity": "0.123456789", "amount": "24.69"},
+    {"event_type": "BUY", "isin": null, "trade_date": "2026-05-04", "quantity": "2", "amount": "101.00"}
+  ]
+}

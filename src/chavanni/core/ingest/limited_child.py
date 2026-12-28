@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -28,6 +29,8 @@ from chavanni.core.ingest.models import (
 )
 from chavanni.core.worker_process import WorkerLimitError, start_worker, windows_process_usage
 
+log = logging.getLogger(__name__)
+
 PDF_REFUSAL = (
     "This PDF is too large or too complex to open safely and was refused. If it is a valid "
     "statement, split it or export a shorter period."
@@ -37,7 +40,6 @@ XLSX_REFUSAL = (
     "columns or save a shorter workbook."
 )
 CHILD_MEMORY_LIMIT = 1024 * 1024 * 1024
-CHILD_CPU_SECONDS = 60
 CHILD_WALL_SECONDS = 60.0
 PDF_CHILD_WALL_SECONDS = 300.0
 CHILD_WAIT_SECONDS = 60.0
@@ -103,8 +105,9 @@ except WorkerLimitError as exc:
     payload = {"ok": False, "kind": "worker_limit", "message": str(exc)}
 except MemoryError:
     payload = {"ok": False, "kind": "refused", "message": ""}
-except BaseException:
-    payload = {"ok": False, "kind": "refused", "message": ""}
+except BaseException as exc:
+    # The type only: a message can hold text from the statement.
+    payload = {"ok": False, "kind": "refused", "message": "", "error_type": type(exc).__name__}
 
 try:
     out = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -345,10 +348,11 @@ def run_limited_job(
             )
         if kind == "ingestion" and message:
             raise IngestionError(message)
+        if result.get("error_type"):
+            log.warning("Reading a file failed in %s: %s", job, result["error_type"])
         raise IngestionError(refusal_message)
 
 __all__ = [
-    "CHILD_CPU_SECONDS",
     "CHILD_MEMORY_LIMIT",
     "CHILD_WALL_SECONDS",
     "MAX_CHILD_STDOUT_BYTES",

@@ -1,4 +1,4 @@
-import { Pencil, Trash2 } from "../ui/icons";
+import { Copy, Pencil, Trash2 } from "../ui/icons";
 import React from "react";
 import type { components } from "../../api/schema";
 import { ApiError, type Shortfall } from "../../lib/api";
@@ -10,14 +10,18 @@ import {
   needsCostOrDate,
   showsEventAmount,
 } from "../../lib/holdingsPanel";
+import { EnterRateButton } from "../common/EnterRateButton";
 import { QualityBadge } from "../common/QualityBadge";
 import { ShortfallNotice } from "../common/ShortfallNotice";
 import { Money } from "../money/Money";
 import { accountNameWithOwner } from "../../lib/pan";
 import { HoldingEventEditForm } from "./HoldingEventEditForm";
 import { Button, Callout, IconButton } from "../ui";
+import { formatUnits } from "../../lib/units";
+import { eventTypeLabel } from "../../lib/labels";
 
 type HoldingDetailResponse = components["schemas"]["HoldingDetailResponse"];
+type RecentEventDto = components["schemas"]["RecentEventDto"];
 
 export const HoldingDetailTransactions: React.FC<{
   detail: HoldingDetailResponse;
@@ -55,6 +59,9 @@ export const HoldingDetailTransactions: React.FC<{
   setCostEntryEvId: React.Dispatch<React.SetStateAction<number | null>>;
   onEditEvent: (eventId: number, payload: EventEditPayload) => Promise<void>;
   onDeleteEvent: (eventId: number, confirmShortfall?: boolean) => Promise<void>;
+  /** Why this row can't be duplicated, or undefined when it can. */
+  duplicateReason: (ev: RecentEventDto) => string | undefined;
+  onDuplicateEvent: (ev: RecentEventDto) => void;
 }> = ({
   detail,
   privacy,
@@ -75,12 +82,14 @@ export const HoldingDetailTransactions: React.FC<{
   setCostEntryEvId,
   onEditEvent,
   onDeleteEvent,
+  duplicateReason,
+  onDuplicateEvent,
 }) => (
           <div className="space-y-1.5">
-            <h4 className="font-semibold text-base">
+            <h3 className="font-semibold text-base">
               {detail.fixed_deposits?.some((deposit) => deposit.tracking === "summary")
                 ? "Balance snapshots" : "Transactions"} ({detail.events.length})
-            </h4>
+            </h3>
             {mutErr && (
               <Callout tone="error">{mutErr}</Callout>
             )}
@@ -110,6 +119,7 @@ export const HoldingDetailTransactions: React.FC<{
             )}
 
             <HoldingEventEditForm
+              key={editingEvId}
               detail={detail}
               editingEvId={editingEvId}
               evDraft={evDraft}
@@ -143,7 +153,21 @@ export const HoldingDetailTransactions: React.FC<{
                           {ev.trade_date}
                         </td>
                         <td className="text-xs sm:text-xs">
-                          <span className="break-words">{isFdSnapshot(ev) ? "Bank balance" : ev.event_type}</span>
+                          <span className="break-words">
+                            {isFdSnapshot(ev) ? "Bank balance" : eventTypeLabel(ev.event_type)}
+                          </span>
+                          {ev.linked_vest_key && (
+                            <span className="ml-1 inline-block rounded px-1 py-0.5 text-2xs font-medium bg-surface-sunken text-ink-muted border border-rule">
+                              Cover sale
+                            </span>
+                          )}
+                          {ev.event_type === "RSU_VEST" &&
+                            ev.withheld_shares &&
+                            Number(ev.withheld_shares) > 0 && (
+                              <span className="ml-1 text-2xs text-ink-muted">
+                                ({ev.withheld_shares} withheld)
+                              </span>
+                            )}
                           <span className="block text-2xs text-ink-muted [overflow-wrap:anywhere]">
                             {accountNameWithOwner(ev.account_label, ev.owner_pan)}
                           </span>
@@ -156,9 +180,7 @@ export const HoldingDetailTransactions: React.FC<{
                                 event_type: ev.event_type,
                               })
                                 ? "—"
-                                : Number.isFinite(Number(ev.quantity))
-                                  ? Number(ev.quantity).toFixed(3)
-                                  : ev.quantity}
+                                : formatUnits(ev.quantity, 3)}
                             </span>
                             {ev.statement_note && (
                               <span className="text-2xs text-ink-muted text-right max-w-[180px] whitespace-normal leading-tight">
@@ -168,15 +190,25 @@ export const HoldingDetailTransactions: React.FC<{
                           </span>
                         </td>
                         <td className="num">
-                          <span className="inline-flex flex-col items-end gap-0.5">
+                          <span
+                            className={`inline-flex flex-col items-end gap-0.5 ${
+                              // Room for the badge's longest word beside the rate link.
+                              ev.quality_reasons?.includes("fx_rate_missing") ? "min-w-20" : ""
+                            }`}
+                          >
                             {showsEventAmount(ev) ? (
-                              <Money value={ev.amount} privacy={privacy} decimals={2} />
+                              <Money
+                                value={ev.amount}
+                                privacy={privacy}
+                                decimals={2}
+                                currency={ev.currency}
+                              />
                             ) : (
                               <span className="text-ink-muted">—</span>
                             )}
                             <QualityBadge
                               quality={ev.quality}
-                              subject={`${ev.event_type} on ${ev.trade_date}`}
+                              subject={`${eventTypeLabel(ev.event_type)} on ${ev.trade_date}`}
                               compact
                             />
                           </span>
@@ -197,6 +229,9 @@ export const HoldingDetailTransactions: React.FC<{
                                 Enter cost
                               </Button>
                             )}
+                            {ev.quality_reasons?.includes("fx_rate_missing") && (
+                              <EnterRateButton quality={ev.quality} />
+                            )}
                             <IconButton
                               size="sm"
                               label={`Edit transaction ${ev.id}`}
@@ -213,6 +248,15 @@ export const HoldingDetailTransactions: React.FC<{
                               }}
                             >
                               <Pencil />
+                            </IconButton>
+                            <IconButton
+                              size="sm"
+                              label={`Duplicate transaction ${ev.id}`}
+                              title={duplicateReason(ev) ?? "Duplicate transaction"}
+                              disabled={Boolean(duplicateReason(ev))}
+                              onClick={() => onDuplicateEvent(ev)}
+                            >
+                              <Copy />
                             </IconButton>
                             <IconButton
                               size="sm"
@@ -236,6 +280,22 @@ export const HoldingDetailTransactions: React.FC<{
                               <span className="font-semibold text-ink">
                                 {ev.nps_scheme_change
                                   ? "Delete the whole NPS scheme change (all its rows)?"
+                                  : ev.event_type === "RSU_VEST" &&
+                                    ev.rsu_vest_key &&
+                                    !detail.events.some(
+                                      (other) =>
+                                        other.id !== ev.id &&
+                                        other.event_type === "RSU_VEST" &&
+                                        (other.owner_pan ?? "") === (ev.owner_pan ?? "") &&
+                                        other.rsu_vest_key === ev.rsu_vest_key
+                                    ) &&
+                                    detail.events.some(
+                                      (other) =>
+                                        other.event_type === "SELL" &&
+                                        (other.owner_pan ?? "") === (ev.owner_pan ?? "") &&
+                                        other.linked_vest_key === ev.rsu_vest_key
+                                    )
+                                  ? "Delete this RSU vest and its linked cover sales?"
                                   : "Delete this transaction?"}
                               </span>
                               <Button

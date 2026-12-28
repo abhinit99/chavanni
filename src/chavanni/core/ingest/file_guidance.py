@@ -6,6 +6,7 @@ names stay private. At most the first 50 rows are read for this message.
 
 from __future__ import annotations
 
+import codecs
 import csv
 import io
 import re
@@ -15,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 from xml.etree import ElementTree as ET
 
+from chavanni.core.ingest.cell_text import looks_like_number
 from chavanni.core.ingest.models import IngestionError
 from chavanni.core.log_redaction import redact_text
 
@@ -23,6 +25,10 @@ XLSX_MAX_UNPACKED_BYTES = 100 * 1024 * 1024
 XLSX_MAX_ROWS = 200_000
 XLSX_MAX_COLUMNS = 16_384
 XLSX_MAX_USED_COLUMNS = 256
+_PEEK_MAX_SHEET_BYTES = 512 * 1024
+_PEEK_MAX_SHARED_BYTES = 512 * 1024
+_PEEK_MAX_ROW_EVENTS = 50
+_PEEK_MAX_CELLS_PER_ROW = 80
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +56,8 @@ class FileInspection:
     delimiter: str | None = None
     # The qualifying header cells only, reusable by #40 without exposing anything else.
     raw_columns: tuple[str, ...] = ()
+    # Fixed marker for recognized unsupported reports (never raw PDF/cell text).
+    report_marker: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +68,8 @@ class UnknownFileInfo:
     supported: tuple[SupportedFormat, ...]
     recommended: tuple[SupportedFormat, ...]
     message: str
+    can_match_columns: bool | None = None
+    guidance_note: str | None = None
 
     @property
     def kind(self) -> str:
@@ -86,7 +96,7 @@ SUPPORTED_FORMATS: tuple[SupportedFormat, ...] = (
     SupportedFormat(
         "Chavanni CSV",
         "CSV",
-        "Download the Chavanni CSV template on Inbox & Sync → Download CSV template and fill in "
+        "Download the Chavanni CSV template in Inbox → Import → Download CSV template and fill in "
         "one row per transaction (works for EPF, PPF and any broker).",
     ),
     SupportedFormat(
@@ -110,10 +120,26 @@ SUPPORTED_FORMATS: tuple[SupportedFormat, ...] = (
         "DPC9 or CSV",
         "CDSL Easi → Transaction-cum-Holding CSV, or download the DPC9 transaction file.",
     ),
+    SupportedFormat(
+        "E*TRADE Stock Plan",
+        "XLSX",
+        "E*TRADE → At Work → My Account: Benefit History (Download Expanded → BenefitHistory.xlsx), "
+        "Gains & Losses (Download Expanded → G&L_Expanded.xlsx), and Transactions / Cash "
+        "(Cash_Transactions_*.xlsx).",
+    ),
+    SupportedFormat(
+        "Charles Schwab",
+        "CSV",
+        "On Schwab's site, open Accounts → History. For the brokerage file, choose your brokerage "
+        "account; for stock awards, choose Equity Award Center. Set the longest date range, leave "
+        "all transaction types on, then Search → Export → CSV. Upload each file as downloaded.",
+    ),
 )
 
 _BY_NAME = {f.name: f for f in SUPPORTED_FORMATS}
 _KNOWN_BRANDS = (
+    "E*TRADE",
+    "Schwab",
     "Groww",
     "Zerodha",
     "Upstox",
@@ -139,7 +165,6 @@ _ARTICLE = {
     "pdf": "a",
     "locked_pdf": "a",
     "damaged_pdf": "a",
-    "other": "an",
 }
 
 # Every word of a cell must be one of these for the cell to be shown as a column heading.
@@ -201,6 +226,7 @@ def _header_from_rows(rows: list[list[str]]) -> tuple[tuple[str, ...], int, int 
 def _pdf_inspect(raw_bytes: bytes, filename: str) -> FileInspection:
     locked = False
     damaged = False
+    report_marker: str | None = None
     try:
         import pypdfium2 as pdfium
 
@@ -222,7 +248,23 @@ def _pdf_inspect(raw_bytes: bytes, filename: str) -> FileInspection:
                         page = doc[idx]
                         try:
                             text = page.get_textpage()
-                            text.close()
+                            try:
+                                if idx == 0:
+                                    head = text.get_text_bounded()[:2000].casefold()
+                                    if "e*trade" in head and (
+                                        "morgan stanley" in head
+                                        or "stock plan" in head
+                                        or "client statement" in head
+                                        or "trade confirmation" in head
+                                    ):
+                                        if "client statement" in head:
+                                            report_marker = "etrade_client_statement"
+                                        elif "trade confirmation" in head:
+                                            report_marker = "etrade_trade_confirmation"
+                                        else:
+                                            report_marker = "etrade_other_pdf"
+                            finally:
+                                text.close()
                         finally:
                             page.close()
             except Exception:  # noqa: BLE001 - a page that cannot load means the PDF is damaged
@@ -233,16 +275,48 @@ def _pdf_inspect(raw_bytes: bytes, filename: str) -> FileInspection:
         pass
     if locked:
         kind, label = "locked_pdf", "locked PDF document"
+        report_marker = None
     elif damaged:
         kind, label = "damaged_pdf", "damaged PDF document"
+        report_marker = None
     else:
         kind, label = "pdf", "PDF document"
-    return FileInspection(kind=kind, kind_label=label, brand=_brand_in([filename]))
+    brand = _brand_in([filename]) or ("E*TRADE" if report_marker else None)
+    return FileInspection(kind=kind, kind_label=label, brand=brand, report_marker=report_marker)
+
+
+class DamagedTextError(IngestionError):
+    """A file marked as UTF-8 has bytes that aren't UTF-8."""
+
+
+def decode_marked_utf8(data: bytes) -> str | None:
+    """The text of a file that opens with the UTF-8 mark, or None when it has none.
+
+    A marked file is never read as another encoding: that garbles its good letters too.
+    """
+    if not data.startswith(codecs.BOM_UTF8):
+        return None
+    body = data[len(codecs.BOM_UTF8) :]
+    try:
+        return body.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        line = len(body[: exc.start + 1].splitlines())
+        raise DamagedTextError(
+            f"Line {line} has a damaged character. The file is marked as UTF-8 text, so "
+            "Chavanni won't guess at it. Download it again, or correct that line and save it "
+            "as UTF-8."
+        ) from exc
 
 
 def decode_csv_text(raw_bytes: bytes, max_bytes: int | None = None) -> str:
     """Decode CSV bytes safely: UTF-8, UTF-16 with or without a byte-order mark, or Latin-1."""
     data = raw_bytes if max_bytes is None else raw_bytes[:max_bytes]
+    if max_bytes is None:
+        if (marked := decode_marked_utf8(data)) is not None:
+            return marked
+    elif data.startswith(codecs.BOM_UTF8):
+        # A head is only for recognising the file, and may end inside a character.
+        return data.decode("utf-8-sig", errors="replace")
     if data.startswith((b"\xff\xfe", b"\xfe\xff")):
         try:
             return data.decode("utf-16", errors="strict")
@@ -312,16 +386,6 @@ def _looks_like_date_cell(text: str) -> bool:
     )
 
 
-def _looks_numeric_cell(text: str) -> bool:
-    stripped = text.strip()
-    if not stripped:
-        return False
-    cleaned = re.sub(r"^[₹$]\s*", "", stripped).replace(",", "")
-    if re.fullmatch(r"\(?[+-]?\d+(?:\.\d+)?\)?", cleaned):
-        return True
-    return bool(re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)%", stripped))
-
-
 _HEADING_KEYWORDS = frozenset(
     """
     date type name isin ticker symbol quantity qty units price rate nav amount value fees fee
@@ -343,7 +407,7 @@ def header_row_score(cells: list[str]) -> int | None:
         if not any(ch.isalpha() for ch in cell):
             numeric += 1
             continue
-        if _looks_like_date_cell(cell) or _looks_numeric_cell(cell):
+        if _looks_like_date_cell(cell) or looks_like_number(cell):
             numeric += 1
             continue
         text_cells += 1
@@ -665,6 +729,128 @@ def _xlsx_rows(raw_bytes: bytes, limit: int = MAX_GUIDANCE_ROWS) -> list[list[st
     return out
 
 
+def peek_sheet_rows(raw_bytes: bytes, sheet_path: str, limit: int = 5) -> list[list[str]]:
+    """Strictly bounded XML row peek for detection without loading openpyxl in the parent process.
+
+    Bounds BOTH raw XML bytes read (512 KiB) and total `<row>` elements scanned (50), so a
+    malicious or styled-empty 2M-row sheet finishes in milliseconds with negligible RSS.
+    """
+    if not sheet_path:
+        return []
+    rows: list[list[tuple[str, object] | str]] = []
+    needed_shared: set[int] = set()
+    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+        names = set(zf.namelist())
+        if sheet_path not in names:
+            return []
+        parser = ET.XMLPullParser(events=("end",))
+        row_events_seen = 0
+        bytes_read = 0
+        done = False
+        with zf.open(sheet_path) as fh:
+            while not done and bytes_read < _PEEK_MAX_SHEET_BYTES:
+                chunk = fh.read(min(65_536, _PEEK_MAX_SHEET_BYTES - bytes_read))
+                if not chunk:
+                    break
+                bytes_read += len(chunk)
+                try:
+                    parser.feed(chunk)
+                    events_batch = list(parser.read_events())
+                except ET.ParseError:
+                    return []
+                for _, elem in events_batch:
+                    if _local(elem.tag) != "row":
+                        continue
+                    row_events_seen += 1
+                    cells: list[tuple[int, tuple[str, object] | str]] = []
+                    col_cursor = 0
+                    for c in elem:
+                        if _local(c.tag) != "c":
+                            continue
+                        if len(cells) >= _PEEK_MAX_CELLS_PER_ROW:
+                            break
+                        ref = c.attrib.get("r", "")
+                        letters = "".join(ch for ch in ref if ch.isalpha()).upper()
+                        col = 0
+                        for ch in letters:
+                            col = col * 26 + (ord(ch) - 64)
+                        if col <= 0:
+                            col_cursor += 1
+                            col = col_cursor
+                        else:
+                            col_cursor = col
+                        cell_type = c.attrib.get("t", "")
+                        value: tuple[str, object] | str = ""
+                        if cell_type == "inlineStr":
+                            value = "".join(
+                                t.text or "" for t in c.iter() if _local(t.tag) == "t"
+                            )
+                        else:
+                            v = next((ch for ch in c if _local(ch.tag) == "v"), None)
+                            raw_v = v.text if v is not None and v.text is not None else ""
+                            if cell_type == "s":
+                                try:
+                                    idx = int(raw_v)
+                                except ValueError:
+                                    idx = -1
+                                if idx >= 0:
+                                    needed_shared.add(idx)
+                                value = ("shared", idx)
+                            else:
+                                value = raw_v
+                        cells.append((col, value))
+                    cells.sort(key=lambda item: item[0])
+                    row_vals = [val for _, val in cells if val != ""]
+                    elem.clear()
+                    if row_vals:
+                        rows.append(row_vals)
+                        if len(rows) >= limit:
+                            done = True
+                            break
+                    if row_events_seen >= _PEEK_MAX_ROW_EVENTS:
+                        done = True
+                        break
+        shared: dict[int, str] = {}
+        if needed_shared and "xl/sharedStrings.xml" in names:
+            max_needed = max(needed_shared)
+            ss_parser = ET.XMLPullParser(events=("end",))
+            ss_bytes = 0
+            index = 0
+            ss_done = False
+            with zf.open("xl/sharedStrings.xml") as fh:
+                while not ss_done and ss_bytes < _PEEK_MAX_SHARED_BYTES:
+                    chunk = fh.read(min(65_536, _PEEK_MAX_SHARED_BYTES - ss_bytes))
+                    if not chunk:
+                        break
+                    ss_bytes += len(chunk)
+                    try:
+                        ss_parser.feed(chunk)
+                        ss_events = list(ss_parser.read_events())
+                    except ET.ParseError:
+                        break
+                    for _, elem in ss_events:
+                        if _local(elem.tag) != "si":
+                            continue
+                        if index in needed_shared:
+                            shared[index] = "".join(
+                                t.text or "" for t in elem.iter() if _local(t.tag) == "t"
+                            )
+                        index += 1
+                        elem.clear()
+                        if index > max_needed:
+                            ss_done = True
+                            break
+    out: list[list[str]] = []
+    for row in rows:
+        out.append(
+            [
+                shared.get(int(v[1]), "") if isinstance(v, tuple) and v[0] == "shared" else str(v)
+                for v in row
+            ]
+        )
+    return out
+
+
 def _excel_inspect(raw_bytes: bytes, filename: str) -> FileInspection:
     rows: list[list[str]] = []
     try:
@@ -729,6 +915,15 @@ def inspect_file(raw_bytes: bytes, filename: str) -> FileInspection:
 
 
 def _recommended_for(inspection: FileInspection) -> tuple[SupportedFormat, ...]:
+    if inspection.report_marker in (
+        "etrade_client_statement",
+        "etrade_trade_confirmation",
+        "etrade_other_pdf",
+    ):
+        return (
+            _BY_NAME["E*TRADE Stock Plan"],
+            _BY_NAME["Chavanni CSV"],
+        )
     cols = " ".join(inspection.raw_columns).lower()
     if inspection.kind in ("pdf", "locked_pdf", "damaged_pdf"):
         return (
@@ -780,12 +975,112 @@ def _recipe_formats(conn: sqlite3.Connection | None) -> tuple[SupportedFormat, .
     )
 
 
+def _etrade_pdf_guidance_note(report_marker: str | None) -> str | None:
+    if report_marker == "etrade_client_statement":
+        return (
+            "This is an E*TRADE 90-day statement PDF, which does not include full stock-plan vest "
+            "and lot cost details. Download the At Work Excel exports instead: BenefitHistory.xlsx, "
+            "G&L_Expanded.xlsx, and Cash_Transactions_*.xlsx."
+        )
+    if report_marker == "etrade_trade_confirmation":
+        return (
+            "This is an E*TRADE trade confirmation PDF. Download the At Work Gains & Losses "
+            "expanded workbook (G&L_Expanded.xlsx) instead, which includes order, lot, and vest "
+            "details."
+        )
+    if report_marker == "etrade_other_pdf":
+        return (
+            "This is an E*TRADE PDF document. Download the At Work Excel exports instead: "
+            "BenefitHistory.xlsx, G&L_Expanded.xlsx, and Cash_Transactions_*.xlsx."
+        )
+    return None
+
+
+def _other_report_error(
+    inspection: FileInspection, format_name: str, guidance_note: str, conn: sqlite3.Connection | None
+) -> UnknownFileError:
+    """Structured guidance for a report that is known but can't be imported."""
+    recommended = (_BY_NAME[format_name],)
+    message = " ".join(
+        [
+            f"This looks like a{'n' if inspection.brand == 'E*TRADE' else ''} {inspection.brand} "
+            f"export ({inspection.kind_label}).",
+            guidance_note,
+            "To import this data instead, download: "
+            + "; ".join(f"{f.name}: {f.download}" for f in recommended),
+        ]
+    )
+    return UnknownFileError(
+        UnknownFileInfo(
+            inspection=inspection,
+            supported=(*SUPPORTED_FORMATS, *_recipe_formats(conn)),
+            recommended=recommended,
+            message=message,
+            can_match_columns=False,
+            guidance_note=guidance_note,
+        )
+    )
+
+
+def etrade_by_benefit_type_error(conn: sqlite3.Connection | None = None) -> UnknownFileError:
+    """Structured guidance when a user uploads E*TRADE's ByBenefitType summary workbook."""
+    return _other_report_error(
+        FileInspection(
+            kind="excel",
+            kind_label="Excel workbook",
+            brand="E*TRADE",
+            report_marker="etrade_by_benefit_type",
+        ),
+        "E*TRADE Stock Plan",
+        "This is an E*TRADE ByBenefitType summary workbook (current holdings snapshot), not your "
+        "transaction history. In E*TRADE → At Work → My Account → Benefit History, click Download "
+        "→ Download Expanded to get BenefitHistory.xlsx.",
+        conn,
+    )
+
+
+_SCHWAB_OTHER_FILES = {
+    "equity_details": (
+        "This is Schwab's Equity Details report. Chavanni can't import it yet. Use it to look up "
+        "your vests, then add each as an RSU vest with the shares you received after tax "
+        "withholding. The report shows figures after any later split, so if the share split after "
+        "the vest, convert the count and price back to what they were on the vest date."
+    ),
+    "positions": "This is Schwab's Positions report, which shows what you hold now and not how you got it.",
+    "realized": (
+        "This is a Schwab Realized Gain/Loss report. Its lots can differ from the first-in, "
+        "first-out order Indian tax uses, so Chavanni doesn't import it."
+    ),
+    "json": "This is Schwab's JSON export. Choose CSV in the same export window.",
+    "xml": "This is Schwab's XML export. Choose CSV in the same export window.",
+    "old_layout": (
+        "This file has Schwab's older layout, with a title line above the headings. Export the same "
+        "dates again to get the present one."
+    ),
+}
+
+
+def schwab_other_file_error(report: str, conn: sqlite3.Connection | None = None) -> UnknownFileError:
+    """Structured guidance for a Schwab file that isn't one of the two that are imported."""
+    return _other_report_error(
+        FileInspection(
+            kind="other", kind_label="another report", brand="Charles Schwab",
+            report_marker=f"schwab_{report}",
+        ),
+        "Charles Schwab",
+        _SCHWAB_OTHER_FILES[report],
+        conn,
+    )
+
+
 def build_unknown_file_info(
     raw_bytes: bytes, filename: str, conn: sqlite3.Connection | None = None
 ) -> UnknownFileInfo:
     inspection = inspect_file(raw_bytes, filename)
     supported = (*SUPPORTED_FORMATS, *_recipe_formats(conn))
     recommended = _recommended_for(inspection)
+    guidance_note = _etrade_pdf_guidance_note(inspection.report_marker)
+    can_match_columns: bool | None = False if guidance_note is not None else None
     parts: list[str] = []
     if str(filename).lower().endswith(".xls"):
         parts.append(
@@ -795,12 +1090,14 @@ def build_unknown_file_info(
         parts.append("Unrecognized file format.")
     if inspection.brand:
         parts.append(f"This looks like a {inspection.brand} export ({inspection.kind_label}).")
-    else:
+    elif inspection.kind != "other":
         label = inspection.kind_label
         parts.append(f"This looks like {_ARTICLE.get(inspection.kind, 'a')} {label}.")
     note = _looks_like_note(inspection)
     if note:
         parts.append(note)
+    if guidance_note:
+        parts.append(guidance_note)
     if inspection.columns:
         others = (
             f" (and {inspection.other_columns} other"
@@ -817,9 +1114,9 @@ def build_unknown_file_info(
         parts.append(
             "Download it again from the source and import the new file."
         )
-    elif inspection.kind == "pdf":
+    elif inspection.kind == "pdf" and not guidance_note:
         parts.append("It does not look like a CAMS/KFintech/MFCentral or NSDL/CDSL CAS statement.")
-    if inspection.kind in ("csv", "excel"):
+    if inspection.kind in ("csv", "excel") and can_match_columns is not False:
         parts.append('You can import this file in the Inbox with "Match the columns yourself".')
     parts.append(
         "Supported formats: "
@@ -835,6 +1132,8 @@ def build_unknown_file_info(
         supported=supported,
         recommended=recommended,
         message=message,
+        can_match_columns=can_match_columns,
+        guidance_note=guidance_note,
     )
 
 
@@ -847,7 +1146,12 @@ class UnknownFileError(IngestionError):
 
     def detail(self) -> dict[str, Any]:
         info = self.info
-        return {
+        can_match = (
+            info.can_match_columns
+            if info.can_match_columns is not None
+            else info.kind in ("csv", "excel")
+        )
+        out: dict[str, Any] = {
             "code": "unknown_file",
             "message": redact_text(str(self)),
             "file_kind": info.kind,
@@ -855,20 +1159,19 @@ class UnknownFileError(IngestionError):
             "brand": info.brand,
             "columns": list(info.columns),
             "other_columns": info.other_columns,
-            "can_match_columns": info.kind in ("csv", "excel"),
+            "can_match_columns": can_match,
             "supported_formats": [f.as_dict() for f in info.supported],
             "recommended_downloads": [f.as_dict() for f in info.recommended],
         }
+        if info.guidance_note:
+            out["guidance_note"] = redact_text(info.guidance_note)
+        return out
 
 
 def unknown_file_error(
     raw_bytes: bytes, filename: str, conn: sqlite3.Connection | None = None
 ) -> UnknownFileError:
     return UnknownFileError(build_unknown_file_info(raw_bytes, filename, conn))
-
-
-def is_unknown_file_error(exc: BaseException) -> bool:
-    return isinstance(exc, UnknownFileError)
 
 
 __all__ = [
@@ -886,10 +1189,11 @@ __all__ = [
     "build_unknown_file_info",
     "decode_csv_text",
     "detect_csv_delimiter",
+    "etrade_by_benefit_type_error",
+    "schwab_other_file_error",
     "find_heading_row",
     "header_row_score",
     "inspect_file",
-    "is_unknown_file_error",
     "mask_column_name",
     "unknown_file_error",
     "xlsx_sheet_info",

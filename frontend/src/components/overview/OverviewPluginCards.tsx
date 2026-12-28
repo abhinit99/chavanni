@@ -6,6 +6,8 @@ import { Badge, Button, Card } from "../ui";
 import type { Tone } from "../ui";
 
 type OverviewPluginCardDto = components["schemas"]["OverviewPluginCardDto"];
+/** Cards older than the ledger: being made again, or that failed. */
+export type PluginsRefresh = "updating" | "failed" | null;
 type PluginCardContentDto = components["schemas"]["PluginCardContentDto"];
 
 const TONE_BADGE: Record<string, Tone> = {
@@ -68,6 +70,7 @@ export interface PluginCardViewProps {
   generatedAt?: string;
   staleRefresh?: boolean;
   staleError?: string | null;
+  refresh?: PluginsRefresh;
   onOpenExtensions?: () => void;
 }
 
@@ -79,6 +82,7 @@ export const PluginCardView: React.FC<PluginCardViewProps> = ({
   generatedAt,
   staleRefresh = false,
   staleError = null,
+  refresh = null,
   onOpenExtensions,
 }) => {
   // Privacy Mode treats ALL plugin-generated values as sensitive so unverified plugins cannot
@@ -124,7 +128,7 @@ export const PluginCardView: React.FC<PluginCardViewProps> = ({
 
   return (
     <Card as="article"
-      className="p-5 space-y-4"
+      className="p-5 space-y-4 wrap-anywhere"
       data-testid={`plugin-card-${card.key}`}
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
@@ -162,7 +166,15 @@ export const PluginCardView: React.FC<PluginCardViewProps> = ({
               <span>Stale (last refresh failed)</span>
             </Badge>
           )}
-          {generatedAt && (
+          {refresh === "failed" && (
+            <Badge tone="warning" title="Your data changed after this card was made, and updating it failed.">
+              <AlertTriangle aria-hidden="true" />
+              <span>Out of date</span>
+            </Badge>
+          )}
+          {refresh === "updating" ? (
+            <span role="status">Updating…</span>
+          ) : generatedAt && (
             <span className="inline-flex items-center gap-1">
               <Clock className="w-3 h-3" aria-hidden="true" />
               <span>Updated {formatGeneratedAt(generatedAt)}</span>
@@ -274,7 +286,7 @@ export const PluginCardView: React.FC<PluginCardViewProps> = ({
       )}
 
       {card.table && card.table.rows.length > 0 && (
-        <div className="overflow-x-auto border border-rule rounded-box">
+        <div className="overflow-x-auto border border-rule rounded-box wrap-normal" tabIndex={0}>
           <table className="w-full text-left border-collapse text-sm">
             <thead>
               <tr className="border-b border-rule bg-surface-sunken/60">
@@ -352,12 +364,14 @@ export const PluginCardView: React.FC<PluginCardViewProps> = ({
 
 export interface OverviewPluginCardsProps {
   cards: OverviewPluginCardDto[];
+  refresh?: PluginsRefresh;
   privacy: boolean;
   onNavigate: OverviewNavigate;
 }
 
 export const OverviewPluginCards: React.FC<OverviewPluginCardsProps> = ({
   cards,
+  refresh = null,
   privacy,
   onNavigate,
 }) => {
@@ -379,6 +393,7 @@ export const OverviewPluginCards: React.FC<OverviewPluginCardsProps> = ({
           generatedAt={item.generated_at}
           staleRefresh={item.stale_refresh}
           staleError={item.stale_error}
+          refresh={item.outdated ? refresh : null}
           onOpenExtensions={() => onNavigate("settings", { settingsTab: "extensions" })}
         />
       ))}

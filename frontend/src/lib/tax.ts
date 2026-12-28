@@ -1,3 +1,5 @@
+import { formatUnits } from "./units.ts";
+
 const EVIDENCE_TEXT: Record<string, string> = {
   verified: "Verified",
   supported: "Based on secondary sources",
@@ -28,6 +30,12 @@ export function plainBucket(bucket: string): string {
       return "EPF interest, taxable part";
     case "exempt":
       return "Exempt";
+    case "manual_foreign_income":
+      return "Work out by hand (foreign currency)";
+    case "foreign_dividend_needs_rate":
+      return "Needs an exchange rate";
+    case "foreign_income_amount_needed":
+      return "Needs the right amount";
     case "unknown":
       return "Unknown";
     default:
@@ -46,24 +54,15 @@ export function rowEvidence(evidence?: string | null, status?: string | null): s
   return "unverified";
 }
 
-export function evidencePillClass(evidence: string | null | undefined, unsupported?: boolean): string {
-  if (unsupported) {
-    return "border-warning/60 bg-warning-soft text-warning";
-  }
-  if (!evidence || evidence === "unverified") {
-    return "border-warning/60 bg-warning-soft text-warning";
-  }
-  if (evidence === "supported") {
-    return "border-highlight/50 bg-highlight-soft text-highlight";
-  }
-  return "border-rule-strong bg-surface text-ink-muted";
-}
-
 export function evidenceLabel(evidence: string | null | undefined, unsupported?: boolean): string {
   if (unsupported) return "Unsupported";
   if (!evidence) return "Not verified";
   return EVIDENCE_TEXT[evidence] ?? "Not verified";
 }
+
+export const EMPLOYER_VALUE_LABEL = "Full market value per share used for salary tax (₹)";
+export const EMPLOYER_VALUE_HELP =
+  "The price you paid plus the taxed discount. Not the discount alone.";
 
 export function costSourceLabel(source: string | null | undefined): string {
   switch (source) {
@@ -77,6 +76,10 @@ export function costSourceLabel(source: string | null | undefined): string {
       return "Unknown";
     case "nil":
       return "Nil (bonus shares or units)";
+    case "employer's value":
+      return "Employer's rupee value";
+    case "market value":
+      return "Market value on the vest or purchase date";
     default:
       return source || "Not recorded";
   }
@@ -95,17 +98,16 @@ export function fmtCompactInrAxis(val: number, privacy: boolean): string {
   return `₹${abs.toFixed(0)}`;
 }
 
+/** A note without its `docs/tax-rules.md#…` references, which only help an app or a developer. */
 export function plainTaxNote(note: string): string {
-  return note.replace(/\s*\(docs\/[^)]+\)/g, "").trim();
-}
-
-export function trimUnits(val: string): string {
-  if (!val.includes(".")) return val;
-  const trimmed = val.replace(/0+$/, "").replace(/\.$/, "");
-  return trimmed === "" || trimmed === "-0" ? "0" : trimmed;
+  return note
+    .replace(/\s*\(docs\/[^)]+\)/g, "")
+    .replace(/(?:;| —) docs\/[^)]+(?=\))/g, "")
+    .replace(/\s*See docs\/\S+?\.(?=\s|$)/g, "")
+    .trim();
 }
 
 export function unitsLabel(val: string): string {
-  const trimmed = trimUnits(val);
-  return trimmed === "1" ? "1 unit" : `${trimmed} units`;
+  const units = formatUnits(val);
+  return units === "1" ? "1 unit" : `${units} units`;
 }

@@ -8,6 +8,7 @@ instrument names are asked about when unclear.
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Mapping
@@ -21,6 +22,7 @@ from chavanni.core.ingest.accounts import (
     normalize_account_name,
     normalize_reported_account,
 )
+from chavanni.core.ingest.file_guidance import DamagedTextError
 from chavanni.core.ingest.instrument_kind import instrument_kind_for_row
 from chavanni.core.ingest.instrument_names import fuller_name
 from chavanni.core.ingest.models import (
@@ -97,8 +99,11 @@ from chavanni.core.ingest.parsers.status_columns import status_word_known as _st
 from chavanni.core.ingest.parsers.status_columns import (
     status_word_suggestion as _status_word_suggestion,
 )
+from chavanni.core.ingest.parsers.us_shares import us_share
 from chavanni.core.ledger.disclosure_rows import valid_isin
+from chavanni.core.ledger.models import validate_trade_currency
 from chavanni.core.ledger.mutations import (
+    MAX_DECIMAL_PLACES,
     check_event_decimal_bounds,
     validate_event_values,
 )
@@ -110,10 +115,32 @@ class MappingParseContext:
 
     conn: sqlite3.Connection | None = None
     mapping: Mapping[str, Any] | None = None
-    saved_mapping: bool = False
 
 
 _CUT_MARK = " (text cut)"
+
+# Decimals read from a file in a foreign currency. The ledger keeps them as written.
+FOREIGN_DECIMAL_PLACES = 40
+_CURRENCY_NAME = (
+    r"(?:(?P<usd>\$|usd|dollar)|(?P<inr>₹|inr|rupee|(?<![a-z])rs(?![a-z])))"
+)
+_HEADING_CURRENCY = re.compile(_CURRENCY_NAME, re.IGNORECASE)
+_HEADING_TARGET = re.compile(
+    rf"(?<![a-z])(?:in|to|into)[\s_]+(?:us[\s_]*)?{_CURRENCY_NAME}", re.IGNORECASE
+)
+
+
+def _heading_currency(heading: str) -> str | None:
+    """The currency a money heading says its amounts are in, or None when it names none.
+
+    A heading can name two, such as "Amount (INR, USD x rate)" or "USD amount in INR". The last
+    one after "in" or "to" is what the amounts ended up in; otherwise the first one named is.
+    """
+    targets = list(_HEADING_TARGET.finditer(heading))
+    found = targets[-1] if targets else _HEADING_CURRENCY.search(heading)
+    if found is None:
+        return None
+    return "USD" if found["usd"] else "INR"
 
 
 def _cut_cell(text: str) -> str:
@@ -156,6 +183,52 @@ class MappingQuestionsError(IngestionError):
             parts.append("Column mapping needs answers:")
             parts.extend(f"  - {m}" for m in self.missing)
         super().__init__("\n".join(parts) or "Column mapping needs answers.")
+
+
+def _foreign_holdings(
+    conn: sqlite3.Connection | None, currency: str
+) -> dict[str, list[tuple[str, str, str]]]:
+    """Kind, institution and account number of each ticker's live events in `currency`."""
+    held: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+    if conn is None:
+        return held
+    for row in conn.execute(
+        """
+        SELECT DISTINCT i.ticker, i.kind, a.institution, a.external_id
+        FROM ledger_events le
+        JOIN instruments i ON i.id = le.instrument_id
+        JOIN accounts a ON a.id = le.account_id
+        WHERE i.currency = ? AND i.isin IS NULL AND i.ticker IS NOT NULL
+          AND le.event_type != 'REVERSAL'
+          AND NOT EXISTS (
+              SELECT 1 FROM ledger_events rev
+              WHERE rev.event_type = 'REVERSAL' AND rev.related_event_id = le.id
+          )
+        """,
+        (currency,),
+    ):
+        held[row[0].upper()].append((row[1], str(row[2] or ""), str(row[3] or "")))
+    return held
+
+
+def _held_as_etf(
+    holdings: list[tuple[str, str, str]], institution: str, external_id: str
+) -> bool:
+    """Whether a row belongs with an ETF: this account's own kind first, then any account's."""
+    own = [
+        kind
+        for kind, held_institution, held_id in holdings
+        if held_institution.casefold() == institution.casefold()
+        and held_id.casefold() == external_id.casefold()
+    ]
+    return "etf" in (own or [kind for kind, _, _ in holdings])
+
+
+def _round_to(value: Decimal | None, step: Decimal) -> Decimal | None:
+    """Round a number with more decimals than `step`, unless that would leave nothing."""
+    if value is None or value.as_tuple().exponent >= step.as_tuple().exponent:
+        return value
+    return value.quantize(step, rounding=ROUND_HALF_UP) or value
 
 
 def _evaluate(
@@ -276,6 +349,35 @@ def _evaluate(
     elif quantity_col is None:
         missing.append("Choose the Quantity column.")
 
+    try:
+        currency = validate_trade_currency(str(mapping.get("currency") or ""))
+    except ValueError as exc:
+        errors.add(str(exc))
+        currency = "INR"
+    foreign = currency != "INR"
+    if foreign and (ticker_col is None or isin_col is not None or stt_col is not None):
+        errors.add(
+            f"A file in {currency} needs a Ticker column, and no ISIN or STT column."
+        )
+    if foreign and requested_kind == "mutual_fund":
+        errors.add(f"Mutual funds can't be read in {currency}.")
+    for money_col in (price_col, amount_col, *fee_cols, stt_col):
+        if money_col is None or _heading_currency(columns[money_col]) in (None, currency):
+            continue
+        if foreign:
+            errors.add(
+                f"Column {_quoted(columns[money_col])} is in rupees, but this file is read "
+                f"in {currency}."
+            )
+        else:
+            errors.add(
+                f"Column {_quoted(columns[money_col])} is in dollars, but matching columns "
+                'reads rupees. Use a broker recipe with currency = "USD".'
+            )
+        break
+    # A foreign broker prints float noise and fractions of a share past the rupee limit.
+    places = FOREIGN_DECIMAL_PLACES if foreign else MAX_DECIMAL_PLACES
+
     today = today_ist()
     row_left_cache: dict[int, str | None] = {}
     date_cell_cache: dict[int, _DateCell] = {}
@@ -287,7 +389,7 @@ def _evaluate(
     def _qty_has_value(raw: str) -> bool:
         if not raw or not raw.strip():
             return False
-        parsed, err = _number_lookup(raw, number_cache)
+        parsed, err = _number_lookup(raw, number_cache, places)
         return not (err is None and parsed is not None and parsed == 0)
     for row in table.rows:
         n = row.row_number
@@ -599,7 +701,6 @@ def _evaluate(
     requested_order = mapping.get("date_order")
     requested_order = str(requested_order).lower() if requested_order else None
     date_order, date_question, date_missing = _resolve_date_order(
-        table,
         date_rows,
         date_col,
         date_heading,
@@ -636,6 +737,7 @@ def _evaluate(
 
     # One catalogue index per request.
     index = _catalogue_index(conn, requested_kind)
+    held_foreign = _foreign_holdings(conn, currency) if foreign else {}
     effective_instruments: dict[str, dict[str, Any]] = {}
 
     # Only a share known under a different ISIN conflicts; one held without an ISIN is the same one.
@@ -675,7 +777,7 @@ def _evaluate(
     # Register every non-ISIN instrument question, even when it already has an answer.
     instrument_questions: dict[str, dict[str, Any]] = {}
     row_instrument_key: dict[int, str] = {}
-    if name_col is not None or ticker_col is not None:
+    if not foreign and (name_col is not None or ticker_col is not None):
         for row, _ft, _q, _b in active_rows:
             n = row.row_number
             row_isin = _cell(row, isin_col).upper() if isin_col is not None else ""
@@ -712,7 +814,7 @@ def _evaluate(
         value: dict[str, Any] | None = None
         exact_matches: list[_CatalogueEntry] = []
         if isinstance(supplied, Mapping) and (
-            supplied.get("isin") or supplied.get("existing")
+            supplied.get("isin") or supplied.get("existing") or supplied.get("different")
         ):
             value = dict(supplied)
             effective_instruments[key] = value
@@ -720,11 +822,23 @@ def _evaluate(
             norm = _norm_key(label)
             if source == "ticker":
                 exact_matches = index.by_ticker.get(norm, [])
+                # Never auto-attach an ISIN-less share/ETF ticker to an Indian-ISIN catalogue
+                # row (#327): keep the match in `candidates` so the user confirms or chooses a
+                # different share. Non-equity/ETF kinds (e.g. SGB) keep exact auto-match.
+                if (
+                    len(exact_matches) == 1
+                    and (
+                        requested_kind not in ("equity", "etf", "shares_etf")
+                        or not exact_matches[0].isin
+                    )
+                ):
+                    value = {**_entry_dict(exact_matches[0]), "auto": True}
+                    effective_instruments[key] = value
             else:
                 exact_matches = index.by_name.get(norm, [])
-            if len(exact_matches) == 1:
-                value = _entry_dict(exact_matches[0])
-                effective_instruments[key] = value
+                if len(exact_matches) == 1:
+                    value = {**_entry_dict(exact_matches[0]), "auto": True}
+                    effective_instruments[key] = value
         q["value"] = value
         q["candidates"] = _candidates_for(label, index, exact_matches)
         raw_isin = str((value or {}).get("isin") or "").strip().upper()
@@ -748,7 +862,7 @@ def _evaluate(
                 value = {**value, "isin": clean_isin}
                 q["value"] = value
                 effective_instruments[key] = value
-        elif not value.get("existing"):
+        elif not value.get("existing") and not value.get("different"):
             missing.append(f"Choose the instrument for {_quoted(label)} or enter its ISIN.")
     instrument_questions_list = list(instrument_questions.values())
 
@@ -769,7 +883,7 @@ def _evaluate(
                 raw_charge = _cell(row, charge_col)
                 if not raw_charge:
                     continue
-                value, _err = _number_lookup(raw_charge, number_cache)
+                value, _err = _number_lookup(raw_charge, number_cache, places)
                 if value is None or value != 0:
                     return True
         return False
@@ -881,7 +995,7 @@ def _evaluate(
             if event_type is None:
                 if type_source == "quantity_sign":
                     raw_q = _cell(row, quantity_col)
-                    parsed_q, err = _number_lookup(raw_q, number_cache) if raw_q else (None, "invalid")
+                    parsed_q, err = _number_lookup(raw_q, number_cache, places) if raw_q else (None, "invalid")
                     if parsed_q is None or parsed_q == 0:
                         continue
                     event_type = "SELL" if parsed_q < 0 else "BUY"
@@ -894,7 +1008,7 @@ def _evaluate(
                     if buy_present == sell_present:
                         continue
                     raw_q = buy_raw if buy_present else sell_raw
-                    parsed_q, err = _number_lookup(raw_q, number_cache)
+                    parsed_q, err = _number_lookup(raw_q, number_cache, places)
                     if parsed_q is None or parsed_q == 0:
                         continue
                     event_type = "BUY" if buy_present else "SELL"
@@ -909,7 +1023,7 @@ def _evaluate(
                 raw_q = _cell(row, quantity_col)
                 if not raw_q:
                     continue
-                parsed_q, _err = _number_lookup(raw_q, number_cache)
+                parsed_q, _err = _number_lookup(raw_q, number_cache, places)
                 if parsed_q is None or parsed_q <= 0:
                     continue
                 qty_v = parsed_q
@@ -919,7 +1033,7 @@ def _evaluate(
                 raw_fee = _cell(row, fee_col)
                 if not raw_fee:
                     continue
-                val, _err = _number_lookup(raw_fee, number_cache)
+                val, _err = _number_lookup(raw_fee, number_cache, places)
                 if val is None or (val < 0 and not charges_are_credits):
                     bad = True
                     break
@@ -929,7 +1043,7 @@ def _evaluate(
             if stt_col is not None:
                 raw_stt = _cell(row, stt_col)
                 if raw_stt:
-                    val, _err = _number_lookup(raw_stt, number_cache)
+                    val, _err = _number_lookup(raw_stt, number_cache, places)
                     if val is None or (val < 0 and not charges_are_credits):
                         continue
                     charges_v += val
@@ -938,13 +1052,13 @@ def _evaluate(
             if price_col is not None:
                 raw_price = _cell(row, price_col)
                 if raw_price:
-                    val, _err = _number_lookup(raw_price, number_cache)
+                    val, _err = _number_lookup(raw_price, number_cache, places)
                     if val is not None:
                         price_v = abs(val)
             if amount_col is not None:
                 raw_amount = _cell(row, amount_col)
                 if raw_amount:
-                    val, _err = _number_lookup(raw_amount, number_cache)
+                    val, _err = _number_lookup(raw_amount, number_cache, places)
                     if val is not None:
                         amount_v = val
             if amount_v is None or price_v is None:
@@ -1066,7 +1180,7 @@ def _evaluate(
                 if not raw_qty:
                     errors.add(f"Row {row_number}, {qty_heading}: the quantity is blank.")
                     continue
-                signed_qty, num_err = _number_lookup(raw_qty, number_cache)
+                signed_qty, num_err = _number_lookup(raw_qty, number_cache, places)
                 if signed_qty is None:
                     errors.add(
                         f"Row {row_number}, {qty_heading}: {_quoted(raw_qty)} "
@@ -1098,7 +1212,7 @@ def _evaluate(
                     )
                     continue
                 if buy_present:
-                    buy_val, num_err = _number_lookup(buy_raw, number_cache)
+                    buy_val, num_err = _number_lookup(buy_raw, number_cache, places)
                     if buy_val is None:
                         errors.add(
                             f"Row {row_number}, {buy_heading}: {_quoted(buy_raw)} "
@@ -1118,7 +1232,7 @@ def _evaluate(
                         continue
                     event_type, qty = "BUY", buy_val
                 else:
-                    sell_val, num_err = _number_lookup(sell_raw, number_cache)
+                    sell_val, num_err = _number_lookup(sell_raw, number_cache, places)
                     if sell_val is None:
                         errors.add(
                             f"Row {row_number}, {sell_heading}: {_quoted(sell_raw)} "
@@ -1142,7 +1256,7 @@ def _evaluate(
             if not raw_qty:
                 errors.add(f"Row {row_number}, {qty_heading}: the quantity is blank.")
                 continue
-            qty_val, num_err = _number_lookup(raw_qty, number_cache)
+            qty_val, num_err = _number_lookup(raw_qty, number_cache, places)
             if qty_val is None:
                 errors.add(
                     f"Row {row_number}, {qty_heading}: {_quoted(raw_qty)} "
@@ -1190,7 +1304,7 @@ def _evaluate(
             raw_fee = _cell(row, fee_col)
             if not raw_fee:
                 continue
-            raw_fee_value, num_err = _number_lookup(raw_fee, number_cache)
+            raw_fee_value, num_err = _number_lookup(raw_fee, number_cache, places)
             if raw_fee_value is None:
                 errors.add(
                     f"Row {row_number}, {columns[fee_col]}: {_quoted(raw_fee)} "
@@ -1212,7 +1326,7 @@ def _evaluate(
         if stt_col is not None:
             raw_stt = _cell(row, stt_col)
             if raw_stt:
-                raw_stt_value, num_err = _number_lookup(raw_stt, number_cache)
+                raw_stt_value, num_err = _number_lookup(raw_stt, number_cache, places)
                 if raw_stt_value is None:
                     errors.add(
                         f"Row {row_number}, {columns[stt_col]}: {_quoted(raw_stt)} "
@@ -1241,7 +1355,7 @@ def _evaluate(
         if price_col is not None:
             raw_price = _cell(row, price_col)
             if raw_price:
-                raw_price_value, num_err = _number_lookup(raw_price, number_cache)
+                raw_price_value, num_err = _number_lookup(raw_price, number_cache, places)
                 if raw_price_value is None:
                     errors.add(
                         f"Row {row_number}, {price_heading}: {_quoted(raw_price)} "
@@ -1252,7 +1366,7 @@ def _evaluate(
         if amount_col is not None:
             raw_amount = _cell(row, amount_col)
             if raw_amount:
-                raw_amount_value, num_err = _number_lookup(raw_amount, number_cache)
+                raw_amount_value, num_err = _number_lookup(raw_amount, number_cache, places)
                 if raw_amount_value is None:
                     errors.add(
                         f"Row {row_number}, {amount_heading}: {_quoted(raw_amount)} "
@@ -1260,17 +1374,47 @@ def _evaluate(
                     )
                     continue
                 amount_value = raw_amount_value
+        if foreign:
+            price = _round_to(price, Decimal("0.00000001"))
+            amount_value = _round_to(amount_value, Decimal("0.01"))
+            fees_total = _round_to(fees_total, Decimal("0.01"))
         if price is None and amount_value is None:
             errors.add(f"Row {row_number}, {amount_heading}: enter a price or an amount.")
             continue
 
+        raw_row_account = _cell(row, account_col) if account_col is not None else ""
+        try:
+            row_account = normalize_account_name(raw_row_account) if raw_row_account else ""
+        except IngestionError as exc:
+            errors.add(f"Row {row_number}, {columns[account_col]}: {exc}")
+            continue
+        if requested_kind == "mutual_fund":
+            acc_kind = "mf_folio"
+            ext_id = row_account or account_name
+            institution = account_name or "Mutual Fund"
+        else:
+            acc_kind = "demat"
+            ext_id = row_account or account_name
+            institution = account_name or "Broker"
+        ext_id = normalize_reported_account(acc_kind, ext_id)
         # Instrument resolution.
         row_isin = _cell(row, isin_col).upper() if isin_col is not None else ""
         row_name = _cell(row, name_col) if name_col is not None else ""
         row_ticker = _cell(row, ticker_col).upper() if ticker_col is not None else ""
         instrument: ParsedInstrument | None = None
         provisional = False
-        if row_isin:
+        if foreign:
+            if not row_ticker:
+                errors.add(f"Row {row_number}, {columns[ticker_col]}: enter a ticker.")
+                continue
+            instrument = us_share(row_ticker)
+            if _held_as_etf(held_foreign.get(instrument.ticker, []), institution, ext_id):
+                instrument = replace(
+                    instrument, kind="etf", instrument_key=f"ETF:{instrument.ticker}"
+                )
+            if row_name:
+                instrument = replace(instrument, name=row_name)
+        elif row_isin:
             isin_heading = columns[isin_col] if isin_col is not None else "ISIN"
             clean_isin = valid_isin(row_isin)
             if clean_isin is None:
@@ -1372,14 +1516,21 @@ def _evaluate(
                 existing_by_ticker: _CatalogueEntry | None = None
                 existing_by_name: _CatalogueEntry | None = None
                 # A row/choice with an ISIN is matched by ISIN only, never by a ticker or name
-                # belonging to another ISIN.
-                if existing is None and clean_isin is None and spec.get("existing"):
+                # belonging to another ISIN. And an `existing: true` choice without an ISIN only
+                # matches existing ISIN-less rows (never an Indian-ISIN catalogue row, #327).
+                if existing is None and clean_isin is None and spec.get("existing") and not spec.get("different"):
                     if row_ticker:
-                        opts = index.by_ticker.get(_norm_key(row_ticker), [])
+                        opts = [
+                            c for c in index.by_ticker.get(_norm_key(row_ticker), [])
+                            if not c.isin and c.currency.strip().upper() == "INR"
+                        ]
                         if len(opts) == 1:
                             existing_by_ticker = opts[0]
                     if existing_by_ticker is None and row_name:
-                        opts = index.by_name.get(_norm_key(row_name), [])
+                        opts = [
+                            c for c in index.by_name.get(_norm_key(row_name), [])
+                            if not c.isin and c.currency.strip().upper() == "INR"
+                        ]
                         if len(opts) == 1:
                             existing_by_name = opts[0]
                 base_existing = existing or existing_by_ticker or existing_by_name
@@ -1446,41 +1597,42 @@ def _evaluate(
                         currency=base_existing.currency,
                     )
                 else:
+                    from chavanni.core.tax.fund_class import is_indian_isin
+
                     inst_ticker = (spec_ticker or safe_row_ticker or "").strip().upper() or None
                     inst_name = str(spec_name or row_name or inst_ticker or clean_isin or "").strip()
+                    default_exch = (
+                        "NSE"
+                        if (
+                            kind == "sgb"
+                            or (kind in ("equity", "etf") and is_indian_isin(clean_isin))
+                        )
+                        else None
+                    )
                     instrument = ParsedInstrument(
                         instrument_key=clean_isin or f"{kind.upper()}:{inst_ticker or inst_name.upper()}",
                         kind=kind,
                         isin=clean_isin,
                         amfi_code=None,
                         ticker=inst_ticker,
-                        exchange="NSE" if kind in ("equity", "etf", "sgb") else None,
+                        exchange=default_exch,
                         name=inst_name or inst_ticker or clean_isin or "Instrument",
+                        different_share=bool(spec.get("different")),
                     )
+                # A match made without asking is marked "auto": it is not the user's answer, also
+                # when the panel sends the mapping back.
+                if spec.get("existing") and not spec.get("auto") and not instrument.isin:
+                    instrument = replace(instrument, chosen_existing=True)
                 effective_instruments[key] = {
                     "isin": instrument.isin,
                     "ticker": instrument.ticker,
                     "name": instrument.name,
                     "kind": instrument.kind,
-                    **({"existing": True} if instrument.isin is None else {}),
+                    **({"different": True} if spec.get("different") else ({"existing": True} if instrument.isin is None else {})),
+                    **({"auto": True} if spec.get("auto") else {}),
                 }
         assert instrument is not None
 
-        raw_row_account = _cell(row, account_col) if account_col is not None else ""
-        try:
-            row_account = normalize_account_name(raw_row_account) if raw_row_account else ""
-        except IngestionError as exc:
-            errors.add(f"Row {row_number}, {columns[account_col]}: {exc}")
-            continue
-        if requested_kind == "mutual_fund":
-            acc_kind = "mf_folio"
-            ext_id = row_account or account_name
-            institution = account_name or "Mutual Fund"
-        else:
-            acc_kind = "demat"
-            ext_id = row_account or account_name
-            institution = account_name or "Broker"
-        ext_id = normalize_reported_account(acc_kind, ext_id)
         acc_key = account_key(acc_kind, institution, ext_id)
         if acc_key not in accounts:
             accounts[acc_key] = ParsedAccount(
@@ -1500,6 +1652,10 @@ def _evaluate(
             )
             if better_name is not None:
                 events_instruments[instrument.instrument_key] = replace(first, name=better_name)
+        if not provisional:
+            events_instruments[instrument.instrument_key] = events_instruments[
+                instrument.instrument_key
+            ].also_listed_as(row_ticker, instrument.ticker)
         txn_id = _cell(row, txn_col) if txn_col is not None else ""
         records.append(
             {
@@ -1690,52 +1846,6 @@ def _evaluate(
                     )
                     continue
             instrument = rec["instrument"]
-            if rec.get("provisional"):
-                if len(sample_rows) < 5:
-                    sample_rows.append(
-                        {
-                            "date": _format_date_sample(rec["trade_date"]),
-                            "event_type": "Buy" if event_type == "BUY" else "Sell",
-                            "name": instrument.name,
-                            "quantity": _plain_dec(qty),
-                            "price": _plain_dec(price_final),
-                            "amount": _money_text(amount_final),
-                            "fees": _money_text(fees_total),
-                            "stt": _money_text(stt_value) if stt_value != 0 else None,
-                        }
-                    )
-                continue
-            detail: dict[str, Any] = {}
-            if stt_value != 0:
-                detail["stt"] = format(stt_value, "f")
-            if rec["txn_id"]:
-                detail["transaction_id"] = rec["txn_id"]
-            dedup = compute_dedup_key(
-                event_type=event_type,
-                instrument_key=instrument.instrument_key,
-                trade_date=rec["trade_date"],
-                quantity=qty,
-                amount=amount_final,
-                external_ref=rec["txn_id"] or None,
-            )
-            occ = seen_occ[(rec["account_key"], dedup)]
-            seen_occ[(rec["account_key"], dedup)] += 1
-            event = ParsedEvent(
-                account_key=rec["account_key"],
-                instrument_key=instrument.instrument_key,
-                event_type=event_type,
-                trade_date=rec["trade_date"],
-                settle_date=None,
-                quantity=qty,
-                price=price_final,
-                amount=amount_final,
-                fees=fees_total,
-                dedup_key=dedup,
-                occurrence_index=occ,
-                detail=detail,
-                description=f"Mapped {event_type} {instrument.name}",
-            )
-            events.append(event)
             if len(sample_rows) < 5:
                 sample_rows.append(
                     {
@@ -1749,6 +1859,45 @@ def _evaluate(
                         "stt": _money_text(stt_value) if stt_value != 0 else None,
                     }
                 )
+            if rec.get("provisional"):
+                continue
+            detail: dict[str, Any] = {}
+            if stt_value != 0:
+                detail["stt"] = format(stt_value, "f")
+            if rec["txn_id"]:
+                detail["transaction_id"] = rec["txn_id"]
+            dedup = compute_dedup_key(
+                event_type=event_type,
+                # A foreign file doesn't say share or ETF, so the key must not turn on which
+                # of the two the ledger happens to hold.
+                instrument_key=(
+                    f"EQUITY:{instrument.ticker}" if foreign else instrument.instrument_key
+                ),
+                trade_date=rec["trade_date"],
+                quantity=qty,
+                amount=amount_final,
+                external_ref=rec["txn_id"] or None,
+                currency=currency,
+            )
+            occ = seen_occ[(rec["account_key"], dedup)]
+            seen_occ[(rec["account_key"], dedup)] += 1
+            event = ParsedEvent(
+                account_key=rec["account_key"],
+                instrument_key=instrument.instrument_key,
+                event_type=event_type,
+                trade_date=rec["trade_date"],
+                settle_date=None,
+                quantity=qty,
+                price=price_final,
+                amount=amount_final,
+                fees=fees_total,
+                currency=currency,
+                dedup_key=dedup,
+                occurrence_index=occ,
+                detail=detail,
+                description=f"Mapped {event_type} {instrument.name}",
+            )
+            events.append(event)
 
     # Left-out summaries and warnings.
     left_out: list[dict[str, Any]] = [
@@ -1806,6 +1955,8 @@ def _evaluate(
         "amount_basis": amount_basis,
         "charges_are_credits": charges_are_credits,
     }
+    if foreign:
+        output_mapping["currency"] = currency
     plan: dict[str, Any] = {
         "file_kind": table.kind,
         "file_kind_label": table.kind_label,
@@ -2081,41 +2232,16 @@ def parse_with_recipe(
     )
 
 
-def parse_with_saved_mapping(
-    conn: sqlite3.Connection,
-    raw_bytes: bytes,
-    filename: str,
-) -> ParsedStatement | None:
-    """Use the newest saved mapping whose column signature fits this CSV/XLSX file."""
-    from chavanni.core.ingest.models import ChildWorkerError
-
-    try:
-        table = load_table(raw_bytes, filename)
-    except ChildWorkerError:
-        raise
-    except IngestionError:
-        return None
-    if table.sheet_question or not table.columns:
-        return None
-    row = find_saved_mapping(conn, table.kind, table.columns)
-    if row is None:
-        return None
-    return _parse_table_with_saved_row(conn, table, row)
-
-
 def _has_saved_excel_mapping(conn: sqlite3.Connection) -> bool:
-    try:
-        row = conn.execute(
-            """
-            SELECT 1 FROM column_mappings cm
-            JOIN import_files f ON f.id = cm.import_file_id
-            WHERE cm.file_kind = 'excel' AND f.status = 'committed'
-            LIMIT 1
-            """
-        ).fetchone()
-        return row is not None
-    except sqlite3.Error:
-        return False
+    row = conn.execute(
+        """
+        SELECT 1 FROM column_mappings cm
+        JOIN import_files f ON f.id = cm.import_file_id
+        WHERE cm.file_kind = 'excel' AND f.status = 'committed'
+        LIMIT 1
+        """
+    ).fetchone()
+    return row is not None
 
 
 def parse_with_saved_mapping_or_recipe(
@@ -2189,7 +2315,7 @@ def parse_with_saved_mapping_or_recipe(
 
     try:
         table = load_table(raw_bytes, filename)
-    except ChildWorkerError:
+    except (ChildWorkerError, DamagedTextError):
         raise
     except IngestionError:
         return None
@@ -2218,7 +2344,7 @@ def parse_with_saved_mapping_or_recipe(
             saved_matches: list[tuple[LoadedTable, sqlite3.Row]] = []
             for cand in loaded_sheets:
                 row = find_saved_mapping(conn, cand.kind, cand.columns)
-                if row is not None:
+                if row is not None and not _dollar_recipe_replaces(conn, cand, row):
                     saved_matches.append((cand, row))
             if len(saved_matches) == 1:
                 cand, row = saved_matches[0]
@@ -2249,7 +2375,7 @@ def parse_with_saved_mapping_or_recipe(
     if not table.columns:
         return None
     row = find_saved_mapping(conn, table.kind, table.columns)
-    if row is not None:
+    if row is not None and not _dollar_recipe_replaces(conn, table, row):
         return _parse_table_with_saved_row(conn, table, row)
     if table.hidden_sheet:
         return None
@@ -2263,6 +2389,20 @@ def parse_with_saved_mapping_or_recipe(
     if len(matches) > 1:
         raise RecipeAmbiguousError(matches)
     return None
+
+
+def _dollar_recipe_replaces(
+    conn: sqlite3.Connection, table: LoadedTable, row: sqlite3.Row
+) -> bool:
+    """A saved mapping reads rupees; a recipe for the same columns says they are not."""
+    if str((_saved_payload(row) or {}).get("currency") or "INR") != "INR":
+        return False
+    from chavanni.core.ingest.recipes.store import matching_enabled_recipes
+
+    return any(
+        recipe.currency != "INR" and recipe.sheet in (None, table.selected_sheet)
+        for recipe in matching_enabled_recipes(conn, table.kind, table.raw_columns)
+    )
 
 
 def parse(
@@ -2283,7 +2423,7 @@ def parse(
         data,
         filename or "upload.csv",
         context.mapping,
-        from_saved=bool(context.saved_mapping),
+        from_saved=False,
     )
 
 
@@ -2313,7 +2453,6 @@ __all__ = [
     "load_table",
     "parse_mapped",
     "parse_with_recipe",
-    "parse_with_saved_mapping",
     "parse_with_saved_mapping_or_recipe",
     "save_mapping",
 ]

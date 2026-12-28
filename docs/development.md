@@ -13,32 +13,64 @@ pnpm --dir frontend test:e2e:install
 pnpm --dir frontend build
 ```
 
+## Worktrees
+
+When running multiple branches or coding agents side by side, give each task its own worktree instead of sharing the main checkout:
+
+```bash
+./scripts/worktree.sh create feat/my-change          # branch off origin/main + parallel offline dep sync
+./scripts/worktree.sh pr 123 [--bootstrap]           # detached worktree for reviewing PR #123 (no dep install until --bootstrap)
+./scripts/worktree.sh bootstrap [--build]            # sync .venv, apps/imap-cas/.venv and frontend/node_modules in parallel
+./scripts/worktree.sh status                         # list worktrees, dirty state and installed deps
+./scripts/worktree.sh clean [--apply] [--all-detached]  # preview (or with --apply, remove) clean merged worktrees
+./scripts/worktree.sh remove <path-or-branch>        # remove one finished secondary worktree explicitly
+```
+
+`bootstrap` tries `--offline` first against your local `uv` and `pnpm` caches (about 2 seconds on a warm machine) and falls back to online sync only on cache misses. `clean` is preview-only by default and skips fresh branches sitting at `origin/main` so parallel agents do not remove each other's new worktrees. `.gitattributes` sets `CHANGELOG.md merge=union` so parallel branches appending under `[Unreleased]` merge cleanly locally (review `git diff CHANGELOG.md` after merging in case two branches edited the same existing line).
+
 ## Run it on throwaway data
 
-`chavanni` uses your real ledger by default, and `chavanni start` upgrades it to the branch's database version. Set both folders first, and reuse the same two in any other terminal:
+`chavanni` uses your real ledger by default, and `chavanni start` upgrades it to the branch's database version. To spin up an isolated server on a free ephemeral port with temporary data/config folders and automatic cleanup of only its own PID (safe for parallel runs, with no hardcoded port `8765` or `pkill`):
+
+```bash
+./scripts/throwaway.sh --seed-demo                   # stay attached; prints CHAVANNI_URL and CHAVANNI_SESSION_ID
+./scripts/throwaway.sh --seed-demo -- sh -c 'curl -sf "$CHAVANNI_URL/api/health"'
+```
+
+Or run `chavanni start` directly with both throwaway folders set (reusing the same two in any other terminal) and choose **Explore with sample data** for screenshots:
 
 ```bash
 export CHAVANNI_DATA_DIR="$(mktemp -d)" CHAVANNI_CONFIG_DIR="$(mktemp -d)"
 uv run chavanni start
 ```
 
-Choose **Explore with sample data** for screenshots.
-
 ## Run the checks
 
-While working, run only the tests near your change:
+While working, run only the tests near your change (use `./scripts/pytest.sh` instead of bare `uv run pytest` for multi-file or full Python runs so pytest runs in parallel):
 
 ```bash
-uv run pytest tests/tax
+./scripts/check.sh static                                    # parallel ruff, privacy, unused code, copies, imap-cas, OpenAPI, tsc, Vitest, build + size
+./scripts/pytest.sh tests/tax                                # parallel pytest (set CHAVANNI_PYTEST_WORKERS=4 if running side by side)
 pnpm --dir frontend exec vitest run src/lib
-pnpm --dir frontend build && pnpm --dir frontend exec playwright test e2e/review-queue.spec.ts
+./scripts/check.sh browser e2e/review-queue.spec.ts          # pass --no-build as first arg to reuse a fresh build
+./scripts/update-openapi.sh                                  # regenerate frontend/src/api/schema.d.ts safely
 ```
 
-Before opening a PR, run the full check suite — ruff lint, privacy scan of tracked files, pytest suite, OpenAPI TypeScript schema drift check, TypeScript typecheck, Vitest component tests, Vite production build, first-page JavaScript size check, and Playwright browser tests:
+The static checks fail on code nothing uses, copied functions and hidden errors, so they don't pile up:
+
+- **Python code nothing uses** (`scripts/check_dead_code.py`): delete it. Code only tests use counts as unused. If a library or a name in a string calls it, add `# noqa: V103 -- why` with the code from the output.
+- **Copied Python functions** (`scripts/check_copied_functions.py`): keep one copy and import it. Shared test helpers go in `tests/support/`. After removing an old copy from `tests/`, run it with `--shrink`.
+- **Hidden Python errors** (`scripts/check_hidden_errors.py`): code that catches a database error, or any error at all, must raise, log or use it, or say in a comment there why losing it is safe.
+- **Unused Python parameters** (ruff's `ARG` rules): remove them. If a caller needs the shape, start the name with `_`, or add `# noqa: ARG001 -- why` where a framework reads it.
+- **Frontend files, exports and packages nothing uses** (`pnpm --dir frontend unused`): delete them. Mark a deliberate export `/** @public why */`; list a package that only a script uses in `frontend/knip.jsonc`.
+
+Before opening a PR, run the full check suite — static checks in parallel, then non-speed pytest and Playwright browser tests side by side, then speed tests alone:
 
 ```bash
 ./scripts/check.sh
 ```
+
+`pnpm --dir frontend build` stages Vite's output into a sibling temporary directory and replaces `src/chavanni/web/static` via two instant same-filesystem renames under an ownership-checked swap lock, keeping the previous build intact if Vite fails and avoiding the multi-second empty-directory window of `emptyOutDir`.
 
 ## Frontend commands
 
@@ -75,13 +107,17 @@ Tests assert behaviour, data, privacy, and accessibility contracts. Do not pin p
 - a home-folder path (`/home/<user>/`, `/Users/<user>/`)
 - a private hostname or address (`.lan`, `.local`, `.internal`, `.home.arpa`, `.ts.net`, RFC 1918, and Tailscale IPs)
 
-Findings are printed masked. Sample PANs, public hosts, and skipped files go in `scripts/privacy-allowlist.txt`; a line can carry `privacy-scan: allow`. A personal domain the scan cannot recognise can be listed as a regular expression in the untracked file `.git/info/private-patterns`. Binary files (a NUL byte in the first 8 KB: PDF, XLSX, images, UTF-16 text) are skipped, so do not rely on this to protect committed statements.
+Findings are printed masked. Sample PANs, public hosts, and skipped files go in `scripts/privacy-allowlist.txt`; a line can carry `privacy-scan: allow`. Pass `--include-untracked` to scan new untracked (non-ignored) files before staging them. A personal domain the scan cannot recognise can be listed as a regular expression in the untracked file `.git/info/private-patterns`. Binary files (a NUL byte in the first 8 KB: PDF, XLSX, images, UTF-16 text) are skipped, so do not rely on this to protect committed statements.
 
 ## CI
 
-GitHub Actions (`.github/workflows/ci.yml`) runs the parts of `scripts/check.sh` side by side, plus a fresh install, on every pull request and push to `main`. Python tests run in both `TZ=UTC` and `TZ=Asia/Kolkata`. You can run one part locally with `./scripts/check.sh static`, `python`, `browser` or `docs`.
+GitHub Actions (`.github/workflows/ci.yml`) runs the parts of `scripts/check.sh` side by side, plus direct and Docker fresh-install checks, on every pull request and push to `main`. The full Python suite runs sharded in `TZ=UTC` (with speed tests run once unsharded); `TZ=Asia/Kolkata` runs the full suite on `main` and releases and the clock/core/feeds/MCP/web/column-mapping subset on pull requests, while Playwright shards run across both timezones. You can run one part locally with `./scripts/check.sh static`, `python`, `browser` or `docs`.
 
-A pull request that changes only `docs/`, top-level `.md` files or the issue and PR templates runs just the `docs` part. `main` requires a single check, **CI passed**, which fails unless every job that should have run passed.
+A pull request that changes only `docs/`, top-level `.md` files (except `README.md` and `THIRD_PARTY_NOTICES.md`, which are build inputs), or the issue and PR templates runs just the `docs` part. Test-only pull requests whose changed files are all ignored by `.dockerignore` skip the redundant Docker image rebuild. `main` requires a single check, **CI passed**, which fails unless every job that should have run passed.
+
+Pull requests also get GitHub's dependency review, which fails when one adds a package version with a known high or critical vulnerability.
+
+Pin every action to a full commit SHA with its version in a comment (`uses: owner/action@<sha> # v1.2.3`), because a tag can be moved to different code.
 
 The `windows` job runs on `windows-latest` whenever the full checks run. It runs the Python tests natively (without the `speed` tests, and in the runner's UTC zone only), builds the unsigned Windows ZIP with `desktop/windows/build_windows.ps1`, runs `scripts/check_windows_package.py` on it, and uploads only the ZIP and its `.sha256` file as the `desktop-windows-x64` artifact. It publishes nothing, and `release.yml` doesn't use it yet.
 
@@ -92,8 +128,8 @@ The `windows` job runs on `windows-latest` whenever the full checks run. It runs
 Releases are created by pushing a version tag; nothing is published from a branch. Update `CHANGELOG.md` with a concise release section for the version (crediting external PR contributors by name/handle on the changes they contributed, since that section is used as the GitHub Release notes), keep the version in sync in `pyproject.toml`, `uv.lock`, `src/chavanni/__init__.py`, and `frontend/package.json`, commit to `main` after CI passes, then push the tag:
 
 ```bash
-git tag -a v0.5.0 -m "Chavanni 0.5.0"
-git push origin v0.5.0
+git tag -a v0.7.0 -m "Chavanni 0.7.0"
+git push origin v0.7.0
 ```
 
 Pushing a `vMAJOR.MINOR.PATCH` tag runs `.github/workflows/release.yml`, which:
@@ -101,8 +137,8 @@ Pushing a `vMAJOR.MINOR.PATCH` tag runs `.github/workflows/release.yml`, which:
 1. Refuses unless the tag matches all version declarations and `CHANGELOG.md` has a bulleted section for that version.
 2. Runs the full `CI` workflow (`.github/workflows/ci.yml`) on the tagged commit in parallel with desktop builds, gating GHCR image publishing and the final GitHub Release on CI passing.
 3. Builds and pushes a multi-arch (`linux/amd64`, `linux/arm64`) image to `ghcr.io/shantanugoel/chavanni`, tagged with version, `MAJOR.MINOR`, and `latest` (prerelease tags skip `latest`), and verifies anonymous pullability.
-4. Builds, signs/notarizes, and smoke-tests the macOS arm64 DMG (`Chavanni-<version>-macos-arm64.dmg`) and builds/smoke-tests the Linux x86_64 `.deb` and `.tar.gz` packages.
-5. Creates the GitHub Release with that version's changelog highlights, container pull command, desktop artifacts, and `SHA256SUMS.txt`.
+4. Builds, signs/notarizes, and smoke-tests the macOS arm64 DMG (`Chavanni-<version>-macos-arm64.dmg`) and builds/smoke-tests the Linux x86_64 `.deb` and `.tar.gz` packages. It also signs the DMG for **Update and restart** and writes `appcast.xml`, which tells the Mac app where the new version is. The frontend is built in a separate job without secrets, and the Apple keys are deleted before the smoke test runs. The Python build and dependency install still run beside those keys.
+5. Creates the GitHub Release with that version's changelog highlights, download links, desktop artifacts, and `SHA256SUMS.txt`. Read the notes first with `python3 scripts/release_notes.py <version>`.
 
 A failed verification, CI, image, or desktop packaging job stops the release before the GitHub Release is created.
 
@@ -149,3 +185,6 @@ Signed and notarized macOS releases in `.github/workflows/release.yml` require t
 - `APPLE_NOTARY_KEY_BASE64` — base64-encoded App Store Connect API `.p8` private key
 - `APPLE_NOTARY_KEY_ID` — App Store Connect API Key ID
 - `APPLE_NOTARY_ISSUER_ID` — App Store Connect API Issuer ID (UUID)
+- `SPARKLE_PRIVATE_KEY` — signs Mac updates. Its public half is `SUPublicEDKey` in `desktop/macos/Info.plist.template`. The maintainer's login Keychain has the original, as account `chavanni_sparkle`; print the public half with Sparkle's `generate_keys --account chavanni_sparkle -p`
+
+The Mac app updates itself with [Sparkle](https://sparkle-project.org). `build_macos.sh` pins its version and checksum. A new minimum macOS version goes in both `Info.plist.template` and `scripts/mac_appcast.py`.
