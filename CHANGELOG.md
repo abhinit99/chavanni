@@ -41,7 +41,7 @@ Notable, user-readable changes for each Chavanni release, newest first. Each ver
 - **Holdings:** after a split or bonus, **Enter price by hand** no longer starts with the adjusted price. Saving it unchanged used to divide the price again, by [AjanRaj](https://github.com/ajanraj) (#511).
 - **Corporate actions:** the preview of a split or bonus no longer shows notes about unrelated mergers, or another person's account in one person's view, by [AjanRaj](https://github.com/ajanraj) (#512).
 
-Other contributors: [Tejesh](https://github.com/tejavision) (#515)
+Other contributors: [Tejesh](https://github.com/tejavision) (#515), [Rakshith Nettar](https://github.com/RakshithNM) (#506)
 
 ## [0.7.0] - 2026-12-27
 
