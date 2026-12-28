@@ -196,7 +196,7 @@ def tree(root: Path) -> set[Path]:
     return {p.relative_to(root) for p in root.rglob("*")}
 
 
-def check_tray(python: list[object], env: dict[str, str], profile: Path, app: Path) -> None:
+def check_tray(python: list[object], env: dict[str, str], profile: Path, app: Path, current: str) -> None:
     data, config = Path(env["CHAVANNI_DATA_DIR"]), Path(env["CHAVANNI_CONFIG_DIR"])
     identity = run(python + ["-c", PREPARE], env, profile, 90)
     assert len(identity) == 32, identity
@@ -213,7 +213,7 @@ def check_tray(python: list[object], env: dict[str, str], profile: Path, app: Pa
     pre = list((data / "backups" / "pre-upgrade").glob("*.db"))
     daily = list((data / "backups" / "daily").glob("*.db"))
     assert len(pre) == len(daily) == 1, (pre, daily)
-    for path, version in ((pre[0], "0.4.0"), (daily[0], "0.5.0"), (data / "chavanni.db", "0.5.0")):
+    for path, version in ((pre[0], "0.4.0"), (daily[0], current), (data / "chavanni.db", current)):
         db = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
         try:
             assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",), path
@@ -221,7 +221,7 @@ def check_tray(python: list[object], env: dict[str, str], profile: Path, app: Pa
             assert row == (version,), (path, row)
         finally:
             db.close()
-    step(f"tray launcher: {' → '.join(line.split(':')[0] for line in out.splitlines())}; both backups intact")
+    step(f"tray launcher: {' -> '.join(line.split(':')[0] for line in out.splitlines())}; both backups intact")
 
 
 def main() -> int:
@@ -267,7 +267,7 @@ def main() -> int:
         step("workers: Excel import and the bundled WASM plugin")
 
         check_server(python, env, profile, static)
-        check_tray(python, env, profile, app)
+        check_tray(python, env, profile, app, info["version"])
         before = run(python + ["-c", READ_ID], env, profile, 60)
         app.rename(work / "moved again")
         after = run([work / "moved again" / "python" / "python.exe", "-I", "-B", "-X", "utf8", "-c", READ_ID], env, profile, 60)
