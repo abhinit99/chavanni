@@ -6,6 +6,43 @@ import type { OverviewNavigate } from "../../lib/overview";
 import { Button, Card } from "../ui";
 
 type OverviewResponse = components["schemas"]["OverviewResponse"];
+type OverviewHoldingDto = components["schemas"]["OverviewHoldingDto"];
+
+const MoverRow: React.FC<{
+  holding: OverviewHoldingDto;
+  privacy: boolean;
+  onNavigate: OverviewNavigate;
+}> = ({ holding: h, privacy, onNavigate }) => (
+  <button
+    type="button"
+    onClick={() => onNavigate("holdings", { instrumentId: h.instrument_id })}
+    className="w-full py-2 flex items-center justify-between gap-2 text-left hover:bg-surface-hover rounded-item px-1.5 -mx-1.5 motion-colors"
+  >
+    <div className="min-w-0">
+      <div className="text-base font-semibold truncate">{h.name}</div>
+      <div className="text-xs text-ink-muted">
+        <Money value={h.market_value} privacy={privacy} /> · {h.weight_pct}%
+      </div>
+    </div>
+    <div className="text-right shrink-0 text-sm font-semibold">
+      <Money
+        value={h.unrealized_gain}
+        privacy={privacy}
+        signed
+        showArrow
+        pct={h.unrealized_gain_pct}
+      />
+    </div>
+  </button>
+);
+
+/** What the holdings missing from the movers lack, naming only the gaps there are. */
+function leftOutGaps(data: OverviewResponse): string {
+  if (!(data.rate_missing_count > 0)) return "unknown cost or no price";
+  return data.unpriced_count > data.rate_missing_count
+    ? "unknown cost, no price or no exchange rate"
+    : "unknown cost or no exchange rate";
+}
 
 export const OverviewMovers: React.FC<{
   data: OverviewResponse;
@@ -35,28 +72,12 @@ export const OverviewMovers: React.FC<{
                 ) : (
                   <div className="divide-y divide-rule">
                     {topGainers.map((h) => (
-                      <button
+                      <MoverRow
                         key={h.instrument_id}
-                        type="button"
-                        onClick={() => onNavigate("holdings", { instrumentId: h.instrument_id })}
-                        className="w-full py-2 flex items-center justify-between gap-2 text-left hover:bg-surface-hover rounded-item px-1.5 -mx-1.5 motion-colors"
-                      >
-                        <div className="min-w-0">
-                          <div className="text-base font-semibold truncate">{h.name}</div>
-                          <div className="text-xs text-ink-muted">
-                            <Money value={h.market_value} privacy={privacy} /> · {h.weight_pct}%
-                          </div>
-                        </div>
-                        <div className="text-right shrink-0 text-sm font-semibold">
-                          <Money
-                            value={h.unrealized_gain}
-                            privacy={privacy}
-                            signed
-                            showArrow
-                            pct={h.unrealized_gain_pct}
-                          />
-                        </div>
-                      </button>
+                        holding={h}
+                        privacy={privacy}
+                        onNavigate={onNavigate}
+                      />
                     ))}
                   </div>
                 )}
@@ -75,28 +96,12 @@ export const OverviewMovers: React.FC<{
                   </div>
                   <div className="divide-y divide-rule">
                     {topLosers.map((h) => (
-                      <button
+                      <MoverRow
                         key={h.instrument_id}
-                        type="button"
-                        onClick={() => onNavigate("holdings", { instrumentId: h.instrument_id })}
-                        className="w-full py-2 flex items-center justify-between gap-2 text-left hover:bg-surface-hover rounded-item px-1.5 -mx-1.5 motion-colors"
-                      >
-                        <div className="min-w-0">
-                          <div className="text-base font-semibold truncate">{h.name}</div>
-                          <div className="text-xs text-ink-muted">
-                            <Money value={h.market_value} privacy={privacy} /> · {h.weight_pct}%
-                          </div>
-                        </div>
-                        <div className="text-right shrink-0 text-sm font-semibold">
-                          <Money
-                            value={h.unrealized_gain}
-                            privacy={privacy}
-                            signed
-                            showArrow
-                            pct={h.unrealized_gain_pct}
-                          />
-                        </div>
-                      </button>
+                        holding={h}
+                        privacy={privacy}
+                        onNavigate={onNavigate}
+                      />
                     ))}
                   </div>
                 </Card>
@@ -105,12 +110,12 @@ export const OverviewMovers: React.FC<{
                   <div className="space-y-1.5">
                     <div className="flex items-center gap-2 text-base font-semibold text-gain">
                       <ShieldCheck className="w-4 h-4" />
-                      <span>Portfolio Health · All holdings in profit</span>
+                      <span>No holding is below its cost</span>
                     </div>
                     <p className="text-sm text-ink-muted leading-relaxed">
                       {data.cost_unknown_count > 0 || data.unpriced_count > 0
-                        ? `Every priced position with a known cost in ${data.scope_label} currently trades above its FIFO cost basis. Holdings with unknown cost or no price are not included.`
-                        : `Every priced position in ${data.scope_label} currently trades above its FIFO cost basis.`}{" "}
+                        ? `Every priced position with a known cost in ${data.scope_label} is worth its FIFO cost or more. Holdings with ${leftOutGaps(data)} are not included.`
+                        : `Every priced position in ${data.scope_label} is worth its FIFO cost or more.`}{" "}
                       Check LTCG exemption harvesting headroom or inspect look-through overlap.
                     </p>
                   </div>

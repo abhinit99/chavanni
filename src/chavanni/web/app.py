@@ -8,10 +8,11 @@ import math
 import os
 import secrets
 import socket
+import sqlite3
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 from fastapi import (
     FastAPI,
@@ -26,12 +27,15 @@ from chavanni.core.config import Config, ConfigHolder
 from chavanni.core.data_mode import DataModeController
 from chavanni.core.db.restore import DatabaseAccessLock
 from chavanni.core.diagnostics import ensure_ring_handler_attached
+from chavanni.core.install_kind import build_version
 from chavanni.core.ledger.cache import LedgerCache
+from chavanni.core.permissions import DATABASE_BUSY, is_database_busy
 from chavanni.core.scheduler import ManagedScheduler
+from chavanni.core.updates import BackgroundUpdateCheck
 from chavanni.mcp.server import create_http_mcp_asgi, create_mcp_server
 from chavanni.web.auth import sweep_handoff_files
 from chavanni.web.rate_limit import AuthRateLimits
-from chavanni.web.request_limits import BodyTooLargeError, RequestLimitsMiddleware
+from chavanni.web.request_limits import BodyTooLargeError, RequestLimitsMiddleware, is_token_path
 from chavanni.web.restore_coordinator import (
     PostRestoreReloadError,
     RestoreCoordinator,
@@ -45,6 +49,7 @@ from chavanni.web.routes import (
     exports,
     ext,
     extensions,
+    fx,
     health,
     imports,
     jobs,
@@ -56,8 +61,9 @@ from chavanni.web.routes import (
     settings,
     spa,
     tax,
+    updates,
 )
-from chavanni.web.runtime_state import WEB_LOCK_FILENAME as WEB_LOCK_FILENAME
+from chavanni.web.routes.ext import plain_validation_text
 from chavanni.web.runtime_state import (
     RuntimeHeartbeat,
     RuntimeRecord,
@@ -70,13 +76,18 @@ from chavanni.web.security_headers import (
     SecurityHeadersMiddleware,
     add_security_headers,
     internal_error_response,
+    send_response_for_scope,
 )
 
 log = logging.getLogger(__name__)
 
 
 class AllowedHostMiddleware:
-    """Refuse any HTTP request whose Host header does not exactly match `allowed_host`."""
+    """Refuse any HTTP request whose Host header does not exactly match `allowed_host`.
+
+    Connected apps may also use `127.0.0.1` and `localhost`: not every program can find
+    `chavanni.localhost` on Linux. That is for the paths that take a token only, never the session.
+    """
 
     def __init__(self, app: ASGIApp, allowed_host: str) -> None:
         self.app = app
@@ -86,6 +97,8 @@ class AllowedHostMiddleware:
             if normalized.endswith(":80")
             else frozenset({normalized})
         )
+        port = normalized.rpartition(":")[2]
+        self._token_hosts = self._allowed | {f"127.0.0.1:{port}", f"localhost:{port}"}
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
@@ -94,8 +107,9 @@ class AllowedHostMiddleware:
                 for k, v in scope.get("headers", [])
                 if k.lower() == b"host"
             ]
-            if len(hosts) != 1 or hosts[0] not in self._allowed:
-                path = scope.get("path", "")
+            path = scope.get("path", "")
+            allowed = self._token_hosts if is_token_path(path) else self._allowed
+            if len(hosts) != 1 or hosts[0] not in allowed:
                 response = PlainTextResponse(
                     "Host not allowed.",
                     status_code=403,
@@ -105,33 +119,9 @@ class AllowedHostMiddleware:
                     },
                 )
                 response.raw_headers = add_security_headers(list(response.raw_headers), path)
-                if scope.get("method") == "HEAD":
-                    async def send_headers_only(message: dict[str, Any]) -> None:
-                        if message["type"] == "http.response.body":
-                            message = {**message, "body": b""}
-                        await send(message)
-
-                    await response(scope, receive, send_headers_only)
-                else:
-                    await response(scope, receive, send)
+                await send_response_for_scope(response, scope, receive, send)
                 return
         await self.app(scope, receive, send)
-
-
-@contextlib.contextmanager
-def _single_web_process_lock(cfg: Config):
-    """Refuse a second web server on the same data folder (the rate limits are in memory)."""
-    lock = WebProcessLock.acquire(cfg)
-    if lock is None:
-        raise RuntimeError(
-            "Another Chavanni web server is already using this data folder. Run only one web "
-            "server process per data folder: the recovery-key and bootstrap-token rate limits "
-            "are kept in memory, so separate workers would not share them."
-        )
-    try:
-        yield lock
-    finally:
-        lock.release()
 
 
 def _tighten_data_permissions(cfg: Config) -> None:
@@ -250,7 +240,6 @@ def create_app(
             lambda: config_holder.current,
             poll_seconds=scheduler_poll_seconds,
             shutdown_timeout=job_shutdown_timeout,
-            emit_stdout=False,
         )
 
     @contextlib.asynccontextmanager
@@ -295,6 +284,7 @@ def create_app(
                     started_at=started_at,
                     updated_at=now_iso,
                     instance_id=effective_instance_id,
+                    version=build_version(),
                 )
             elif held_web_lock is not None and effective_instance_id:
                 existing = read_runtime_record(cur_cfg)
@@ -310,6 +300,7 @@ def create_app(
                         started_at=existing.started_at,
                         updated_at=now_iso,
                         instance_id=existing.instance_id,
+                        version=build_version(),
                     )
 
             if runtime_record is not None:
@@ -376,6 +367,17 @@ def create_app(
     )
     app.add_exception_handler(Exception, internal_error_response)
 
+    @app.exception_handler(sqlite3.OperationalError)
+    async def _database_busy_error(
+        request: Request, exc: sqlite3.OperationalError
+    ) -> JSONResponse:
+        if not is_database_busy(exc):
+            raise exc  # for `internal_error_response`, with its traceback in the log
+        log.warning("%s %s gave up: %s", request.method, request.url.path, exc)
+        resp = JSONResponse(status_code=503, content={"detail": DATABASE_BUSY})
+        resp.raw_headers = add_security_headers(list(resp.raw_headers), request.url.path)
+        return resp
+
     @app.exception_handler(BodyTooLargeError)
     async def _body_too_large_error(
         request: Request, _exc: BodyTooLargeError
@@ -403,6 +405,10 @@ def create_app(
     async def _request_validation_error(
         request: Request, exc: RequestValidationError
     ) -> JSONResponse:
+        if request.url.path.startswith("/api/ext/"):
+            return JSONResponse(
+                status_code=400, content={"detail": plain_validation_text(exc.errors())}
+            )
         errors = _json_safe_error_value(exc.errors())
         if request.url.path.startswith("/api/alerts/webhook") and isinstance(errors, list):
             sanitized = []
@@ -439,6 +445,7 @@ def create_app(
     app.state.data_mode = data_mode
     app.state.auth_limits = AuthRateLimits()
     app.state.ledger_cache = ledger_cache
+    app.state.update_check = BackgroundUpdateCheck()
     app.state.launch_mode = launch_mode
     app.state.instance_id = instance_id
     app.state.expected_host = expected_host
@@ -463,10 +470,7 @@ def create_app(
     app.add_middleware(RestoreGateMiddleware, coordinator=restore_coordinator)
     # Added after other app middlewares so every response gets the headers, including static files,
     # the mounted /mcp app, restore gate 503s and refusals from the request-limits middleware.
-    app.add_middleware(
-        SecurityHeadersMiddleware,
-        config_getter=lambda: config_holder.current,
-    )
+    app.add_middleware(SecurityHeadersMiddleware)
     if expected_host:
         # Added LAST so it is outermost, before even SecurityHeadersMiddleware (its own 403
         # responses still attach security headers via add_security_headers).
@@ -491,6 +495,8 @@ def create_app(
     app.include_router(tax.income_router)
     app.include_router(portfolio.search_router)
     app.include_router(settings.router)
+    app.include_router(fx.router)
+    app.include_router(updates.router)
     app.include_router(exports.router)
     app.include_router(ext.router)
     app.include_router(extensions.router)

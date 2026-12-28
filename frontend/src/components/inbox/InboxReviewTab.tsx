@@ -13,16 +13,20 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import type { components } from "../../api/schema";
 import { ApiError, apiBlob, apiJson } from "../../lib/api";
 import { downloadBlob } from "../../lib/download";
-import { formatIst } from "../../lib/istDate";
+import { formatDayMonth, formatIst } from "../../lib/istDate";
 import { isBalanceAsset } from "../../lib/manualAccounts";
+import { hidesEventUnitsAndPrice } from "../../lib/holdingsPanel";
 import { maskPan, maskPanText } from "../../lib/pan";
 import { maskInrText } from "../../lib/privacy";
 import { sourceKindLabel } from "../../lib/sourceLabels";
 import { Money } from "../money/Money";
 import { PanText } from "../common/PanText";
 import { ResultMessage } from "../common/ResultMessage";
-import { Badge, Button, Card, Checkbox, Input, NativeSelect } from "../ui";
+import { Badge, Button, Callout, Card, Checkbox, Input, NativeSelect } from "../ui";
 import type { Tone } from "../ui";
+import { formatUnits, groupDigits } from "../../lib/units";
+import { eventTypeLabel } from "../../lib/labels";
+import { BeforeAfter, HoldingImpactList, noneHeld } from "./HoldingImpactList";
 
 type PanDto = components["schemas"]["PanDto"];
 type ReviewItemSummaryDto = components["schemas"]["ReviewItemSummaryDto"];
@@ -93,6 +97,8 @@ const AMOUNT_FIELDS = new Set([
   "employer_amount",
   "voluntary_amount",
   "taxable_corpus",
+  "salary_tax_withheld",
+  "employer_tax_inr_per_share",
 ]);
 /** A stored value of a proposed edit or deletion, exact, or masked in privacy mode. */
 function rowValue(
@@ -105,7 +111,8 @@ function rowValue(
   // The units of a balance asset can be rupees too.
   const isAmount =
     AMOUNT_FIELDS.has(field) || (field === "quantity" && isBalanceAsset(op.instrument_kind ?? ""));
-  return privacy && isAmount ? "₹ •••••" : String(value);
+  if (privacy && isAmount) return "₹ •••••";
+  return field === "quantity" || AMOUNT_FIELDS.has(field) ? groupDigits(String(value)) : String(value);
 }
 
 /** A connected app wrote this, so any number in it can be an amount. */
@@ -124,7 +131,7 @@ function appText(
   return privacy ? maskInrText(safe) : safe;
 }
 
-export const InboxReviewTab: React.FC<{
+const InboxReviewTab: React.FC<{
   pans: PanDto[];
   privacy: boolean;
   reviewQueueVersion?: string;
@@ -144,6 +151,7 @@ export const InboxReviewTab: React.FC<{
 }) => {
   const [items, setItems] = useState<ReviewItemSummaryDto[]>([]);
   const [loadingList, setLoadingList] = useState(true);
+  const [listError, setListError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [detail, setDetail] = useState<ReviewItemDetailDto | null>(null);
   const [preview, setPreview] = useState<ReviewPreviewResponse | null>(null);
@@ -157,37 +165,48 @@ export const InboxReviewTab: React.FC<{
   const [passwordRequired, setPasswordRequired] = useState(false);
   const [columnsMessage, setColumnsMessage] = useState<string | null>(null);
   const detailReqSeqRef = useRef(0);
+  const listReqSeqRef = useRef(0);
+  const onQueueStatusRef = useRef(onQueueStatus);
+  onQueueStatusRef.current = onQueueStatus;
   const listRef = useRef<HTMLDivElement>(null);
   const detailRef = useRef<HTMLDivElement>(null);
   const showDetailWhenLoaded = useRef(false);
 
   const loadList = useCallback(async () => {
+    const reqId = ++listReqSeqRef.current;
     setLoadingList(true);
     try {
       const res = await apiJson<ReviewItemListResponse>("/api/review-items?state=all");
+      if (listReqSeqRef.current !== reqId) return;
+      setListError(null);
       setItems(res.items);
-      onQueueStatus?.(res.pending_count, res.review_queue_version);
+      onQueueStatusRef.current?.(res.pending_count, res.review_queue_version);
       setSelectedId((prev) => {
         if (prev !== null && res.items.some((it) => it.id === prev)) return prev;
         const firstPending = res.items.find((it) => it.state === "pending");
         return firstPending ? firstPending.id : res.items[0]?.id ?? null;
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load review queue.");
+      if (listReqSeqRef.current !== reqId) return;
+      setListError(err instanceof Error ? err.message : "The server did not answer.");
     } finally {
-      setLoadingList(false);
+      if (listReqSeqRef.current === reqId) setLoadingList(false);
     }
-  }, [onQueueStatus]);
+  }, []);
 
   useEffect(() => {
     void loadList();
   }, [loadList, reviewQueueVersion]);
 
   const loadDetailAndPreview = useCallback(
-    async (itemId: number, choicesOverride?: Record<string, unknown>) => {
+    async (
+      itemId: number,
+      choicesOverride?: Record<string, unknown>,
+      { keepError = false }: { keepError?: boolean } = {}
+    ) => {
       const reqId = ++detailReqSeqRef.current;
       setLoadingDetail(true);
-      setError(null);
+      if (!keepError) setError(null);
       setStaleMessage(null);
       setPasswordRequired(false);
       setColumnsMessage(null);
@@ -237,6 +256,21 @@ export const InboxReviewTab: React.FC<{
       setPreview(null);
     }
   }, [selectedId, loadDetailAndPreview]);
+
+  // The open item was approved, rejected or undone somewhere else: show what it is now.
+  useEffect(() => {
+    if (busyAction !== null || detail === null || detail.id !== selectedId) return;
+    const listed = items.find((it) => it.id === detail.id);
+    if (listed && listed.state !== detail.state && listed.updated_at > detail.updated_at) {
+      void loadDetailAndPreview(detail.id, undefined, { keepError: true });
+    }
+  }, [items, detail, selectedId, busyAction, loadDetailAndPreview]);
+
+  /** Say why an action failed. A refusal can mean that the item has changed, so reload the list. */
+  const actionFailed = async (err: unknown, fallback: string) => {
+    setError(err instanceof Error ? err.message : fallback);
+    if (err instanceof ApiError && err.status === 409) await loadList();
+  };
 
   // On a phone the detail is below the whole list, so go to it after a tap on an item.
   const showDetail = () => {
@@ -303,7 +337,7 @@ export const InboxReviewTab: React.FC<{
       if (needsColumnsMatched(err)) {
         setPreview(null);
         setColumnsMessage(msg);
-      } else setError(msg);
+      } else await actionFailed(err, msg);
     } finally {
       if (detailReqSeqRef.current === reqId) {
         setBusyAction(null);
@@ -343,7 +377,7 @@ export const InboxReviewTab: React.FC<{
             : "This preview is out of date. Refresh preview to review the latest impact."
         );
       } else {
-        setError(err instanceof Error ? err.message : "Failed to approve item.");
+        await actionFailed(err, "Failed to approve item.");
       }
     } finally {
       setBusyAction(null);
@@ -367,7 +401,7 @@ export const InboxReviewTab: React.FC<{
       await loadList();
       await onMutated?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to reject item.");
+      await actionFailed(err, "Failed to reject item.");
     } finally {
       setBusyAction(null);
     }
@@ -388,7 +422,7 @@ export const InboxReviewTab: React.FC<{
       await loadDetailAndPreview(updated.id);
       await onMutated?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to reopen item.");
+      await actionFailed(err, "Failed to reopen item.");
     } finally {
       setBusyAction(null);
     }
@@ -408,7 +442,7 @@ export const InboxReviewTab: React.FC<{
       await loadList();
       await onMutated?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to undo item.");
+      await actionFailed(err, "Failed to undo item.");
     } finally {
       setBusyAction(null);
     }
@@ -449,6 +483,17 @@ export const InboxReviewTab: React.FC<{
     (o) => o.status === "stale" && !excludedSet.has(o.index)
   ).length;
 
+  const applyExcludedIndices = (nextSet: Set<number>) => {
+    const nextChoices: Record<string, unknown> = {
+      ...ownerChoices,
+      excluded_indices: Array.from(nextSet).sort((a, b) => a - b),
+      confirm_shortfall: false,
+      confirmed_shortfalls_signature: "",
+    };
+    setOwnerChoices(nextChoices);
+    void refreshPreview(nextChoices);
+  };
+
   const toggleOpIndex = (op: ReviewChangeSetOpEffectDto) => {
     if (!detail || detail.state !== "pending") return;
     const nextSet = new Set(excludedSet);
@@ -468,14 +513,7 @@ export const InboxReviewTab: React.FC<{
         nextSet.delete(idx);
       }
     }
-    const nextChoices: Record<string, unknown> = {
-      ...ownerChoices,
-      excluded_indices: Array.from(nextSet).sort((a, b) => a - b),
-      confirm_shortfall: false,
-      confirmed_shortfalls_signature: "",
-    };
-    setOwnerChoices(nextChoices);
-    void refreshPreview(nextChoices);
+    applyExcludedIndices(nextSet);
   };
 
   const untickAllStaleRows = () => {
@@ -493,14 +531,7 @@ export const InboxReviewTab: React.FC<{
         }
       }
     }
-    const nextChoices: Record<string, unknown> = {
-      ...ownerChoices,
-      excluded_indices: Array.from(nextSet).sort((a, b) => a - b),
-      confirm_shortfall: false,
-      confirmed_shortfalls_signature: "",
-    };
-    setOwnerChoices(nextChoices);
-    void refreshPreview(nextChoices);
+    applyExcludedIndices(nextSet);
   };
 
   const panConfirmations =
@@ -509,6 +540,9 @@ export const InboxReviewTab: React.FC<{
     (ownerChoices.depository_answers as Record<string, string> | undefined) ?? {};
   const conflictResolutions =
     (ownerChoices.conflict_resolutions as Record<string, string> | undefined) ?? {};
+  const instrumentAnswers =
+    (ownerChoices.instrument_answers as Record<string, string> | undefined) ?? {};
+  const confirmForeignRupees = Boolean(ownerChoices.confirm_foreign_isin_rupees);
   const missingPan = Boolean(
     (stmtPrev?.unconfirmed_accounts ?? []).some(
       (u) => !u.is_secondary_joint_copy && u.pan_required && !panConfirmations[u.account_key]
@@ -519,13 +553,24 @@ export const InboxReviewTab: React.FC<{
       (g) => g.needs_answer && !depositoryAnswers[g.group_key]
     )
   );
+  const missingInstrumentAnswers = Boolean(
+    (stmtPrev?.instrument_questions ?? []).some((q) => !instrumentAnswers[q.instrument_key])
+  );
+  const missingForeignRupees = Boolean(
+    stmtPrev?.foreign_isin_rupee_confirmation_needed && !confirmForeignRupees
+  );
   const canApprove =
     detail?.state === "pending" &&
     preview !== null &&
     !loadingDetail &&
     !staleMessage &&
     busyAction === null &&
-    (detail.kind === "statement" ? !missingPan && !missingDepository : Boolean(csPrev?.can_apply));
+    (detail.kind === "statement"
+      ? !missingPan &&
+        !missingDepository &&
+        !missingInstrumentAnswers &&
+        !missingForeignRupees
+      : Boolean(csPrev?.can_apply));
 
   return (
     <div className="space-y-4">
@@ -540,11 +585,29 @@ export const InboxReviewTab: React.FC<{
         </ResultMessage>
       )}
 
+      {listError && !(loadingList && items.length === 0) && (
+        <Callout
+          tone="error"
+          title={
+            items.length === 0
+              ? "The review queue couldn't be loaded"
+              : "This list couldn't be refreshed, so it may be out of date"
+          }
+          action={
+            <Button size="sm" icon={<RefreshCw />} onClick={() => void loadList()} loading={loadingList}>
+              Try again
+            </Button>
+          }
+        >
+          {listError}
+        </Callout>
+      )}
+
       {loadingList && items.length === 0 ? (
         <Card className="p-6 text-base text-ink-muted">
           Loading review queue…
         </Card>
-      ) : items.length === 0 ? (
+      ) : items.length === 0 && listError ? null : items.length === 0 ? (
         <Card className="p-6 text-center space-y-2">
           <p className="text-md font-semibold">Nothing waiting for review</p>
           <p className="text-sm text-ink-muted max-w-lg mx-auto">
@@ -572,6 +635,7 @@ export const InboxReviewTab: React.FC<{
                       <button
                         type="button"
                         onClick={() => selectItem(it.id)}
+                        aria-current={selectedId === it.id ? "true" : undefined}
                         className={`w-full text-left p-2.5 rounded-box border motion-colors ${
                           selectedId === it.id
                             ? "border-accent bg-accent-soft"
@@ -579,7 +643,7 @@ export const InboxReviewTab: React.FC<{
                         }`}
                       >
                         <div className="flex items-start justify-between gap-2">
-                          <span className="text-base font-semibold break-words">
+                          <span className="min-w-0 text-base font-semibold wrap-anywhere">
                             {appText(it.title, it.change_set_kind, privacy)}
                           </span>
                           <Badge
@@ -620,6 +684,7 @@ export const InboxReviewTab: React.FC<{
                       <button
                         type="button"
                         onClick={() => selectItem(it.id)}
+                        aria-current={selectedId === it.id ? "true" : undefined}
                         className={`w-full text-left p-2.5 rounded-box border motion-colors ${
                           selectedId === it.id
                             ? "border-accent bg-accent-soft"
@@ -627,7 +692,7 @@ export const InboxReviewTab: React.FC<{
                         }`}
                       >
                         <div className="flex items-start justify-between gap-2">
-                          <span className="text-base font-medium break-words">
+                          <span className="min-w-0 text-base font-medium wrap-anywhere">
                             {appText(it.title, it.change_set_kind, privacy)}
                           </span>
                           <Badge tone={stateTone(it.state)} className="shrink-0 capitalize">
@@ -654,9 +719,9 @@ export const InboxReviewTab: React.FC<{
             ) : (
               <Card className="p-5 space-y-4">
                 <div className="flex flex-wrap items-start justify-between gap-3 border-b border-rule pb-3">
-                  <div className="space-y-1">
+                  <div className="min-w-0 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <h2 className="text-lg font-semibold break-words">
+                      <h2 className="min-w-0 text-lg font-semibold wrap-anywhere">
                         {appText(detail.title, detail.change_set_kind, privacy)}
                       </h2>
                       <Badge tone={stateTone(detail.state)} className="shrink-0 capitalize">
@@ -888,9 +953,9 @@ export const InboxReviewTab: React.FC<{
                             }}
                             className="mt-0.5 accent-accent"
                           />
-                          <div className="text-sm">
+                          <div className="min-w-0 text-sm">
                             <div className="flex flex-wrap items-center gap-1.5 font-semibold">
-                              <span>{appText(opt.label, detail.change_set_kind, privacy)}</span>
+                              <span className="min-w-0 wrap-anywhere">{appText(opt.label, detail.change_set_kind, privacy)}</span>
                               {opt.inferred_from_prices && (
                                 <Badge tone="warning">
                                   Inferred from prices
@@ -920,7 +985,7 @@ export const InboxReviewTab: React.FC<{
                         className="p-3 rounded-box border-l-2 border-accent bg-surface text-sm space-y-1"
                       >
                         <div className="flex flex-wrap items-center gap-2 font-semibold">
-                          <span>{appText(ev.source, detail.change_set_kind, privacy)}</span>
+                          <span className="min-w-0 wrap-anywhere">{appText(ev.source, detail.change_set_kind, privacy)}</span>
                           {ev.url && (
                             <a
                               href={ev.url}
@@ -934,7 +999,7 @@ export const InboxReviewTab: React.FC<{
                           )}
                         </div>
                         {ev.quote && (
-                          <p className="text-ink-muted italic">
+                          <p className="text-ink-muted italic wrap-anywhere">
                             &ldquo;{appText(ev.quote, detail.change_set_kind, privacy)}&rdquo;
                           </p>
                         )}
@@ -997,23 +1062,28 @@ export const InboxReviewTab: React.FC<{
                             <div className="text-2xs uppercase text-ink-muted">
                               Cost basis
                             </div>
-                            <div className="text-sm font-semibold">
-                              <Money value={csPrev.overall_impact.before_cost} privacy={privacy} /> →{" "}
-                              <Money value={csPrev.overall_impact.after_cost} privacy={privacy} />
+                            <div className="text-sm tabular-nums">
+                              <BeforeAfter
+                                money
+                                before={csPrev.overall_impact.before_cost}
+                                after={csPrev.overall_impact.after_cost}
+                                delta={csPrev.overall_impact.delta_cost}
+                                privacy={privacy}
+                                noneBefore={noneHeld(csPrev.account_impacts, "before_units")}
+                                noneAfter={noneHeld(csPrev.account_impacts, "after_units")}
+                              />
                             </div>
                           </div>
                           <div className="p-2.5 rounded-box border border-rule bg-surface">
                             <div className="text-2xs uppercase text-ink-muted">
                               Realized gains
                             </div>
-                            <div className="text-sm font-semibold">
-                              <Money
-                                value={csPrev.overall_impact.before_realized_gain}
-                                privacy={privacy}
-                              />{" "}
-                              →{" "}
-                              <Money
-                                value={csPrev.overall_impact.after_realized_gain}
+                            <div className="text-sm tabular-nums">
+                              <BeforeAfter
+                                money
+                                before={csPrev.overall_impact.before_realized_gain}
+                                after={csPrev.overall_impact.after_realized_gain}
+                                delta={csPrev.overall_impact.delta_realized_gain}
                                 privacy={privacy}
                               />
                             </div>
@@ -1022,14 +1092,12 @@ export const InboxReviewTab: React.FC<{
                             <div className="text-2xs uppercase text-ink-muted">
                               Estimated tax
                             </div>
-                            <div className="text-sm font-semibold">
-                              <Money
-                                value={csPrev.overall_impact.before_estimated_tax}
-                                privacy={privacy}
-                              />{" "}
-                              →{" "}
-                              <Money
-                                value={csPrev.overall_impact.after_estimated_tax}
+                            <div className="text-sm tabular-nums">
+                              <BeforeAfter
+                                money
+                                before={csPrev.overall_impact.before_estimated_tax}
+                                after={csPrev.overall_impact.after_estimated_tax}
+                                delta={csPrev.overall_impact.delta_estimated_tax}
                                 privacy={privacy}
                               />
                             </div>
@@ -1137,7 +1205,7 @@ export const InboxReviewTab: React.FC<{
                                           <div className="font-semibold">
                                             <span className="font-mono-code">#{op.event_id}</span>{" "}
                                             · {op.trade_date} ·{" "}
-                                            <span className="font-mono-code">{op.event_type}</span>{" "}
+                                            {eventTypeLabel(op.event_type ?? "")}{" "}
                                             · {op.instrument_name || "Transaction"}
                                           </div>
                                           {op.account_label && (
@@ -1163,7 +1231,11 @@ export const InboxReviewTab: React.FC<{
                                     {(op.field_diffs ?? []).length > 0 && (
                                       <div className="pl-6 flex flex-wrap gap-2 text-sm">
                                         {(op.field_diffs ?? []).map((d, di) => (
-                                          <Badge key={di} code>
+                                          // Not a Badge: a badge never wraps, and these are long on a phone.
+                                          <span
+                                            key={di}
+                                            className="min-w-0 max-w-full wrap-anywhere rounded-badge border border-rule bg-surface-sunken px-1.5 py-0.5 font-mono text-xs text-ink-muted"
+                                          >
                                             <span className="text-ink-muted">
                                               {d.field}:
                                             </span>{" "}
@@ -1179,7 +1251,7 @@ export const InboxReviewTab: React.FC<{
                                                 (derived)
                                               </span>
                                             )}
-                                          </Badge>
+                                          </span>
                                         ))}
                                       </div>
                                     )}
@@ -1230,7 +1302,7 @@ export const InboxReviewTab: React.FC<{
                                           <div className="font-semibold">
                                             <span className="font-mono-code">#{op.event_id}</span>{" "}
                                             · {op.trade_date} ·{" "}
-                                            <span className="font-mono-code">{op.event_type}</span>{" "}
+                                            {eventTypeLabel(op.event_type ?? "")}{" "}
                                             · {op.instrument_name || "Transaction"}
                                           </div>
                                           {op.account_label && (
@@ -1263,7 +1335,9 @@ export const InboxReviewTab: React.FC<{
                                     )}
                                     {(op.linked_event_ids ?? []).length > 0 && (
                                       <p className="pl-6 text-xs text-warning">
-                                        Linked NPS scheme change: also deletes leg{" "}
+                                        {op.linked_group_id?.startsWith("rsu:")
+                                          ? "Linked RSU cover sale: also deletes cover sale "
+                                          : "Linked NPS scheme change: also deletes leg "}
                                         {(op.linked_event_ids ?? [])
                                           .map((id) => `#${id}`)
                                           .join(", ")}
@@ -1371,91 +1445,22 @@ export const InboxReviewTab: React.FC<{
                     )}
 
                     {(csPrev.account_impacts ?? []).length > 0 && (
-                      <div className="space-y-1.5">
-                        <h3 className="text-sm font-semibold uppercase tracking-wider text-ink-muted">
-                          Before → After impact (as of {csPrev.as_of})
-                        </h3>
-                        <div className="border border-rule rounded-box overflow-x-auto" tabIndex={0}>
-                          <table className="cv-ledger-table text-sm">
-                            <thead>
-                              <tr>
-                                <th>Account</th>
-                                <th>Owner</th>
-                                <th>Instrument</th>
-                                <th className="num">Before units / bal</th>
-                                <th className="num">After units / bal</th>
-                                <th className="num">Change</th>
-                                <th className="num">Before cost</th>
-                                <th className="num">After cost</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {(csPrev.account_impacts ?? []).map((imp) => (
-                                <tr key={`${imp.account_id}-${imp.instrument_id}`}>
-                                  <td className="font-medium">{imp.account_label}</td>
-                                  <td>
-                                    {imp.owner_pan_masked ? (
-                                      <PanText pan={imp.owner_pan_masked} privacy={privacy} />
-                                    ) : (
-                                      <span className="text-ink-muted">Unassigned</span>
-                                    )}
-                                  </td>
-                                  <td>
-                                    <div className="font-medium">{imp.instrument_name}</div>
-                                    {imp.isin && (
-                                      <div className="font-mono-code text-xs text-ink-muted">
-                                        {imp.isin}
-                                      </div>
-                                    )}
-                                    {imp.impact_kind === "custom" &&
-                                      (imp.before_value || imp.after_value) && (
-                                        <div className="text-xs text-ink-muted">
-                                          Stated value:{" "}
-                                          <Money
-                                            value={imp.before_value ?? "0.00"}
-                                            privacy={privacy}
-                                          />{" "}
-                                          →{" "}
-                                          <Money
-                                            value={imp.after_value ?? "0.00"}
-                                            privacy={privacy}
-                                          />
-                                        </div>
-                                      )}
-                                  </td>
-                                  <td className="num font-mono-code">
-                                    {imp.impact_kind === "cash" ? (
-                                      <Money value={imp.before_units} privacy={privacy} />
-                                    ) : (
-                                      imp.before_units
-                                    )}
-                                  </td>
-                                  <td className="num font-mono-code font-semibold">
-                                    {imp.impact_kind === "cash" ? (
-                                      <Money value={imp.after_units} privacy={privacy} />
-                                    ) : (
-                                      imp.after_units
-                                    )}
-                                  </td>
-                                  <td className="num font-mono-code">
-                                    {imp.impact_kind === "cash" ? (
-                                      <Money value={imp.delta_units} privacy={privacy} />
-                                    ) : (
-                                      imp.delta_units
-                                    )}
-                                  </td>
-                                  <td className="num">
-                                    <Money value={imp.before_cost} privacy={privacy} />
-                                  </td>
-                                  <td className="num">
-                                    <Money value={imp.after_cost} privacy={privacy} />
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
+                      <section className="space-y-1.5">
+                        <div className="flex flex-wrap items-baseline justify-between gap-x-3">
+                          <h3 className="text-sm font-semibold uppercase tracking-wider text-ink-muted">
+                            {detail.needs_details ? "What you hold now" : "What changes"}
+                          </h3>
+                          <span className="text-xs text-ink-muted">
+                            As of {formatDayMonth(csPrev.as_of)}
+                          </span>
                         </div>
-                      </div>
+                        <HoldingImpactList
+                          impacts={csPrev.account_impacts ?? []}
+                          privacy={privacy}
+                          currentOnly={detail.needs_details}
+                          saidAbove={csOps.map((op) => op.description).join(" ")}
+                        />
+                      </section>
                     )}
                   </div>
                 )}
@@ -1567,7 +1572,7 @@ export const InboxReviewTab: React.FC<{
                     {(stmtPrev.warnings ?? []).length > 0 && (
                       <div className="p-3 rounded-box border border-warning/60 bg-warning-soft text-sm space-y-1">
                         {(stmtPrev.warnings ?? []).map((w, i) => (
-                          <p key={i}>{w}</p>
+                          <p key={i}>{privacy ? maskInrText(w) : w}</p>
                         ))}
                       </div>
                     )}
@@ -1675,6 +1680,120 @@ export const InboxReviewTab: React.FC<{
                       </div>
                     )}
 
+                    {(stmtPrev.instrument_questions ?? []).length > 0 && (
+                      <div className="p-3 bg-surface-raised border border-rule rounded-box space-y-2.5">
+                        <h3 className="text-xs font-semibold uppercase tracking-wide text-ink-muted">
+                          Confirm matching shares
+                        </h3>
+                        {(stmtPrev.instrument_questions ?? []).map((q) => {
+                          const chosen = instrumentAnswers[q.instrument_key] || "";
+                          const candidateList =
+                            (q.candidates?.length ?? 0) > 0
+                              ? q.candidates!
+                              : q.candidate_instrument_id != null && q.candidate_name
+                                ? [
+                                    {
+                                      instrument_id: q.candidate_instrument_id,
+                                      name: q.candidate_name,
+                                      ticker: q.ticker ?? null,
+                                      isin: q.candidate_isin ?? null,
+                                      exchange: q.candidate_exchange ?? null,
+                                      currency: "INR",
+                                    },
+                                  ]
+                                : [];
+                          return (
+                            <div
+                              key={q.instrument_key}
+                              className="flex flex-wrap items-center justify-between gap-2 text-sm"
+                            >
+                              <div>
+                                <div className="font-medium">
+                                  {q.ticker || q.incoming_name} ({q.row_count} row
+                                  {q.row_count === 1 ? "" : "s"})
+                                </div>
+                                <div className="text-xs text-ink-muted">{q.prompt}</div>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                {candidateList.map((cand) => {
+                                  const useVal = `use_existing:${cand.instrument_id}`;
+                                  return (
+                                    <Button
+                                      key={cand.instrument_id}
+                                      size="sm"
+                                      variant={chosen === useVal ? "primary" : "secondary"}
+                                      aria-pressed={chosen === useVal}
+                                      onClick={() => {
+                                        const nextAns = {
+                                          ...instrumentAnswers,
+                                          [q.instrument_key]: useVal,
+                                        };
+                                        const nextChoices = {
+                                          ...ownerChoices,
+                                          instrument_answers: nextAns,
+                                        };
+                                        setOwnerChoices(nextChoices);
+                                        void refreshPreview(nextChoices);
+                                      }}
+                                    >
+                                      Use{" "}
+                                      {q.question_kind === "company_name_matches_foreign_share" &&
+                                      cand.ticker &&
+                                      cand.ticker !== cand.name
+                                        ? `${cand.ticker} (${cand.name})`
+                                        : cand.name}
+                                    </Button>
+                                  );
+                                })}
+                                <Button
+                                  size="sm"
+                                  variant={chosen === "different_share" ? "primary" : "secondary"}
+                                  aria-pressed={chosen === "different_share"}
+                                  onClick={() => {
+                                    const nextAns = {
+                                      ...instrumentAnswers,
+                                      [q.instrument_key]: "different_share",
+                                    };
+                                    const nextChoices = {
+                                      ...ownerChoices,
+                                      instrument_answers: nextAns,
+                                    };
+                                    setOwnerChoices(nextChoices);
+                                    void refreshPreview(nextChoices);
+                                  }}
+                                >
+                                  Different share
+                                </Button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {stmtPrev.foreign_isin_rupee_confirmation_needed && (
+                      <div className="p-3 bg-surface-raised border border-rule rounded-box space-y-1.5">
+                        <div className="text-xs text-ink-muted">
+                          Non-Indian ISIN holdings in this file (
+                          {(stmtPrev.foreign_isin_instruments ?? []).join(", ")}) have no currency
+                          column, so they will be saved as rupees (₹). To record them in USD,
+                          import them with a currency column in a Chavanni CSV.
+                        </div>
+                        <Checkbox
+                          checked={confirmForeignRupees}
+                          onCheckedChange={(checked) => {
+                            const nextChoices = {
+                              ...ownerChoices,
+                              confirm_foreign_isin_rupees: Boolean(checked),
+                            };
+                            setOwnerChoices(nextChoices);
+                            void refreshPreview(nextChoices);
+                          }}
+                          label="I confirm these amounts are in rupees (₹)"
+                        />
+                      </div>
+                    )}
+
                     <div className="border border-rule rounded-box overflow-x-auto" tabIndex={0}>
                       <table className="cv-ledger-table text-sm">
                         <thead>
@@ -1722,7 +1841,7 @@ export const InboxReviewTab: React.FC<{
                                 )}
                               </td>
                               <td className="font-mono-code">{ev.trade_date}</td>
-                              <td className="font-mono-code">{ev.event_type}</td>
+                              <td>{eventTypeLabel(ev.event_type)}</td>
                               <td>
                                 <div className="font-medium">{ev.instrument_name}</div>
                                 {ev.isin && (
@@ -1732,9 +1851,54 @@ export const InboxReviewTab: React.FC<{
                                 )}
                               </td>
                               <td>{ev.account_label}</td>
-                              <td className="num font-mono-code">{ev.quantity}</td>
+                              <td className="num font-mono-code">
+                                {hidesEventUnitsAndPrice(ev) ? "—" : formatUnits(ev.quantity)}
+                              </td>
                               <td className="num">
-                                <Money value={ev.amount} privacy={privacy} />
+                                <div className="inline-flex flex-col items-end gap-0.5">
+                                  <Money
+                                    value={ev.amount}
+                                    privacy={privacy}
+                                    decimals={2}
+                                    currency={ev.currency}
+                                  />
+                                  {ev.currency && ev.currency !== "INR" && (
+                                    <span className="text-2xs text-ink-muted whitespace-nowrap">
+                                      {ev.inr_amount !== null &&
+                                      ev.inr_amount !== undefined &&
+                                      ev.fx_rate &&
+                                      ev.fx_date ? (
+                                        <>
+                                          <Money
+                                            value={ev.inr_amount}
+                                            privacy={privacy}
+                                            decimals={2}
+                                            currency="INR"
+                                          />{" "}
+                                          (@ ₹{Number(ev.fx_rate).toFixed(2)}, {ev.fx_date})
+                                        </>
+                                      ) : ev.fx_not_fetched ? (
+                                        "Rate not fetched yet"
+                                      ) : ev.fx_missing_date ? (
+                                        `No rate for ${ev.fx_missing_date}`
+                                      ) : null}
+                                    </span>
+                                  )}
+                                  {ev.foreign_tax_withheld && (
+                                    <span className="text-2xs text-ink-muted whitespace-nowrap">
+                                      Tax withheld:{" "}
+                                      <Money
+                                        value={ev.foreign_tax_withheld}
+                                        privacy={privacy}
+                                        decimals={2}
+                                        currency={ev.currency}
+                                      />
+                                      {ev.dividend_tax_country
+                                        ? ` (${ev.dividend_tax_country})`
+                                        : ""}
+                                    </span>
+                                  )}
+                                </div>
                               </td>
                             </tr>
                           ))}

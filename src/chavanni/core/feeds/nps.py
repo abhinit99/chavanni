@@ -27,6 +27,7 @@ import httpx
 
 from chavanni.core.clock import today_ist
 from chavanni.core.db.connect import write_tx
+from chavanni.core.egress import SafeEgressError, SafeHttpPolicy, safe_request
 from chavanni.core.ledger.scope import instruments_that_matter
 from chavanni.core.nps import (
     NpsValidationError,
@@ -42,7 +43,32 @@ NPS_HEADERS = {"User-Agent": "Mozilla/5.0"}
 MAX_ZIP_BYTES = 5 * 1024 * 1024
 MAX_UNCOMPRESSED_BYTES = 5 * 1024 * 1024
 MAX_LOOKBACK_DAYS = 7
+NPS_EGRESS_POLICY = SafeHttpPolicy(
+    allow_local_address=False,
+    connect_timeout_s=10.0,
+    read_timeout_s=30.0,
+    write_timeout_s=10.0,
+    total_timeout_s=30.0,
+    max_response_bytes=MAX_ZIP_BYTES,
+    allowed_methods=frozenset({"GET"}),
+)
 _NAV_FILE_RE = re.compile(r"^NAV_File_(\d{2})(\d{2})(\d{4})\.out$", re.IGNORECASE)
+
+
+def _egress_error_message(exc: SafeEgressError) -> str:
+    messages = {
+        "redirect_refused": "Protean NPS NAV download was refused because the server returned a redirect.",
+        "response_too_large": "Protean NPS NAV download exceeded the 5 MiB size limit.",
+        "timeout": "Protean NPS NAV download timed out; it will be retried next run.",
+        "tls_error": "Protean NPS NAV download failed TLS certificate verification.",
+        "connect_failed": "Could not connect to Protean NPS NAV server; it will be retried next run.",
+        "dns_failed": "Could not resolve Protean NPS NAV server; it will be retried next run.",
+        "private_ip_blocked": "Protean NPS NAV download was refused because the server resolved to a blocked IP address.",
+    }
+    return messages.get(
+        exc.code,
+        f"Protean NPS NAV download failed ({exc.code}).",
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,9 +99,9 @@ def _parse_row(
         raise ValueError(f"NPS NAV line {line_no}: invalid NAV date '{raw_date}'.") from exc
     if today is not None and nav_date > today:
         raise ValueError(f"NPS NAV line {line_no}: NAV date '{raw_date}' is in the future.")
-    if expected_date is not None and nav_date != expected_date:
+    if expected_date is not None and nav_date > expected_date:
         raise ValueError(
-            f"NPS NAV line {line_no}: date '{raw_date}' does not match the requested file date "
+            f"NPS NAV line {line_no}: date '{raw_date}' is after the file date "
             f"{expected_date.strftime('%m/%d/%Y')}."
         )
     if not pfm_id or not pfm_id.startswith("PFM") or not pfm_id[3:].isdigit():
@@ -174,10 +200,6 @@ def parse_nps_nav_zip(
         reader = csv.reader(io.StringIO("\n".join(lines), newline=""), strict=True)
         for line_no, cells in enumerate(reader, start=1):
             row = _parse_row(cells, line_no, expected_date=expected_date, today=today)
-            if rows and row.nav_date != rows[0].nav_date:
-                raise ValueError(
-                    f"NPS NAV line {line_no}: a daily file must carry one NAV date."
-                )
             key = (row.scheme_code, row.nav_date)
             prev = seen.get(key)
             if prev is not None and prev != row.nav:
@@ -192,7 +214,27 @@ def parse_nps_nav_zip(
         raise ValueError(f"NPS NAV file could not be parsed ({exc}).") from exc
     if not rows:
         raise ValueError("NPS NAV file has no rows.")
+    _check_nav_dates(rows, expected_date)
     return rows
+
+
+def _check_nav_dates(rows: list[NpsNavRow], file_date: date | None) -> None:
+    """Refuse a file with no NAV for its own day, or with one from long before it.
+
+    Protean sometimes repeats a manager's NAVs from an earlier day beside the new ones, so
+    slightly older rows are normal and each keeps its own date.
+    """
+    newest = max(row.nav_date for row in rows)
+    if file_date is not None and newest != file_date:
+        raise ValueError(
+            f"NPS NAV file has no NAV for its own date {file_date.strftime('%m/%d/%Y')}."
+        )
+    oldest = min(row.nav_date for row in rows)
+    if (newest - oldest).days > MAX_LOOKBACK_DAYS:
+        raise ValueError(
+            f"NPS NAV file has a NAV dated {oldest.strftime('%m/%d/%Y')}, more than "
+            f"{MAX_LOOKBACK_DAYS} days before the file's date."
+        )
 
 
 def _candidate_dates(today: date) -> list[date]:
@@ -225,8 +267,8 @@ def sync_nps_nav(
             parse_nps_nav(row.nav)
             if row.nav_date > day:
                 raise ValueError("NPS NAV date can't be in the future.")
-        if len({row.nav_date for row in rows}) > 1:
-            raise ValueError("A daily NPS NAV file must carry one NAV date.")
+        if rows:
+            _check_nav_dates(rows, None)
     elif raw_zip is not None:
         rows = parse_nps_nav_zip(raw_zip, today=day)
     else:
@@ -243,35 +285,45 @@ def sync_nps_nav(
                 "data_date": None,
                 "source": NPS_NAV_SOURCE,
             }
-        own = http is None
-        client = http or httpx.Client(timeout=30.0, follow_redirects=True, headers=NPS_HEADERS)
         payload: bytes | None = None
         requested_date: date | None = None
-        try:
-            for candidate in _candidate_dates(day):
-                url = NPS_NAV_URL_TEMPLATE.format(date=candidate.strftime("%d%m%Y"))
-                resp = client.get(url, headers=NPS_HEADERS)
-                if resp.status_code == 404:
-                    continue
-                if resp.status_code == 429 or resp.status_code >= 500:
-                    raise RuntimeError(
-                        f"Protean NPS NAV download failed with HTTP {resp.status_code}; it will be retried next run."
+        for candidate in _candidate_dates(day):
+            url = NPS_NAV_URL_TEMPLATE.format(date=candidate.strftime("%d%m%Y"))
+            if http is not None:
+                resp = http.get(url, headers=NPS_HEADERS)
+                status_code = resp.status_code
+                body = resp.content
+            else:
+                try:
+                    safe_resp = safe_request(
+                        "GET",
+                        url,
+                        headers=NPS_HEADERS,
+                        policy=NPS_EGRESS_POLICY,
                     )
-                resp.raise_for_status()
-                if resp.content and len(resp.content) > 100:
-                    payload = resp.content
-                    requested_date = candidate
-                    break
-            if payload is None:
+                except SafeEgressError as exc:
+                    raise RuntimeError(_egress_error_message(exc)) from exc
+                status_code = safe_resp.status_code
+                body = safe_resp.body
+            if status_code == 404:
+                continue
+            if status_code == 429 or status_code >= 500:
                 raise RuntimeError(
-                    "No NPS NAV file was published for the last "
-                    f"{MAX_LOOKBACK_DAYS + 1} days."
+                    f"Protean NPS NAV download failed with HTTP {status_code}; it will be retried next run."
                 )
-        finally:
-            if own:
-                client.close()
-        # Parse strictly before opening any write transaction; every row must carry the date
-        # of the file that was requested and no row may be in the future.
+            if status_code != 200:
+                raise RuntimeError(
+                    f"Protean NPS NAV download failed with HTTP {status_code}."
+                )
+            payload = body
+            requested_date = candidate
+            break
+        if payload is None:
+            raise RuntimeError(
+                "No NPS NAV file was published for the last "
+                f"{MAX_LOOKBACK_DAYS + 1} days."
+            )
+        # Parse strictly before opening any write transaction, so a bad file changes nothing.
         rows = parse_nps_nav_zip(payload, expected_date=requested_date, today=day)
 
     if not rows:

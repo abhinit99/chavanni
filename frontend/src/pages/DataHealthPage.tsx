@@ -8,6 +8,7 @@ import {
 } from "../components/ui/icons";
 import React, { useMemo, useState } from "react";
 import type { components } from "../api/schema";
+import { LongText } from "../components/common/LongText";
 import { BackupHealthSection } from "../components/datahealth/BackupHealthSection";
 import { Money } from "../components/money/Money";
 import { Badge, Button, buttonClass, Callout, Card } from "../components/ui";
@@ -16,7 +17,6 @@ import {
   completeHoldingsLabel,
   formatHealthPct,
   groupHealthItems,
-  healthItemValueUnknownText,
   unpricedHoldingsLabel,
   type HealthItemLike,
 } from "../lib/dataHealth";
@@ -39,6 +39,176 @@ export interface DataHealthPageProps {
   onNavigate: (path: string) => void;
   /** Reload Data Health after confirming a link. */
   onChanged?: () => Promise<void>;
+}
+
+interface InstrumentQuestion {
+  endpoint: string;
+  answerField: string;
+  ask: (subject: string) => string;
+  yes: string;
+  no: string;
+  allYes: string;
+  allNo: string;
+}
+
+const INSTRUMENT_QUESTIONS: Record<string, InstrumentQuestion> = {
+  listing_not_known: {
+    endpoint: "/api/instruments/listing/batch",
+    answerField: "indian_listed",
+    ask: (subject) => `Is ${subject} listed in India?`,
+    yes: "Listed in India",
+    no: "Not listed",
+    allYes: "All listed in India",
+    allNo: "All not listed in India",
+  },
+  foreign_kind_not_known: {
+    endpoint: "/api/instruments/company-share/batch",
+    answerField: "company_share",
+    ask: (subject) => `Is ${subject} a company share, or an ETF or fund?`,
+    yes: "Company share",
+    no: "ETF or fund",
+    allYes: "All company shares",
+    allNo: "All ETFs or funds",
+  },
+};
+
+/** One yes/no question about several instruments, saved together. */
+function InstrumentQuestionGroup({
+  question,
+  items,
+  privacy,
+  onChanged,
+}: {
+  question: InstrumentQuestion;
+  items: DataHealthItemDto[];
+  privacy: boolean;
+  onChanged?: () => Promise<void>;
+}) {
+  const [choices, setChoices] = useState<Record<number, boolean>>({});
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  const uniqueItems = useMemo(() => {
+    const seen = new Set<number>();
+    return items.filter((it) => {
+      if (it.instrument_id == null || seen.has(it.instrument_id)) return false;
+      seen.add(it.instrument_id);
+      return true;
+    });
+  }, [items]);
+
+  const answeredCount = uniqueItems.filter(
+    (it) => it.instrument_id != null && typeof choices[it.instrument_id] === "boolean"
+  ).length;
+
+  const setAll = (val: boolean) => {
+    const next: Record<number, boolean> = {};
+    for (const it of uniqueItems) {
+      if (it.instrument_id != null) next[it.instrument_id] = val;
+    }
+    setChoices(next);
+  };
+
+  const saveAll = async () => {
+    const answers = uniqueItems
+      .filter((it) => it.instrument_id != null && typeof choices[it.instrument_id] === "boolean")
+      .map((it) => ({
+        instrument_id: it.instrument_id as number,
+        [question.answerField]: choices[it.instrument_id as number],
+      }));
+    if (answers.length === 0) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      const BATCH_LIMIT = 200;
+      for (let i = 0; i < answers.length; i += BATCH_LIMIT) {
+        await apiJson(question.endpoint, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ answers: answers.slice(i, i + BATCH_LIMIT) }),
+        });
+      }
+      setChoices({});
+      if (onChanged) await onChanged();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Could not save the answers.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="divide-y divide-rule">
+      <div className="p-3.5 bg-surface flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" disabled={busy} onClick={() => setAll(true)}>
+            {question.allYes}
+          </Button>
+          <Button size="sm" disabled={busy} onClick={() => setAll(false)}>
+            {question.allNo}
+          </Button>
+        </div>
+        <Button
+          size="sm"
+          variant="primary"
+          disabled={busy || answeredCount === 0}
+          onClick={() => void saveAll()}
+        >
+          {busy
+            ? "Saving…"
+            : answeredCount > 0
+              ? `Save ${answeredCount} answer${answeredCount === 1 ? "" : "s"}`
+              : "Save answers"}
+        </Button>
+      </div>
+      {err && (
+        <div className="p-3.5">
+          <Callout tone="error">{err}</Callout>
+        </div>
+      )}
+      <ul className="divide-y divide-rule">
+        {uniqueItems.map((item) => {
+          const iid = item.instrument_id as number;
+          const choice = choices[iid];
+          return (
+            <li
+              key={item.key}
+              className="p-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+            >
+              <div className="min-w-0 space-y-0.5">
+                <div className="text-base font-medium text-ink">{item.subject}</div>
+                {item.detail && (
+                  <p className="text-sm text-ink-muted leading-snug">
+                    {maskText(item.detail, privacy)}
+                  </p>
+                )}
+              </div>
+              <div className="flex items-center gap-2 shrink-0" role="group" aria-label={question.ask(item.subject)}>
+                <Button
+                  size="sm"
+                  variant={choice === true ? "primary" : "secondary"}
+                  disabled={busy}
+                  aria-pressed={choice === true}
+                  onClick={() => setChoices((prev) => ({ ...prev, [iid]: true }))}
+                >
+                  {question.yes}
+                </Button>
+                <Button
+                  size="sm"
+                  variant={choice === false ? "primary" : "secondary"}
+                  disabled={busy}
+                  aria-pressed={choice === false}
+                  onClick={() => setChoices((prev) => ({ ...prev, [iid]: false }))}
+                >
+                  {question.no}
+                </Button>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
 }
 
 interface IsinSuggestion {
@@ -246,7 +416,7 @@ const ItemRow: React.FC<{
         <Money value={item.value} privacy={privacy} decimals={2} />
       ) : (
         <span className="text-sm font-normal text-ink-muted">
-          {healthItemValueUnknownText()}
+          Value not known
         </span>
       )}
     </div>
@@ -387,7 +557,9 @@ const HealthFacts: React.FC<{
                   )}
                 </div>
                 <div className="text-sm text-ink">
-                  <span className="text-ink-muted">Data date: </span>
+                  <span className="text-ink-muted">
+                    {feed.job_name === "sync-fund-costs" ? "Downloaded: " : "Data date: "}
+                  </span>
                   {feed.data_date ? formatDayMonth(feed.data_date) : "No data yet"}
                   {feed.age_days !== null && (
                     <span className="text-ink-muted">
@@ -512,9 +684,10 @@ export const DataHealthPage: React.FC<DataHealthPageProps> = ({
                         {group.items.length} item{group.items.length === 1 ? "" : "s"}
                       </Badge>
                     </div>
-                    <p className="text-sm text-ink-muted leading-relaxed max-w-3xl">
-                      {maskText(group.explanation, privacy)}
-                    </p>
+                    <LongText
+                      className="text-sm text-ink-muted leading-relaxed max-w-3xl"
+                      text={maskText(group.explanation, privacy)}
+                    />
                   </div>
                   <ul className="divide-y divide-rule">
                     {group.items.map((item) => (
@@ -579,11 +752,11 @@ export const DataHealthPage: React.FC<DataHealthPageProps> = ({
               </div>
             ) : (
               <div className="font-serif-lead text-xl sm:text-xl text-ink">
-                No priced holdings yet — there is no completeness percentage.
+                No holding has a value yet — there is no completeness percentage.
               </div>
             )}
             <p className="text-base text-ink-muted">
-              {unpricedHoldingsLabel(data.summary.unpriced_count)}
+              {unpricedHoldingsLabel(data.summary.unpriced_count, data.summary.rate_missing_count)}
             </p>
             {data.summary.priced_value !== null && data.summary.complete_value !== null && (
               <p className="text-base text-ink-muted">
@@ -644,7 +817,7 @@ export const DataHealthPage: React.FC<DataHealthPageProps> = ({
           <div className="space-y-3">
             {typedGroups.map((group) => {
               const isOpen = !!expanded[group.key];
-              const long = group.items.length > PREVIEW_ITEMS;
+              const long = !INSTRUMENT_QUESTIONS[group.code] && group.items.length > PREVIEW_ITEMS;
               const visible = long && !isOpen ? group.items.slice(0, PREVIEW_ITEMS) : group.items;
               const hiddenCount = group.items.length - visible.length;
               return (
@@ -659,11 +832,20 @@ export const DataHealthPage: React.FC<DataHealthPageProps> = ({
                           {group.items.length} item{group.items.length === 1 ? "" : "s"}
                         </Badge>
                       </div>
-                      <p className="text-sm text-ink-muted leading-relaxed max-w-3xl">
-                        {maskText(group.explanation, privacy)}
-                      </p>
+                      <LongText
+                        className="text-sm text-ink-muted leading-relaxed max-w-3xl"
+                        text={maskText(group.explanation, privacy)}
+                      />
                     </div>
                   </div>
+                  {INSTRUMENT_QUESTIONS[group.code] ? (
+                    <InstrumentQuestionGroup
+                      question={INSTRUMENT_QUESTIONS[group.code]}
+                      items={group.items}
+                      privacy={privacy}
+                      onChanged={onChanged}
+                    />
+                  ) : (
                   <ul className="divide-y divide-rule">
                     {visible.map((item) => (
                       <ItemRow
@@ -680,6 +862,7 @@ export const DataHealthPage: React.FC<DataHealthPageProps> = ({
                       />
                     ))}
                   </ul>
+                  )}
                   {long && (
                     <div className="p-2.5 sm:px-4 border-t border-rule">
                       <Button

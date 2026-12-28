@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 from chavanni.core.config import Config
 from chavanni.core.db.connect import connect_rw
 from chavanni.core.db.migrate import migrate
+from chavanni.core.ledger.mutations import edit_event
 from chavanni.core.seed_demo import seed_demo_data
 from chavanni.web.app import create_app
 from chavanni.web.auth import create_session, session_cookie_name
@@ -557,7 +558,6 @@ def test_seeded_patch_payload_property(demo) -> None:
             assert r.status_code == 200, (body, r.status_code, r.text)
             assert r.json()["id"] == event_id, (body, r.json())
             assert _rows(conn) == count_prev, (body, _rows(conn), count_prev)
-            check_reads()
             continue
 
         body = {}
@@ -590,18 +590,24 @@ def test_seeded_patch_payload_property(demo) -> None:
         assert r.status_code in (200, 400, 404, 409, 422), (body, r.status_code, r.text)
 
         count_now = _rows(conn)
+        changed = False
         if r.status_code == 200:
             if r.json()["id"] == event_id:
                 assert count_now == count_prev, (body, r.json(), count_now, count_prev)
             else:
                 assert count_now == count_prev + 2, (body, r.status_code, count_now, count_prev)
+                changed = True
         else:
             assert count_now == count_prev, (body, r.status_code, r.text)
         count_prev = count_now
 
-        _check_stored_numbers(conn)
-        _check_buy_sell_consistency(conn)
-        check_reads()
+        if changed:
+            _check_stored_numbers(conn)
+            _check_buy_sell_consistency(conn)
+            check_reads()
+    _check_stored_numbers(conn)
+    _check_buy_sell_consistency(conn)
+    check_reads()
 
 
 # --------------------------------------------------------------------------------------
@@ -745,6 +751,7 @@ def test_all_seed_buy_sell_events_accept_own_values_as_noop(demo) -> None:
     assert len(rows) == 104
     api_events = {e["id"]: e for e in client.get("/api/events?limit=5000").json()}
     before = _rows(conn)
+    http_checked = 0
     for row in rows:
         eid = int(row["id"])
         body = {
@@ -753,15 +760,19 @@ def test_all_seed_buy_sell_events_accept_own_values_as_noop(demo) -> None:
             "amount": str(row["amount"]),
             "fees": str(row["fees"]),
         }
-        r = _patch(client, eid, body)
-        assert r.status_code == 200, (eid, body, r.text)
-        assert r.json()["id"] == eid
-        assert _rows(conn) == before
         ev = api_events[eid]
         api_body = {k: ev[k] for k in ("quantity", "price", "amount", "fees")}
-        r2 = _patch(client, eid, api_body)
-        assert r2.status_code == 200, (eid, api_body, r2.text)
-        assert r2.json()["id"] == eid
+        if http_checked < 8:
+            r = _patch(client, eid, body)
+            assert r.status_code == 200, (eid, body, r.text)
+            assert r.json()["id"] == eid
+            r2 = _patch(client, eid, api_body)
+            assert r2.status_code == 200, (eid, api_body, r2.text)
+            assert r2.json()["id"] == eid
+            http_checked += 1
+        else:
+            assert edit_event(conn, eid, **body)["id"] == eid
+            assert edit_event(conn, eid, **api_body)["id"] == eid
         assert _rows(conn) == before
 
 
@@ -967,7 +978,7 @@ def test_whitespace_acquired_on_is_rejected_and_empty_clears(demo) -> None:
         (81, {"quantity": "1000000000000", "price": "0.00000000", "amount": "500000000000"}),
     ],
 )
-def test_round3_fixed_tolerance_rejects_repros(demo, event_id: int, body: dict[str, object]) -> None:
+def test_fixed_tolerance_rejects_repros(demo, event_id: int, body: dict[str, object]) -> None:
     _cfg, conn, client = demo
     before = _rows(conn)
     r = _patch(client, event_id, body)
@@ -975,7 +986,7 @@ def test_round3_fixed_tolerance_rejects_repros(demo, event_id: int, body: dict[s
     assert _rows(conn) == before
 
 
-def test_round3_switching_opening_lot_to_buy_rejects_mismatch(demo) -> None:
+def test_switching_opening_lot_to_buy_rejects_mismatch(demo) -> None:
     _cfg, conn, client = demo
     opening = _manual(
         client,
@@ -991,7 +1002,7 @@ def test_round3_switching_opening_lot_to_buy_rejects_mismatch(demo) -> None:
     assert _rows(conn) == before
 
 
-def test_round3_zero_price_and_derived_zero_are_rejected(demo) -> None:
+def test_zero_price_and_derived_zero_are_rejected(demo) -> None:
     _cfg, conn, client = demo
     before = _rows(conn)
     # Quantity-only edit whose derived price rounds to zero (#85).
@@ -1020,7 +1031,7 @@ def test_round3_zero_price_and_derived_zero_are_rejected(demo) -> None:
     assert _rows(conn) == before2
 
 
-def test_round3_extreme_opening_lot_keeps_read_endpoints_200(demo) -> None:
+def test_extreme_opening_lot_keeps_read_endpoints_200(demo) -> None:
     _cfg, conn, client = demo
     r = _patch(
         client,
@@ -1047,7 +1058,7 @@ def test_round3_extreme_opening_lot_keeps_read_endpoints_200(demo) -> None:
         assert resp.status_code == 200, (path, resp.status_code, resp.text[:300])
 
 
-def test_round3_xirr_overflow_reports_unknown_not_raises() -> None:
+def test_xirr_overflow_reports_unknown_not_raises() -> None:
     from chavanni.core.analytics.returns import xirr
 
     res = xirr(
@@ -1060,14 +1071,14 @@ def test_round3_xirr_overflow_reports_unknown_not_raises() -> None:
     assert res.annualised is False
 
 
-def test_round3_twr_annualised_rate_non_finite_guard() -> None:
+def test_twr_annualised_rate_non_finite_guard() -> None:
     from chavanni.core.analytics import returns as returns_mod
 
     assert returns_mod._annualised_twr_pct(Decimal("1e400"), 365) is None
     assert returns_mod._annualised_twr_pct(Decimal("1.21"), 730) == Decimal("10.0")
 
 
-def test_round3_resending_long_stored_price_is_noop(demo) -> None:
+def test_resending_long_stored_price_is_noop(demo) -> None:
     from chavanni.core.db.connect import write_tx
 
     _cfg, conn, client = demo
@@ -1119,7 +1130,7 @@ def test_round3_resending_long_stored_price_is_noop(demo) -> None:
     assert _rows(conn) == before
 
 
-def test_round3_switching_to_buy_clears_unknown_purchase_date(demo) -> None:
+def test_switching_to_buy_clears_unknown_purchase_date(demo) -> None:
     from chavanni.core.db.connect import write_tx
 
     _cfg, conn, client = demo

@@ -1,8 +1,8 @@
 import { CheckCircle2, ChevronDown, ChevronRight, Eye, EyeOff } from "../ui/icons";
 import React, { useEffect, useRef, useState } from "react";
-import { accountNameWithOwner, maskPan, panOptionLabel } from "../../lib/pan";
+import { accountNameWithOwner, maskPan, PAN_PATTERN, panOptionLabel } from "../../lib/pan";
 import type { InboxImportState } from "../../hooks/useInboxImport";
-import { PAN_PATTERN, cardKey, type AccountDto, type PanDto } from "../../lib/inbox";
+import { cardKey, hasUnfinishedPreview, type AccountDto, type PanDto } from "../../lib/inbox";
 import { InboxPreviewItem } from "./InboxPreviewItem";
 import { sourceKindLabel } from "../../lib/sourceLabels";
 import { maskPanText } from "../../lib/pan";
@@ -14,7 +14,7 @@ export const InboxPreview: React.FC<{
   accounts: AccountDto[];
   privacy: boolean;
 }> = ({ s, pans, accounts, privacy }) => {
-  const { accountErrors = {}, accountOverrides, batchItems, choosePan, choosePanForAccounts, committableItems, committing, commitBlockedReason = "", confirmLostEdits, customPanAccounts, diffFilter, expandedIds, failedPreviewCount, handleCommit, handleCustomPanChange, hasOutdatedPreview = false, linkAccount, lostEditMessages, mergedAccounts, missingPoints, needsLostEditConfirmation, panIdFor, panMap, previewFocusTick, previewing, previewReady, refreshPanInput, refreshPending, refreshPreview, rereadHasChanges, rereadNothingChanges, repreviewWithPanMap, revealedPanInputs, setAnswers, setConfirmLostEdits, setCustomPanAccounts, setDiffFilter, setExpandedIds, setRevealedPanInputs, totalCommitCount, totalConflicts, totalSkippedBefore, totalDups, totalNew, totalQuestions, totalSettles, totalSnaps } = s;
+  const { accountErrors = {}, accountOverrides, batchItems, choosePan, choosePanForAccounts, committableItems, committing, commitBlockedReason = "", confirmForeignRupees = false, confirmLostEdits, customPanAccounts, diffFilter, expandedIds, failedPreviewCount, foreignRupeeInstruments = [], handleCommit, handleCustomPanChange, hasOutdatedPreview = false, linkAccount, lostEditMessages, mergedAccounts, missingPoints, needsForeignRupeeConfirmation = false, needsLostEditConfirmation, panIdFor, panMap, previewFocusTick, previewing, previewReady, refreshPanInput, refreshPending, refreshPreview, rereadHasChanges, rereadNothingChanges, repreviewWithPanMap, revealedPanInputs, setAnswers, setConfirmForeignRupees, setConfirmLostEdits, setCustomPanAccounts, setDiffFilter, setExpandedIds, setRevealedPanInputs, totalCommitCount, totalConflicts, totalSkippedBefore, totalDups, totalNew, totalQuestions, totalSettles, totalSnaps } = s;
   const previewNotReady = previewReady === false;
   const previewRunning = refreshPending ?? previewing;
   const previewCurrent = !previewRunning && !hasOutdatedPreview;
@@ -65,8 +65,10 @@ export const InboxPreview: React.FC<{
     setSharedPan("");
     void repreviewWithPanMap(nextMap);
   };
+  const seenFocusTickRef = useRef(0);
   useEffect(() => {
-    if (!previewFocusTick) return;
+    if (!previewFocusTick || previewFocusTick === seenFocusTickRef.current) return;
+    seenFocusTickRef.current = previewFocusTick;
     if (missingCountRef.current > 0 && firstMissingRef.current) {
       firstMissingRef.current.focus();
     } else {
@@ -76,7 +78,7 @@ export const InboxPreview: React.FC<{
   return (
             <Card className="p-4 sm:p-5 space-y-4 border-rule-strong">
               <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-rule">
-                <div>
+                <div className="min-w-0 wrap-anywhere">
                   <h2
                     id="inbox-preview-heading"
                     ref={previewHeadingRef}
@@ -125,11 +127,12 @@ export const InboxPreview: React.FC<{
                   </p>
                 </div>
 
-                <div className="flex flex-wrap items-start justify-end gap-3">
+                <div className="flex min-w-0 flex-wrap items-start justify-end gap-3">
                   {missingPoints.length > 0 && (
-                    <div role="alert" className="max-w-90">
+                    // A set width: some themes' callouts are size containers, which shrink to nothing without one.
+                    <div role="alert" className="w-90 max-w-full">
                       <Callout tone="warning" title="Before you can commit:">
-                      <ul className="list-disc pl-4 space-y-0.5 text-sm">
+                      <ul className="list-disc pl-4 space-y-0.5 text-sm wrap-anywhere">
                         {missingPoints.map((point, idx) => (
                           <li
                             key={idx}
@@ -159,6 +162,22 @@ export const InboxPreview: React.FC<{
                       />
                     </div>
                   )}
+                  {foreignRupeeInstruments.length > 0 && previewCurrent && setConfirmForeignRupees && (
+                    <div className="max-w-72 p-2 rounded-box border border-warning bg-warning-soft">
+                      <Checkbox
+                        checked={confirmForeignRupees}
+                        disabled={committing || previewRunning}
+                        onCheckedChange={setConfirmForeignRupees}
+                        aria-label="Confirm that amounts for non-Indian ISIN holdings will be read as rupees"
+                        label={
+                          <>
+                            I understand amounts for {foreignRupeeInstruments.join(", ")} will be
+                            read as rupees (₹)
+                          </>
+                        }
+                      />
+                    </div>
+                  )}
                   {commitBlockedReason && (
                     <span
                       role="status"
@@ -173,6 +192,10 @@ export const InboxPreview: React.FC<{
                     refreshPreview && (
                       <Button onClick={() => void refreshPreview()}>Preview again</Button>
                     )}
+                  {/* A file read again from History isn't in the list of queued files above. */}
+                  {s.files?.length === 0 && !committing && (
+                    <Button onClick={s.clearAllFiles}>Close preview</Button>
+                  )}
                   <Button
                     variant="primary"
                     title={commitBlockedReason || undefined}
@@ -183,7 +206,8 @@ export const InboxPreview: React.FC<{
                       previewNotReady ||
                       hasOutdatedPreview ||
                       missingPoints.length > 0 ||
-                      needsLostEditConfirmation
+                      needsLostEditConfirmation ||
+                      needsForeignRupeeConfirmation
                     }
                     onClick={handleCommit}
                   >
@@ -201,6 +225,8 @@ export const InboxPreview: React.FC<{
                       ? "Preview again to commit"
                       : needsLostEditConfirmation
                       ? `Confirm ${lostEditMessages.length} lost change${lostEditMessages.length === 1 ? "" : "s"} first`
+                      : needsForeignRupeeConfirmation
+                      ? "Confirm rupee amounts first"
                       : rereadNothingChanges
                       ? "Commit re-read (nothing changes)"
                       : rereadHasChanges && totalCommitCount === 0
@@ -307,6 +333,17 @@ export const InboxPreview: React.FC<{
                       const basePan =
                         acc.existing_pan || acc.detected_pan || acc.confirmed_pan;
                       const panChosen = panValid && panValue !== basePan;
+                      const cardItems = batchItems.filter((it) =>
+                        (it.preview?.unconfirmed_accounts ?? []).some((a) => cardKey(a) === key)
+                      );
+                      const fileCounts = new Map<string, number>();
+                      for (const it of cardItems) {
+                        const name = maskPanText(it.fileName ?? it.file.name);
+                        fileCounts.set(name, (fileCounts.get(name) ?? 0) + 1);
+                      }
+                      const waitingFiles = cardItems.filter(
+                        (it) => !it.preview?.already_imported && !it.commitResult
+                      ).length;
                       return (
                         <div
                           key={key}
@@ -327,7 +364,9 @@ export const InboxPreview: React.FC<{
                                 {acc.is_secondary_joint_copy
                                   ? "Secondary joint copy (skipped)"
                                   : acc.owner_choice_required
-                                  ? "Choose whose file this is"
+                                  ? waitingFiles > 1
+                                    ? "Choose whose files these are"
+                                    : "Choose whose file this is"
                                   : sharedPending
                                   ? "Use the shared PAN above"
                                   : needsPanAnswer
@@ -343,19 +382,19 @@ export const InboxPreview: React.FC<{
                               {batchItems.length > 1 && (
                                 <div className="text-xs text-ink-muted break-all">
                                   File:{" "}
-                                  {Array.from(
-                                    new Set(
-                                      batchItems
-                                        .filter((it) =>
-                                          (it.preview?.unconfirmed_accounts ?? []).some(
-                                            (a) => cardKey(a) === cardKey(acc)
-                                          )
-                                        )
-                                        .map((it) => maskPanText(it.fileName ?? it.file.name))
-                                    )
+                                  {Array.from(fileCounts, ([name, count]) =>
+                                    count > 1 ? `${name} (${count} files)` : name
                                   ).join(", ")}
                                 </div>
                               )}
+                              {waitingFiles > 1 &&
+                                !acc.detected_pan &&
+                                !acc.is_secondary_joint_copy && (
+                                  <div className="text-xs text-ink-muted">
+                                    One choice covers all {waitingFiles} files. Upload another
+                                    person's files separately.
+                                  </div>
+                                )}
                             </div>
                             {!showPanControl ? (
                               <Button
@@ -612,6 +651,16 @@ export const InboxPreview: React.FC<{
                           previewWithRecipe={s.previewWithRecipe}
                           previewBusy={previewing || committing}
                           commitBusy={committing}
+                          otherFilesWait={hasUnfinishedPreview(
+                            batchItems.filter((it) => it.id !== item.id)
+                          )}
+                          onReadAgain={(importId) => {
+                            s.startReread(importId, s.password, item.file).catch((err: unknown) =>
+                              s.setError(
+                                err instanceof Error ? err.message : "Could not read this file again"
+                              )
+                            );
+                          }}
                         />
                       )}
                     </div>

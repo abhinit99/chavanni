@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from chavanni.cli.main import main as cli_main
+from chavanni.core.analytics.data_health import build_data_health
 from chavanni.core.config import Config
 from chavanni.core.db.connect import SCHEMA_VERSION, connect_rw, write_tx
 from chavanni.core.db.migrate import migrate
@@ -17,10 +18,13 @@ from chavanni.core.db.restore import (
     DatabaseInUseError,
     RestoreError,
     database_access_lock,
+    remove_stopped_restore_folders,
     restore_database,
 )
-from chavanni.core.jobs import backup_database
+from chavanni.core.jobs import backup_database, run_job
+from chavanni.core.ledger.engine import load_ledger
 from chavanni.core.seed_demo import seed_demo_data
+from tests.conftest import real_migration_files, schema_after
 
 
 def _snapshot(db_path: Path) -> tuple[int, list[str]]:
@@ -113,6 +117,41 @@ def test_backup_change_restore_returns_exact_earlier_state(tmp_path: Path) -> No
     assert _snapshot(cfg.db_path) == changed
 
 
+def test_restoring_a_backup_job_copy_does_not_report_that_backup_as_failed(tmp_path: Path) -> None:
+    cfg = _setup(tmp_path)
+    conn = connect_rw(cfg.db_path)
+    try:
+        with write_tx(conn):
+            conn.execute(
+                "INSERT INTO job_runs (job_name, status, started_at) "
+                "VALUES ('sync-nav', 'running', '2026-01-01T00:00:00+00:00')"
+            )
+    finally:
+        conn.close()
+    kept = tmp_path / "kept-backup.db"
+    shutil.copy(str(run_job(cfg, "backup").summary["backup_path"]), kept)
+
+    restore_database(cfg, kept)
+
+    conn = connect_rw(cfg.db_path)
+    try:
+        health = build_data_health(load_ledger(conn), conn, cfg)
+        runs = conn.execute(
+            "SELECT job_name, status, error, started_at, finished_at FROM job_runs "
+            "ORDER BY id DESC LIMIT 2"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert health["backup"]["last_run_status"] == "ok"
+    assert "backup_failed" not in {item["code"] for item in health["items"]}
+    backup, sync = runs
+    assert (backup["job_name"], backup["status"], backup["error"]) == ("backup", "ok", None)
+    assert backup["finished_at"] == backup["started_at"]
+    # The sync really was cut off, so it still says so.
+    assert (sync["job_name"], sync["status"]) == ("sync-nav", "failed")
+    assert sync["error"] == "Interrupted by restore"
+
+
 def test_restore_replaces_uncheckpointed_wal_content(tmp_path: Path) -> None:
     cfg = _setup(tmp_path)
     backup = _take_backup(cfg, tmp_path)
@@ -194,13 +233,13 @@ def test_newer_schema_backup_is_refused(tmp_path: Path) -> None:
     cfg = _setup(tmp_path)
     backup = _take_backup(cfg, tmp_path)
     conn = sqlite3.connect(str(backup))
-    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+    conn.execute(f"PRAGMA user_version = {schema_after(SCHEMA_VERSION)}")
     conn.close()
     before = _snapshot(cfg.db_path)
 
     with pytest.raises(RestoreError, match="newer version of Chavanni") as excinfo:
         restore_database(cfg, backup)
-    assert f"schema version {SCHEMA_VERSION + 1}" in str(excinfo.value)
+    assert f"schema version {schema_after(SCHEMA_VERSION)}" in str(excinfo.value)
     assert _snapshot(cfg.db_path) == before
     assert _pre_restore_files(cfg) == []
 
@@ -248,6 +287,57 @@ def test_older_schema_backup_is_upgraded_during_restore(tmp_path: Path, next_mig
         conn.close()
     # The user's backup file itself was not modified.
     assert old.read_bytes() == old_bytes
+
+
+def test_a_backup_from_before_expense_ratios_restores_with_none_saved(tmp_path: Path) -> None:
+    cfg = _setup(tmp_path)
+    old = tmp_path / "before-expense-ratios.db"
+    conn = sqlite3.connect(str(old), isolation_level=None)
+    for version, sql_file in real_migration_files():
+        if version > 14:
+            break
+        conn.executescript(sql_file.read_text(encoding="utf-8"))
+        conn.execute(f"PRAGMA user_version = {version}")
+    conn.close()
+
+    result = restore_database(cfg, old)
+
+    assert (result.source_version, result.restored_version) == (14, SCHEMA_VERSION)
+    conn = connect_rw(cfg.db_path)
+    try:
+        assert conn.execute("SELECT count(*) FROM fund_expense_ratios").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+def test_saved_ratios_survive_the_upgrade_with_exit_load_terms_still_to_download(
+    tmp_path: Path,
+) -> None:
+    cfg = _setup(tmp_path)
+    old = tmp_path / "before-exit-load-terms.db"
+    conn = sqlite3.connect(str(old), isolation_level=None)
+    for version, sql_file in real_migration_files():
+        if version > 15:
+            break
+        conn.executescript(sql_file.read_text(encoding="utf-8"))
+        conn.execute(f"PRAGMA user_version = {version}")
+    conn.execute(
+        "INSERT INTO fund_expense_ratios (scheme_code, isin, ter_regular, ter_direct, ter_date, "
+        "fetched_at) VALUES ('1', 'INF000A02011', '1.20', '0.60', '2026-12-10', '2026-12-10')"
+    )
+    conn.close()
+
+    result = restore_database(cfg, old)
+
+    assert (result.source_version, result.restored_version) == (15, SCHEMA_VERSION)
+    conn = connect_rw(cfg.db_path)
+    try:
+        (row,) = conn.execute(
+            "SELECT ter_regular, exit_load, exit_load_withheld FROM fund_expense_ratios"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert tuple(row) == ("1.20", None, None)
 
 
 def test_restore_refused_while_database_in_use(tmp_path: Path) -> None:
@@ -438,3 +528,24 @@ def test_orphan_warning_during_restore_names_the_live_database(
     assert "accounts row 1 -> pans" in warned
     assert f"sqlite3 {shlex.quote(str(cfg.db_path))} 'PRAGMA foreign_key_check'" in warned
     assert ".restore-" not in warned
+
+
+def test_the_folder_of_a_killed_restore_goes_with_the_next_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _setup(tmp_path)
+    monkeypatch.setenv("CHAVANNI_DATA_DIR", str(cfg.data_dir))
+    monkeypatch.setenv("CHAVANNI_CONFIG_DIR", str(cfg.config_dir))
+    folder = cfg.data_dir / ".restore-abc12345"
+    folder.mkdir()
+    (folder / "chavanni.db").write_bytes(b"partial")
+
+    journal = cfg.data_dir / ".restore-journal.json"
+    journal.write_text("{}")
+    remove_stopped_restore_folders(cfg)
+    assert folder.exists(), "the restore can still be finished or undone"
+    journal.unlink()
+
+    cli_main(["run", "backup"])
+    assert not folder.exists()
+    assert cfg.db_path.is_file()

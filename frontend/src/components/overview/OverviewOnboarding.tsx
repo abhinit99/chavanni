@@ -8,12 +8,10 @@ type OverviewResponse = components["schemas"]["OverviewResponse"];
 
 export const OverviewOnboarding: React.FC<{
   data: OverviewResponse;
-  syncing: boolean;
   launchMode?: "start" | "web";
   onOpenBackups?: () => void;
   onNavigate: OverviewNavigate;
   onOpenManual: () => void;
-  onSyncAll: () => void;
   onEnterSample: () => Promise<void> | void;
 }> = ({
   data,
@@ -108,7 +106,7 @@ export const OverviewOnboarding: React.FC<{
             size="lg"
             icon={<FileText />}
             iconEnd={<ArrowUpRight />}
-            onClick={() => onNavigate("inbox")}
+            onClick={() => onNavigate("inbox", { inboxTab: "upload" })}
           >
             <span>Import statements</span>
           </Button>
@@ -117,8 +115,8 @@ export const OverviewOnboarding: React.FC<{
           </Button>
         </div>
         <p className="text-sm text-ink-muted leading-relaxed">
-          Also accepts NSDL/CDSL demat statements, Zerodha, Groww, Kuvera and Upstox reports, CDSL
-          Easi files, and any other CSV or Excel file.
+          Also accepts NSDL/CDSL demat statements, Zerodha, Groww, Kotak Neo, Kuvera and Upstox
+          reports, CDSL Easi files, and any other CSV or Excel file.
         </p>
       </Card>
 

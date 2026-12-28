@@ -125,8 +125,6 @@ def summary_terms(row: Mapping[str, str], *, as_of: date) -> dict[str, str]:
     for key in ("principal", "projected_maturity_value"):
         if value := row.get(key):
             parsed = parse_event_decimal(key, value)
-            if parsed < 0:
-                raise ValueError(f"{key} must be zero or greater.")
             terms[key] = format(parsed.normalize(), "f")
     return terms
 
@@ -238,9 +236,9 @@ def deposit_identity(name: str, reference: str) -> tuple[str, str]:
 
 
 def create_deposit(
-    conn: sqlite3.Connection, name: str, terms: Mapping[str, str], *, dedup_basis: str | None = None,
+    conn: sqlite3.Connection, name: str, terms: Mapping[str, str],
 ) -> int:
-    details = {**terms, "dedup_basis": dedup_basis or terms.get("dedup_basis") or new_deposit_basis()}
+    details = {**terms, "dedup_basis": terms.get("dedup_basis") or new_deposit_basis()}
     return int(conn.execute(
         "INSERT INTO instruments (kind, name, metadata) VALUES (?, ?, ?)",
         (FIXED_DEPOSIT_KIND, name, json.dumps({"fixed_deposit": details})),

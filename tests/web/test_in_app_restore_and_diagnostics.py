@@ -65,11 +65,18 @@ def _authed_headers(client: TestClient, cfg: Config, *, origin: str = "http://te
     return {"Origin": origin}
 
 
+# Spawning a fresh interpreter, importing this module and reaching the lock can take several
+# seconds on a loaded machine, so both waits are generous: the fixed 5 seconds this test waited
+# for the child made it fail under parallel load (#514).
+_CHILD_READY_TIMEOUT_S = 60.0
+_CHILD_HOLD_TIMEOUT_S = 120.0
+
+
 def _hold_shared_db_lock(lock_path_str: str, ready_q: multiprocessing.Queue, release_ev) -> None:
     with open(lock_path_str, "a") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
         ready_q.put("locked")
-        release_ev.wait(timeout=10.0)
+        release_ev.wait(timeout=_CHILD_HOLD_TIMEOUT_S)
         fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
@@ -287,7 +294,7 @@ def test_restore_safety_refusals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
             )
             holder.start()
             try:
-                assert ready_q.get(timeout=5) == "locked"
+                assert ready_q.get(timeout=_CHILD_READY_TIMEOUT_S) == "locked"
                 r_ext = client.post(
                     "/api/backup/restore",
                     json={"kind": "daily", "name": backup_path.name, "confirm": True},
@@ -657,7 +664,6 @@ def test_managed_scheduler_stays_alive_after_pause_timeout(tmp_path: Path) -> No
         lambda: cfg,
         poll_seconds=1.0,
         shutdown_timeout=5.0,
-        emit_stdout=False,
         runner=_slow_runner,
     )
     sched.start()
@@ -735,3 +741,24 @@ def test_corrupt_config_in_prerestore_bundle_returns_400_and_reload_error_return
             assert "restored on disk" in detail.lower()
             assert "nothing was changed" not in detail.lower()
 
+
+def test_backfill_returns_503_with_retry_after_while_restore_drains_jobs(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path)
+    with database_access_lock(cfg) as db_lock:
+        app = create_app(cfg, held_db_lock=db_lock)
+        with TestClient(app) as client:
+            headers = _authed_headers(client, cfg)
+            coord = app.state.restore_coordinator
+            with coord._lock:
+                coord._admitting_jobs = False
+            try:
+                res = client.post(
+                    "/api/jobs/sync-corporate-actions/backfill",
+                    json={"start_date": "2026-01-01", "end_date": "2026-01-05"},
+                    headers=headers,
+                )
+            finally:
+                with coord._lock:
+                    coord._admitting_jobs = True
+            assert res.status_code == 503
+            assert res.headers.get("retry-after") == "2"

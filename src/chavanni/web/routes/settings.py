@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
 import re
 import shlex
@@ -58,6 +57,7 @@ from chavanni.core.db.full_backup import (
 )
 from chavanni.core.db.restore import RestoreError, restore_database
 from chavanni.core.diagnostics import build_diagnostics_payload, build_diagnostics_text
+from chavanni.core.feeds.bse_bhavcopy import held_equity_instruments
 from chavanni.core.feeds.corporate_actions_coverage import corporate_action_coverage
 from chavanni.core.ingest.accounts import normalize_account_name
 from chavanni.core.ingest.models import IngestionError
@@ -123,6 +123,7 @@ from chavanni.web.routes.common import (
     DbDep,
     RealDbDep,
     get_config,
+    get_ledger_cache,
     get_real_config,
 )
 from chavanni.web.schemas import (
@@ -165,9 +166,6 @@ from chavanni.web.schemas import (
     SqliteId,
 )
 
-log = logging.getLogger(__name__)
-
-
 router = APIRouter()
 
 _PAN_RE = re.compile(r"^[A-Z]{5}[0-9]{4}[A-Z]$")
@@ -181,6 +179,16 @@ def _token_pans(conn: sqlite3.Connection, pan_id_list: list[str] | None) -> list
         McpTokenPanDto(pan_id=pid, label=redact_text(labels.get(pid, "Removed PAN")))
         for pid in pan_id_list
     ]
+
+
+def _corporate_action_coverage(
+    request: Request, conn: sqlite3.Connection
+) -> CorporateActionCoverageDto:
+    # Inbox and Settings ask on every visit, so use the ledger the other pages already loaded.
+    ledger_cache = get_ledger_cache(request)
+    ledger = ledger_cache.get()
+    held = held_equity_instruments(conn, ledger=ledger, replay=ledger_cache.replay(ledger))
+    return CorporateActionCoverageDto(**corporate_action_coverage(conn, held))
 
 
 @router.get("/api/settings/summary", response_model=SettingsSummaryResponse, tags=["settings"])
@@ -207,6 +215,9 @@ def get_settings_summary(request: Request, conn: DbDep) -> SettingsSummaryRespon
 
     scheme = request.headers.get("x-forwarded-proto") or request.url.scheme or "http"
     host = request.headers.get("host") or f"{cfg.hostname}:8765"
+    if expected_host := getattr(request.app.state, "expected_host", None):
+        # `chavanni start`: not every program can find chavanni.localhost.
+        host = f"127.0.0.1:{expected_host.rpartition(':')[2]}"
     mcp_url = f"{scheme}://{host}/mcp"
     stdio_argv = stdio_mcp_argv()
 
@@ -229,7 +240,7 @@ def get_settings_summary(request: Request, conn: DbDep) -> SettingsSummaryRespon
         raw_statements_size_bytes=raw_size,
         resolved_inbox_files_count=count_resolved_inbox_files(conn),
         second_backup=SecondBackupFolderDto(**second),
-        corporate_action_coverage=CorporateActionCoverageDto(**corporate_action_coverage(conn)),
+        corporate_action_coverage=_corporate_action_coverage(request, conn),
     )
 
 
@@ -278,12 +289,15 @@ def get_corporate_action_feed_api(
     )
     rows = conn.execute(
         f"""
-        SELECT id, source, exchange, trade_date, ex_date, record_date, symbol, series,
+        SELECT id, source, exchange, trade_date,
+               CASE WHEN json_extract(detail_json, '$.ex_date_from_record_date') THEN NULL
+                    ELSE ex_date END AS ex_date,
+               record_date, symbol, series,
                scrip_code, isin, new_isin, raw_purpose, event_category, prev_close,
                close_price, source_file, source_url, fetched_at
         FROM corporate_action_feed
         {where_sql}
-        ORDER BY ex_date DESC, id DESC
+        ORDER BY corporate_action_feed.ex_date DESC, id DESC
         LIMIT ?
         """,
         (*params, limit),
@@ -292,7 +306,7 @@ def get_corporate_action_feed_api(
         rows=[CorporateActionFeedRowDto(**dict(r)) for r in rows],
         total_count=total,
         truncated=total > len(rows),
-        coverage=CorporateActionCoverageDto(**corporate_action_coverage(conn)),
+        coverage=_corporate_action_coverage(request, conn),
     )
 
 
@@ -354,7 +368,7 @@ def update_preferences(
             ) from exc
         prefs["backup_second_dir"] = normalized
     try:
-        set_app_settings(conn, prefs, config=cfg)
+        set_app_settings(conn, prefs)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     second = second_backup_status(conn, cfg)
@@ -568,13 +582,7 @@ def get_mcp_tokens(request: Request, conn: RealDbDep) -> list[McpTokenDto]:
     return [_token_dto(conn, r, now_dt=now_dt) for r in list_mcp_tokens(conn)]
 
 
-@router.post("/api/settings/mcp-tokens", response_model=McpTokenCreatedResponse, tags=["settings"])
-def post_mcp_token(
-    body: McpTokenCreateRequest,
-    request: Request,
-    conn: RealDbDep,
-    ctx: DataContextDep,
-) -> McpTokenCreatedResponse:
+def _require_real_token_admin(request: Request, conn: RealDbDep, ctx: DataContextDep) -> None:
     cfg = get_real_config(request)
     require_full_session(request, conn, cfg)
     if ctx.mode == "sample":
@@ -582,6 +590,16 @@ def post_mcp_token(
             status_code=400,
             detail="MCP tokens belong to your real data and cannot be changed in Sample Data mode.",
         )
+
+
+@router.post("/api/settings/mcp-tokens", response_model=McpTokenCreatedResponse, tags=["settings"])
+def post_mcp_token(
+    body: McpTokenCreateRequest,
+    request: Request,
+    conn: RealDbDep,
+    ctx: DataContextDep,
+) -> McpTokenCreatedResponse:
+    _require_real_token_admin(request, conn, ctx)
     expires_at = (
         datetime.now(UTC) + timedelta(days=body.expires_in_days)
         if body.expires_in_days is not None
@@ -620,13 +638,7 @@ def patch_mcp_token(
     conn: RealDbDep,
     ctx: DataContextDep,
 ) -> McpTokenDto:
-    cfg = get_real_config(request)
-    require_full_session(request, conn, cfg)
-    if ctx.mode == "sample":
-        raise HTTPException(
-            status_code=400,
-            detail="MCP tokens belong to your real data and cannot be changed in Sample Data mode.",
-        )
+    _require_real_token_admin(request, conn, ctx)
     try:
         updated = set_mcp_token_auto_apply(conn, token_id, body.auto_apply_cas)
     except ValueError as exc:
@@ -640,13 +652,7 @@ def patch_mcp_token(
 def post_pause_mcp_token(
     token_id: int, request: Request, conn: RealDbDep, ctx: DataContextDep
 ) -> dict:
-    cfg = get_real_config(request)
-    require_full_session(request, conn, cfg)
-    if ctx.mode == "sample":
-        raise HTTPException(
-            status_code=400,
-            detail="MCP tokens belong to your real data and cannot be changed in Sample Data mode.",
-        )
+    _require_real_token_admin(request, conn, ctx)
     paused = pause_mcp_token(conn, token_id)
     if not paused:
         raise HTTPException(status_code=404, detail="Active unpaused token not found.")
@@ -657,13 +663,7 @@ def post_pause_mcp_token(
 def post_resume_mcp_token(
     token_id: int, request: Request, conn: RealDbDep, ctx: DataContextDep
 ) -> dict:
-    cfg = get_real_config(request)
-    require_full_session(request, conn, cfg)
-    if ctx.mode == "sample":
-        raise HTTPException(
-            status_code=400,
-            detail="MCP tokens belong to your real data and cannot be changed in Sample Data mode.",
-        )
+    _require_real_token_admin(request, conn, ctx)
     resumed = resume_mcp_token(conn, token_id)
     if not resumed:
         raise HTTPException(status_code=404, detail="Paused token not found.")
@@ -674,13 +674,7 @@ def post_resume_mcp_token(
 def delete_mcp_token(
     token_id: int, request: Request, conn: RealDbDep, ctx: DataContextDep
 ) -> dict:
-    cfg = get_real_config(request)
-    require_full_session(request, conn, cfg)
-    if ctx.mode == "sample":
-        raise HTTPException(
-            status_code=400,
-            detail="MCP tokens belong to your real data and cannot be changed in Sample Data mode.",
-        )
+    _require_real_token_admin(request, conn, ctx)
     revoked = revoke_mcp_token(conn, token_id)
     if not revoked:
         raise HTTPException(status_code=404, detail="Active token not found.")
@@ -700,7 +694,7 @@ def get_sessions(request: Request, conn: RealDbDep) -> list[SessionDto]:
     tags=["settings"],
 )
 def sign_out_other_sessions(
-    request: Request, conn: RealDbDep, ctx: DataContextDep
+    request: Request, conn: RealDbDep, ctx: DataContextDep  # noqa: ARG001 -- keeps the data mode fixed for the request
 ) -> SignOutOthersResponse:
     cfg = get_real_config(request)
     sess = require_full_session(request, conn, cfg)
@@ -709,7 +703,7 @@ def sign_out_other_sessions(
 
 @router.delete("/api/settings/sessions/{session_id}", tags=["settings"])
 def sign_out_session(
-    session_id: int, request: Request, conn: RealDbDep, ctx: DataContextDep
+    session_id: int, request: Request, conn: RealDbDep, ctx: DataContextDep  # noqa: ARG001 -- keeps the data mode fixed for the request
 ) -> dict:
     cfg = get_real_config(request)
     sess = require_full_session(request, conn, cfg)
@@ -732,7 +726,7 @@ def get_recovery_key_status(request: Request, conn: RealDbDep) -> RecoveryKeySta
 
 @router.post("/api/settings/recovery-key", response_model=RecoveryKeyCreatedResponse, tags=["settings"])
 def post_recovery_key(
-    request: Request, conn: RealDbDep, ctx: DataContextDep
+    request: Request, conn: RealDbDep, ctx: DataContextDep  # noqa: ARG001 -- keeps the data mode fixed for the request
 ) -> RecoveryKeyCreatedResponse:
     """Make a new recovery key; any unused earlier one stops working. Shown once."""
     cfg = get_real_config(request)
@@ -774,7 +768,7 @@ def get_passkeys(request: Request, conn: RealDbDep) -> list[PasskeyDto]:
 
 @router.delete("/api/settings/passkeys/{cred_id}", tags=["settings"])
 def delete_passkey(
-    cred_id: int, request: Request, conn: RealDbDep, ctx: DataContextDep
+    cred_id: int, request: Request, conn: RealDbDep, ctx: DataContextDep  # noqa: ARG001 -- keeps the data mode fixed for the request
 ) -> dict:
     cfg = get_real_config(request)
     sess = require_full_session(request, conn, cfg)
@@ -1061,7 +1055,7 @@ async def restore_local_backup_api(
     bundle_state = None
     if is_bundle:
         try:
-            bundle_state = read_bundle_state(entry_path, entry_path.name)
+            bundle_state = read_bundle_state(entry_path)
             if bundle_state.config_files.get("config.toml") is not None:
                 validate_config_toml_bytes(
                     bundle_state.config_files["config.toml"] or b"",

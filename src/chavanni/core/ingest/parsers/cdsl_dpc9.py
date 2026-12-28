@@ -6,8 +6,9 @@ import csv
 import io
 import re
 from collections import defaultdict
+from collections.abc import Sequence
 from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any
 
 from chavanni.core.clock import today_ist
@@ -24,10 +25,19 @@ from chavanni.core.ingest.models import (
     ParsedStatement,
     compute_dedup_key,
 )
+from chavanni.core.ingest.parsers.csv_guard import (
+    cell_decimal,
+    decode_head_text,
+    decode_statement_text,
+)
 from chavanni.core.ingest.parsers.interface import Detection, Parser
-from chavanni.core.ledger.disclosure_rows import isin_security_kind
+from chavanni.core.ledger.disclosure_rows import (
+    is_government_security_isin,
+    isin_security_kind,
+)
 from chavanni.core.ledger.quality import is_bonus_credit, normalize_demat_id
 from chavanni.core.ledger.settlement import classify_narration
+from chavanni.core.sgb import tranche_for_isin
 
 PARSER_VERSION = "cdsl-dpc9-v2"
 ISO_UDIFF_PARSER_VERSION = "cdsl-udiff-iso-v1"
@@ -85,17 +95,6 @@ def _parse_cdsl_date(val: str) -> date | None:
         return None
 
 
-def _dec(val: object) -> Decimal | None:
-    s = str(val if val is not None else "").replace(",", "").strip()
-    if not s:
-        return None
-    try:
-        dec = Decimal(s)
-    except InvalidOperation:
-        return None
-    return dec if dec.is_finite() else None
-
-
 _BOND_NAME_RE = re.compile(
     r"\b(?:bond|bonds|debenture|debentures|ncd|ncds|tax\s*-?\s*free|g\s*-?\s*sec|treasury|sdl|t\s*-?\s*bill)\b",
     re.IGNORECASE,
@@ -106,7 +105,7 @@ def _infer_kind(isin: str, name: str) -> tuple[str, str | None]:
     from chavanni.core.ledger.fmv_2018 import listed_fmv_for_isin
 
     up = name.upper()
-    if isin.startswith("IN0020") or "SGB" in up or "SOVEREIGN GOLD" in up:
+    if tranche_for_isin(isin) is not None or "SGB" in up or "SOVEREIGN GOLD" in up:
         return "sgb", "NSE"
     if "ETF" in up or "BEES" in up:
         return "etf", "NSE"
@@ -115,7 +114,7 @@ def _infer_kind(isin: str, name: str) -> tuple[str, str | None]:
     # The ISIN says what the security is; a name with a bond word in it doesn't make a share a bond.
     if isin_security_kind(isin) in ("share", "trust") or listed_fmv_for_isin(isin) is not None:
         return "equity", "NSE"
-    if _BOND_NAME_RE.search(name or ""):
+    if is_government_security_isin(isin) or _BOND_NAME_RE.search(name or ""):
         return "custom", None
     return "equity", "NSE"
 
@@ -234,7 +233,7 @@ def _parse_dpc9_hybrid_fields(
             continue
         if BOID_RE.match(tok) or PAN_RE.match(up) or DPID_RE.match(tok):
             continue
-        dec_val = _dec(tok)
+        dec_val = cell_decimal(tok)
         if dec_val is not None:
             nums.append((i, abs(dec_val)))
             continue
@@ -285,8 +284,8 @@ def _parse_dpc9_positional_fields(
         return None
     narration = parts[2].strip()
     drcr = parts[3].strip().upper()
-    qty = _dec(parts[4])
-    balance = _dec(parts[5])
+    qty = cell_decimal(parts[4])
+    balance = cell_decimal(parts[5])
     if qty is None or qty <= Decimal("0") or balance is None:
         return None
     if drcr not in ("CR", "DR", "CREDIT", "DEBIT", "C", "D", "IN", "OUT", "BUY", "SELL"):
@@ -295,9 +294,40 @@ def _parse_dpc9_positional_fields(
     return isin, name or isin, ev_type, t_date, abs(qty), Decimal("0"), drcr, narration, False
 
 
+def _rows_moving_no_units(
+    rows: Sequence[tuple[int, str, Decimal, Decimal]],
+    opening: Decimal | None,
+    closing: Decimal | None,
+) -> set[int]:
+    """Line numbers of one share's DPC9 rows that leave its balance unchanged.
+
+    CDSL lists marks such as an early pay-in block (EP-IREM) and its release (EP-REVL) as a credit
+    and a debit, but the balance column shows that no units moved. Trust the column only when the
+    opening balance is given, every other row moves it by exactly its units in its direction, and
+    the closing balance agrees. With no closing balance, at least one row must move units, so a
+    file of marks alone keeps every row. Otherwise keep every row.
+    """
+    if opening is None:
+        return set()
+    balance = opening
+    unchanged: set[int] = set()
+    moved = False
+    for line_no, ev_type, qty, after in rows:
+        if after == balance:
+            unchanged.add(line_no)
+            continue
+        if after != (balance + qty if ev_type == "TRANSFER_IN" else balance - qty):
+            return set()
+        moved = True
+        balance = after
+    if (closing is None and not moved) or (closing is not None and closing != balance):
+        return set()
+    return unchanged
+
+
 def parse_cdsl_dpc9(data: bytes) -> ParsedStatement:
     """Parse CDSL Easi DPC9 line-typed (~-separated) statement text."""
-    text = data.decode("utf-8-sig", errors="replace")
+    text = decode_statement_text(data, "CDSL DPC9 statement")
     cur_bo_id = normalize_demat_account("CDSL-DEMAT")
     cur_stmt_date = today_ist()
     cur_isin: str | None = None
@@ -317,6 +347,48 @@ def parse_cdsl_dpc9(data: bytes) -> ParsedStatement:
     raw_events: list[tuple[str, str, str, date, Decimal, Decimal, str, dict[str, Any]]] = []
     warnings: list[str] = []
 
+    def _record_txn(
+        boid: str,
+        isin: str,
+        name: str,
+        ev_type: str,
+        t_date: date,
+        qty: Decimal,
+        price: Decimal,
+        drcr: str,
+        narration: str,
+        unclear: bool,
+    ) -> None:
+        _ensure_instrument(instruments, isin, name)
+        prev_cs = cov_start_by_bo.get(boid)
+        if prev_cs is None or t_date < prev_cs:
+            cov_start_by_bo[boid] = t_date
+        desc, detail = _dpc9_detail(drcr, name, narration, unclear=unclear)
+        raw_events.append((boid, isin, ev_type, t_date, qty, price, desc, detail))
+
+    # Rows of the current share wait until it ends, so its running balance can be checked. Any
+    # row that can't be read, or a cut-off balance, means the balances can't be trusted.
+    pending: list[tuple[int, str, tuple[Any, ...], Decimal]] = []
+    opening: Decimal | None = None
+    balances_ok = True
+    unchanged_rows = 0
+
+    def _flush_share(closing: Decimal | None = None) -> None:
+        nonlocal opening, balances_ok, unchanged_rows
+        rows = list(pending)
+        skip: set[int] = set()
+        if balances_ok and len({bo for _n, bo, _txn, _after in rows}) <= 1:
+            skip = _rows_moving_no_units(
+                [(n, txn[2], txn[4], after) for n, _bo, txn, after in rows], opening, closing
+            )
+        pending.clear()
+        opening = None
+        balances_ok = True
+        unchanged_rows += len(skip)
+        for line_no, boid, txn, _after in rows:
+            if line_no not in skip:
+                _record_txn(boid, *txn)
+
     lines = text.splitlines()
     for line_no, raw_line in enumerate(lines, start=1):
         line = raw_line.strip()
@@ -325,6 +397,24 @@ def parse_cdsl_dpc9(data: bytes) -> ParsedStatement:
             continue
         parts = [p.strip() for p in line.split("~")]
         rec = parts[0]
+        if rec == "03":
+            _flush_share()
+            if len(parts) >= 6 and parts[2].lower() == "opening balance":
+                opening = cell_decimal(parts[5])
+        elif rec == "05" and len(parts) >= 3 and parts[2].lower() == "closing balance":
+            closing = cell_decimal(parts[5]) if len(parts) >= 6 else None
+            # A closing balance cut off by a missing final newline is still safe: it is used only
+            # when it equals the running balance.
+            if closing is None:
+                balances_ok = False
+            _flush_share(closing)
+            _register_bo(cur_bo_id)
+            continue
+        elif rec != "04":
+            # Only a new account or share ends the rows cleanly; any other row may move units.
+            if rec not in ("01", "02"):
+                balances_ok = False
+            _flush_share()
 
         if rec == "01" and len(parts) >= 2:
             cur_isin = None
@@ -388,17 +478,20 @@ def parse_cdsl_dpc9(data: bytes) -> ParsedStatement:
             _register_bo(cur_bo_id)
         elif rec == "04":
             if len(parts) < 4:
+                balances_ok = False
                 warnings.append(f"Line {line_no}: skipped incomplete DPC9 04 transaction row.")
                 continue
             if len(parts) <= 7 and ISIN_RE.match(parts[1].upper()):
+                balances_ok = False
+                _flush_share()
                 _register_bo(cur_bo_id)
                 isin = parts[1].upper()
                 name = parts[2] or isin
-                units = _dec(parts[3])
+                units = cell_decimal(parts[3])
                 if units is None or len(parts) < 5:
                     warnings.append(f"Line {line_no}: skipped DPC9 holding row with invalid units.")
                     continue
-                val = _dec(parts[4]) if parts[4] and not (value_open and len(parts) == 5) else None
+                val = cell_decimal(parts[4]) if parts[4] and not (value_open and len(parts) == 5) else None
                 snap_d = (
                     (_parse_cdsl_date(parts[5]) if len(parts) >= 6 and parts[5] else None)
                     or cur_stmt_date
@@ -410,28 +503,21 @@ def parse_cdsl_dpc9(data: bytes) -> ParsedStatement:
                 has_isin = any(ISIN_RE.match(p.upper()) for p in parts)
                 parsed_txn = None
                 if has_isin:
+                    balances_ok = False
+                    _flush_share()
                     parsed_txn = _parse_dpc9_hybrid_fields(parts, cur_name)
                 elif cur_isin and not cur_share_bad:
                     parsed_txn = _parse_dpc9_positional_fields(parts, cur_isin, cur_name)
+                if parsed_txn is not None and not has_isin:
+                    after = cell_decimal(parts[5])
+                    assert after is not None
+                    if value_open and len(parts) == 6:
+                        balances_ok = False
+                    pending.append((line_no, cur_bo_id, parsed_txn, after))
+                    continue
+                balances_ok = False
                 if parsed_txn is not None:
-                    isin, name, ev_type, t_date, qty, price, drcr, narration, unclear = parsed_txn
-                    _ensure_instrument(instruments, isin, name)
-                    prev_cs = cov_start_by_bo.get(cur_bo_id)
-                    if prev_cs is None or t_date < prev_cs:
-                        cov_start_by_bo[cur_bo_id] = t_date
-                    desc, detail = _dpc9_detail(drcr, name, narration, unclear=unclear)
-                    raw_events.append(
-                        (
-                            cur_bo_id,
-                            isin,
-                            ev_type,
-                            t_date,
-                            qty,
-                            price,
-                            desc,
-                            detail,
-                        )
-                    )
+                    _record_txn(cur_bo_id, *parsed_txn)
                 elif has_isin:
                     warnings.append(f"Line {line_no}: skipped unparseable DPC9 04 transaction row.")
                 elif cur_share_bad or cur_isin is None:
@@ -456,60 +542,27 @@ def parse_cdsl_dpc9(data: bytes) -> ParsedStatement:
                 name = parts[2] or isin
                 drcr = parts[3].upper()
                 t_date = _parse_cdsl_date(parts[4])
-                qty_dec = _dec(parts[5])
+                qty_dec = cell_decimal(parts[5])
                 if t_date is None or qty_dec is None or qty_dec == Decimal("0") or len(parts) < 7:
                     warnings.append(f"Line {line_no}: skipped malformed DPC9 05 transaction row.")
                     continue
                 qty = abs(qty_dec)
-                price = abs(_dec(parts[6]) or Decimal("0")) if len(parts) >= 7 and parts[6] else Decimal("0")
+                price = abs(cell_decimal(parts[6]) or Decimal("0")) if len(parts) >= 7 and parts[6] else Decimal("0")
                 ev_type = "TRANSFER_IN" if drcr in ("CR", "IN", "C", "BUY") else "TRANSFER_OUT"
-                _ensure_instrument(instruments, isin, name)
-                prev_cs = cov_start_by_bo.get(cur_bo_id)
-                if prev_cs is None or t_date < prev_cs:
-                    cov_start_by_bo[cur_bo_id] = t_date
                 extra_texts = [
                     p.strip()
                     for p in parts[7:]
-                    if p.strip() and _dec(p) is None
+                    if p.strip() and cell_decimal(p) is None
                 ]
                 narration, unclear = _remark_from(extra_texts, name)
-                desc, detail = _dpc9_detail(drcr, name, narration, unclear=unclear)
-                raw_events.append(
-                    (
-                        cur_bo_id,
-                        isin,
-                        ev_type,
-                        t_date,
-                        qty,
-                        price,
-                        desc,
-                        detail,
-                    )
-                )
+                _record_txn(cur_bo_id, isin, name, ev_type, t_date, qty, price, drcr, narration, unclear)
             else:
                 has_isin = any(ISIN_RE.match(p.upper()) for p in parts)
                 parsed_txn = (
                     _parse_dpc9_hybrid_fields(parts, cur_name) if has_isin else None
                 )
                 if parsed_txn is not None:
-                    isin, name, ev_type, t_date, qty, price, drcr, narration, unclear = parsed_txn
-                    _ensure_instrument(instruments, isin, name)
-                    prev_cs = cov_start_by_bo.get(cur_bo_id)
-                    if prev_cs is None or t_date < prev_cs:
-                        cov_start_by_bo[cur_bo_id] = t_date
-                    desc, detail = _dpc9_detail(drcr, name, narration, unclear=unclear)
-                    raw_events.append(
-                        (
-                            cur_bo_id,
-                            isin,
-                            ev_type,
-                            t_date,
-                            qty,
-                            price,
-                            desc,
-                            detail,
-                        )
-                    )
+                    _record_txn(cur_bo_id, *parsed_txn)
                 elif has_isin:
                     warnings.append(f"Line {line_no}: skipped unparseable DPC9 05 transaction row.")
         elif rec == "07" and len(parts) >= 4:
@@ -534,7 +587,7 @@ def parse_cdsl_dpc9(data: bytes) -> ParsedStatement:
                     if d and (not p.isdigit() or (len(p) == 8 and 1990 <= d.year <= 2100)):
                         snap_d = d
                         continue
-                    dv = _dec(p)
+                    dv = cell_decimal(p)
                     if dv is not None:
                         nums.append((i, abs(dv)))
                     else:
@@ -551,6 +604,12 @@ def parse_cdsl_dpc9(data: bytes) -> ParsedStatement:
                     _ensure_instrument(instruments, isin, name)
                     raw_snapshots.append((row_bo, isin, snap_d, units, val))
 
+    _flush_share()
+    if unchanged_rows:
+        warnings.append(
+            f"Skipped {unchanged_rows} row(s) that left the share balance unchanged, such as "
+            "early pay-in marks around a sale. They moved no units."
+        )
     if not bo_order:
         bo_order.append(cur_bo_id)
 
@@ -811,7 +870,7 @@ def _iso_sot_narration(
 
 def parse_cdsl_csv(data: bytes) -> ParsedStatement:
     """Parse CDSL Easi/Easiest UDiFF Transaction-cum-Holding CSV (SOT + SOH sections)."""
-    text = data.decode("utf-8-sig", errors="replace")
+    text = decode_statement_text(data, "CDSL CSV statement")
     rows = list(csv.reader(io.StringIO(text)))
     open_row = len(rows) if _ends_open(text) else None
     open_number = open_row is not None and not text.endswith('"')
@@ -974,7 +1033,7 @@ def parse_cdsl_csv(data: bytes) -> ParsedStatement:
 
                 t_date = _parse_iso_udiff_date(str(row_map.get("execdt") or ""))
                 drcr = str(row_map.get("cdtdbtind") or "").strip().upper()
-                qty = _dec(row_map.get("possbookd"))
+                qty = cell_decimal(row_map.get("possbookd"))
                 if t_date is None or qty is None or qty <= Decimal("0"):
                     warnings.append(f"Row {line_no} ({isin}): skipped malformed CDSL UDiFF SOT row.")
                     continue
@@ -1056,7 +1115,7 @@ def parse_cdsl_csv(data: bytes) -> ParsedStatement:
                     f"Row {line_no} ({isin}): skipped CDSL UDiFF SOH row with unsupported RcrdTp {rcrd_tp!r}."
                 )
                 continue
-            cur_bal = _dec(row_map.get("curbal"))
+            cur_bal = cell_decimal(row_map.get("curbal"))
             if cur_bal is None or cur_bal < Decimal("0"):
                 if rcrd_tp == "B":
                     iso_soh_tainted_breakups.add((row_bo, isin, snap_d))
@@ -1095,7 +1154,7 @@ def parse_cdsl_csv(data: bytes) -> ParsedStatement:
             t_date_str = str(row_map.get("txn date") or row_map.get("transaction date") or "").strip()
             t_date = _parse_cdsl_date(t_date_str)
             drcr = str(row_map.get("debit/credit") or row_map.get("dr/cr") or "").strip().upper()
-            qty = _dec(row_map.get("quantity"))
+            qty = cell_decimal(row_map.get("quantity"))
             if t_date is None or qty is None or qty == Decimal("0"):
                 warnings.append(f"Row {line_no} ({isin}): skipped malformed CDSL SOT row.")
                 continue
@@ -1125,24 +1184,24 @@ def parse_cdsl_csv(data: bytes) -> ParsedStatement:
             if row_bo not in cov_end_by_bo or t_date > cov_end_by_bo[row_bo]:
                 cov_end_by_bo[row_bo] = t_date
         elif section == "soh":
-            total_qty = _dec(
+            total_qty = cell_decimal(
                 row_map.get("total holding quantity")
                 or row_map.get("holding quantity")
                 or row_map.get("current balance")
             )
             if total_qty is None:
                 parts_qty = [
-                    _dec(row_map.get("free quantity")) or Decimal("0"),
-                    _dec(row_map.get("locked quantity")) or Decimal("0"),
-                    _dec(row_map.get("pledged quantity")) or Decimal("0"),
-                    _dec(row_map.get("earmarked quantity")) or Decimal("0"),
+                    cell_decimal(row_map.get("free quantity")) or Decimal("0"),
+                    cell_decimal(row_map.get("locked quantity")) or Decimal("0"),
+                    cell_decimal(row_map.get("pledged quantity")) or Decimal("0"),
+                    cell_decimal(row_map.get("earmarked quantity")) or Decimal("0"),
                 ]
                 total_qty = sum(parts_qty, Decimal("0"))
             value_column = next(
                 (h for h in ("market value (inr)", "market value", "value") if row_map.get(h)), None
             )
             mkt_val = (
-                _dec(row_map[value_column]) if value_column in whole else None
+                cell_decimal(row_map[value_column]) if value_column in whole else None
             )
             raw_snapshots.append((row_bo, isin, None, abs(total_qty), abs(mkt_val) if mkt_val is not None else None))
 
@@ -1269,10 +1328,13 @@ def parse_cdsl_csv(data: bytes) -> ParsedStatement:
 
 
 def _is_cdsl_csv_head(head: str) -> bool:
-    for row in list(csv.reader(io.StringIO(head, newline="")))[:25]:
+    rows = list(csv.reader(io.StringIO(head, newline="")))[:25]
+    for row in rows:
         norm = [c.strip().lower() for c in row if c.strip()]
         if _detect_csv_section(norm) in ("sot_iso", "soh_iso"):
             return True
+    if not any(len(row) >= 3 for row in rows):
+        return False
     if "central depository services" in head or "bo id" in head or "boid" in head:
         if "isin" in head or "holding" in head or "debit/credit" in head or "dr/cr" in head:
             return True
@@ -1296,7 +1358,8 @@ def detect_dpc9(data: bytes, filename: str, source_kind: str | None = None) -> D
         return None
     if filename.lower().endswith(".dpc9"):
         return Detection(NAME_DPC9, "filename ends with .dpc9", 0.8)
-    if data.lstrip(b"\xef\xbb\xbf \t\r\n")[:3] == b"01~":
+    head = decode_head_text(data, 4096)
+    if head.lstrip(" \t\r\n").startswith("01~"):
         return Detection(NAME_DPC9, "file starts with 01~", 0.8)
     return None
 
@@ -1317,7 +1380,7 @@ def detect_csv(data: bytes, filename: str, source_kind: str | None = None) -> De
         return None
     lower = filename.lower()
     if lower.endswith(".csv") or lower.endswith(".txt"):
-        head = data[:32768].decode("utf-8-sig", errors="replace").lower()
+        head = decode_head_text(data, 32768).lower()
         if _is_cdsl_csv_head(head):
             return Detection(NAME_CSV, "CDSL CSV header found", 0.6)
     return None

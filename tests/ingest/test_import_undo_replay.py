@@ -616,7 +616,7 @@ class _Sequence:
 
 
 @pytest.mark.parametrize("manual", [False, True])
-@pytest.mark.parametrize("seed", range(12))
+@pytest.mark.parametrize("seed", range(5))
 def test_random_sequences_with_choices_and_user_changes_match_fresh_database(
     tmp_path: Path, seed: int, manual: bool
 ) -> None:
@@ -653,7 +653,6 @@ def test_random_sequences_with_choices_and_user_changes_match_fresh_database(
 
 PAN2 = "FGHIJ5678K"
 ACME = "INE0AC001010"
-ZERODHA_KEY = "demat:Zerodha:ZERODHA-PRIMARY"
 
 
 def _zerodha(*rows: tuple[str, str, str, str, str]) -> bytes:

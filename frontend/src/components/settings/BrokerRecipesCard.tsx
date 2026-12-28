@@ -2,21 +2,8 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Trash2, Upload } from "../ui/icons";
 import { apiJson } from "../../lib/api";
 import type { BrokerRecipeDto } from "../../lib/inbox";
-import { ToggleSwitch } from "../common/ToggleSwitch";
-import { Badge, Button, Card } from "../ui";
-import type { Tone } from "../ui";
-
-function statusLabel(status: string): string {
-  if (status === "confirmed") return "Confirmed";
-  if (status === "community") return "Community";
-  return "Unverified";
-}
-
-function statusTone(status: string): Tone {
-  if (status === "confirmed") return "gain";
-  if (status === "unverified") return "warning";
-  return "neutral";
-}
+import { Badge, Button, Card, ConfirmDialog, Switch } from "../ui";
+import { recipeStatusLabel, recipeStatusTone } from "../../lib/recipeStatus";
 
 /** Bundled and user-loaded broker recipes (issue #211). */
 export const BrokerRecipesCard: React.FC<{ onMessage?: (message: string) => void }> = ({
@@ -25,6 +12,7 @@ export const BrokerRecipesCard: React.FC<{ onMessage?: (message: string) => void
   const [items, setItems] = useState<BrokerRecipeDto[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
+  const [removing, setRemoving] = useState<BrokerRecipeDto | null>(null);
   const [uploading, setUploading] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -160,7 +148,7 @@ export const BrokerRecipesCard: React.FC<{ onMessage?: (message: string) => void
         </div>
       )}
 
-      <div className="border border-rule rounded-box overflow-x-auto">
+      <div className="border border-rule rounded-box overflow-x-auto" tabIndex={0}>
         <table className="cv-ledger-table">
           <thead>
             <tr>
@@ -199,8 +187,8 @@ export const BrokerRecipesCard: React.FC<{ onMessage?: (message: string) => void
                     </div>
                   </td>
                   <td>
-                    <Badge tone={statusTone(recipe.status)}>
-                      {statusLabel(recipe.status)}
+                    <Badge tone={recipeStatusTone(recipe.status)}>
+                      {recipeStatusLabel(recipe.status)}
                     </Badge>
                   </td>
                   <td className="text-sm">
@@ -208,11 +196,11 @@ export const BrokerRecipesCard: React.FC<{ onMessage?: (message: string) => void
                     {recipe.kind === "mutual_fund" ? "Mutual funds" : "Shares / ETFs"}
                   </td>
                   <td>
-                    <ToggleSwitch
+                    <Switch
                       checked={recipe.enabled}
                       disabled={busyIds.has(recipe.id)}
-                      ariaLabel={`Enable ${recipe.name}`}
-                      onChange={(next) => void toggleRecipe(recipe, next)}
+                      aria-label={`Enable ${recipe.name}`}
+                      onCheckedChange={(next) => void toggleRecipe(recipe, next)}
                     />
                   </td>
                   <td>
@@ -222,7 +210,7 @@ export const BrokerRecipesCard: React.FC<{ onMessage?: (message: string) => void
                         size="sm"
                         icon={<Trash2 />}
                         disabled={busyIds.has(recipe.id)}
-                        onClick={() => void removeRecipe(recipe)}
+                        onClick={() => setRemoving(recipe)}
                         aria-label={`Remove ${recipe.name}`}
                       >
                         {busyIds.has(recipe.id) ? "Removing…" : "Remove"}
@@ -237,6 +225,23 @@ export const BrokerRecipesCard: React.FC<{ onMessage?: (message: string) => void
           </tbody>
         </table>
       </div>
+      {removing && (
+        <ConfirmDialog
+          open
+          onOpenChange={(next) => {
+            if (!next) setRemoving(null);
+          }}
+          title={`Remove ${removing.name}?`}
+          description="Chavanni no longer reads this broker's files by itself. What you imported stays. To use the recipe again, load its file."
+          confirmLabel="Remove"
+          tone="danger"
+          onConfirm={() => {
+            const recipe = removing;
+            setRemoving(null);
+            void removeRecipe(recipe);
+          }}
+        />
+      )}
     </Card>
   );
 };

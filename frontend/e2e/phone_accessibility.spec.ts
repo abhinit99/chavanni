@@ -14,9 +14,25 @@ let emptyServer: AppServer;
 let edgeServer: AppServer;
 
 test.beforeAll(async () => {
-  defaultServer = await startServer({ dataset: "default" });
-  emptyServer = await startServer({ dataset: "empty" });
-  edgeServer = await startServer({ dataset: "edge" });
+  const results = await Promise.allSettled([
+    startServer({ dataset: "default" }),
+    startServer({ dataset: "empty" }),
+    startServer({ dataset: "edge" }),
+  ]);
+  const rejected = results.find(
+    (r): r is PromiseRejectedResult => r.status === "rejected"
+  );
+  if (rejected) {
+    await Promise.allSettled(
+      results
+        .filter((r): r is PromiseFulfilledResult<AppServer> => r.status === "fulfilled")
+        .map((r) => disposeServer(r.value))
+    );
+    throw rejected.reason;
+  }
+  [defaultServer, emptyServer, edgeServer] = results.map(
+    (r) => (r as PromiseFulfilledResult<AppServer>).value
+  );
 });
 
 test.afterAll(async () => {
@@ -58,7 +74,7 @@ async function waitLoaded(page: Page, path: string): Promise<void> {
   } else if (path === "/tax") {
     await expect(page.getByRole("heading", { name: "Tax & Schedule 112A" })).toBeVisible();
   } else if (path === "/settings") {
-    await expect(page.getByRole("heading", { name: "Add or rename family PAN" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Theme" })).toBeVisible();
   }
 }
 
@@ -114,6 +130,7 @@ function groups(server: AppServer, taxPerson?: string): Array<GroupDef & { base:
       label: "Inbox",
       tabs: [
         { label: "review", button: /^To review/ },
+        { label: "alerts", button: /^Alerts/ },
         { label: "upload", button: /^Import$/ },
         { label: "history", button: /^History \(/ },
       ],
@@ -137,8 +154,10 @@ function groups(server: AppServer, taxPerson?: string): Array<GroupDef & { base:
       tabId: "settings",
       label: "Settings",
       tabs: [
+        { label: "general", button: /^General$/ },
         { label: "family", button: /^Family & PANs/ },
         { label: "sync", button: /^Sync & Backups/ },
+        { label: "extensions", button: /^Extensions$/ },
         { label: "security", button: /^Security & Secrets/ },
         { label: "mcp", button: /^Connected apps & AI/ },
       ],
@@ -294,6 +313,43 @@ test("every data state fits: empty, one person, two people, long names and big l
   expect(failures, failures.join("\n")).toEqual([]);
 });
 
+test("header controls never cover each other, and the title and menu name the page", async ({ page }) => {
+  await signInWithCreateSession(defaultServer, page.context());
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(`${defaultServer.url}/holdings`);
+  await waitLoaded(page, "/holdings");
+  await expect(page).toHaveTitle("Holdings · Chavanni");
+  await choose(page.getByRole("combobox", { name: "PAN scope" }), 1);
+  const failures: string[] = [];
+  for (const width of [320, 360, 640, 700, 800, 1023, 1024, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    const covered = await page.evaluate(() => {
+      const boxes = [...document.querySelectorAll("header button")]
+        .map((el) => ({ name: el.getAttribute("aria-label") || el.textContent, box: el.getBoundingClientRect() }))
+        .filter(({ box }) => box.width > 0);
+      return boxes.flatMap((a, i) =>
+        boxes
+          .slice(i + 1)
+          .filter(
+            (b) =>
+              Math.min(a.box.right, b.box.right) - Math.max(a.box.left, b.box.left) > 1 &&
+              Math.min(a.box.bottom, b.box.bottom) - Math.max(a.box.top, b.box.top) > 1
+          )
+          .map((b) => `${a.name} and ${b.name}`)
+      );
+    });
+    if (covered.length > 0) failures.push(`${width}px: ${covered.join(", ")}`);
+    await expect(page.getByRole("button", { name: "Fixed/Gold" })).toBeVisible();
+  }
+  expect(failures).toEqual([]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const bar = page.getByRole("navigation", { name: "Mobile navigation" });
+  await expect(bar.locator("[aria-current=page]")).toHaveText("Holdings");
+  await bar.getByRole("button", { name: /^Tax/ }).click();
+  await expect(page).toHaveTitle("Tax · Chavanni");
+  await expect(bar.locator("[aria-current=page]")).toHaveText("Tax");
+});
+
 test("axe: every page and tab in light and dark has no serious or critical finding", async ({
   page,
 }) => {
@@ -330,6 +386,13 @@ test("axe: every page and tab in light and dark has no serious or critical findi
     for (const theme of ["light", "dark"] as const) {
       await ensureTheme(page, theme);
       await addAxeFailures(page, `${group.label} @1280 ${theme}`, failures);
+      if (group.path === "/settings") {
+        await clickFast(page.getByRole("tab", { name: /^Family & PANs/ }).first());
+        await page.waitForTimeout(30);
+        await addAxeFailures(page, `${group.label} family @1280 ${theme}`, failures);
+        await clickFast(page.getByRole("tab", { name: /^General$/ }).first());
+        await page.waitForTimeout(30);
+      }
     }
   }
   expect(failures, failures.join("\n")).toEqual([]);

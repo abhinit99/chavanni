@@ -462,7 +462,7 @@ def _valid_comma_grouping(text: str) -> bool:
     return bool(_GROUPING_WESTERN.fullmatch(text) or _GROUPING_INDIAN.fullmatch(text))
 
 
-def parse_mapped_number(raw: object) -> Decimal:
+def parse_mapped_number(raw: object, max_places: int = MAX_DECIMAL_PLACES) -> Decimal:
     """Parse one cell's number: Indian/western grouping, ₹, brackets or minus; refuse ambiguity."""
     text = str(raw if raw is not None else "").strip()
     text = text.replace("\u00a0", " ").replace("\u2212", "-")
@@ -496,7 +496,7 @@ def parse_mapped_number(raw: object) -> Decimal:
             raise InvalidNumber("not a number")
         if value != 0 and (
             value.adjusted() + 1 > MAX_INTEGER_DIGITS
-            or value.as_tuple().exponent < -MAX_DECIMAL_PLACES
+            or value.as_tuple().exponent < -max_places
         ):
             raise InvalidNumber("is out of range")
         if negative and value != 0:
@@ -545,7 +545,7 @@ def parse_mapped_number(raw: object) -> Decimal:
         raise InvalidNumber("not a number")
     if value != 0 and (
         value.adjusted() + 1 > MAX_INTEGER_DIGITS
-        or value.as_tuple().exponent < -MAX_DECIMAL_PLACES
+        or value.as_tuple().exponent < -max_places
     ):
         raise InvalidNumber("is out of range")
     if negative and value != 0:
@@ -675,9 +675,9 @@ def _classify_date_text(text: str) -> _DateCell:
     return _DateCell(text, "invalid", error="isn't a date we can read")
 
 @lru_cache(maxsize=8192)
-def _cached_number(raw: str) -> tuple[Decimal | None, str | None]:
+def _cached_number(raw: str, max_places: int) -> tuple[Decimal | None, str | None]:
     try:
-        return parse_mapped_number(raw), None
+        return parse_mapped_number(raw, max_places), None
     except AmbiguousNumber:
         return None, "ambiguous"
     except InvalidNumber:
@@ -685,13 +685,15 @@ def _cached_number(raw: str) -> tuple[Decimal | None, str | None]:
 
 
 def _number_lookup(
-    raw: object, cache: dict[str, tuple[Decimal | None, str | None]]
+    raw: object,
+    cache: dict[str, tuple[Decimal | None, str | None]],
+    max_places: int = MAX_DECIMAL_PLACES,
 ) -> tuple[Decimal | None, str | None]:
     key = str(raw)
     found = cache.get(key)
     if found is not None:
         return found
-    found = _cached_number(key)
+    found = _cached_number(key, max_places)
     cache[key] = found
     return found
 
@@ -744,6 +746,13 @@ def _suggest_field(name: str) -> str:
         t in ("trade", "txn", "transaction", "order", "ref", "reference") for t in tokens
     ):
         return "transaction_id"
+    # "Unit Price" or "NAV per share" is a price. Plural "Units" and "Shares" stay a quantity.
+    if (
+        token_set & {"unit", "share"}
+        and token_set & {"price", "rate", "nav"}
+        and not token_set.intersection(COLUMN_HINTS["fees"])
+    ):
+        return "price"
     if ("buy" in token_set or "purchase" in token_set) and token_set & _QTY_WORDS:
         return "buy_quantity"
     if ("sell" in token_set or "sale" in token_set or "redemption" in token_set) and (
@@ -825,35 +834,29 @@ def find_saved_mapping(
     conn: sqlite3.Connection, file_kind: str, columns: list[str]
 ) -> sqlite3.Row | None:
     signature = _mapping_signature(file_kind, columns)
-    try:
-        return conn.execute(
-            """
-            SELECT cm.*, f.filename
-            FROM column_mappings cm
-            JOIN import_files f ON f.id = cm.import_file_id
-            WHERE cm.signature = ? AND f.status = 'committed'
-            ORDER BY cm.id DESC LIMIT 1
-            """,
-            (signature,),
-        ).fetchone()
-    except sqlite3.Error:
-        return None
+    return conn.execute(
+        """
+        SELECT cm.*, f.filename
+        FROM column_mappings cm
+        JOIN import_files f ON f.id = cm.import_file_id
+        WHERE cm.signature = ? AND f.status = 'committed'
+        ORDER BY cm.id DESC LIMIT 1
+        """,
+        (signature,),
+    ).fetchone()
 
 
 def list_saved_mappings(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    try:
-        rows = conn.execute(
-            """
-            SELECT cm.id, cm.import_file_id, cm.file_kind, cm.signature, cm.mapping_json,
-                   cm.created_at
-            FROM column_mappings cm
-            JOIN import_files f ON f.id = cm.import_file_id
-            WHERE f.status = 'committed'
-            ORDER BY cm.id DESC
-            """
-        ).fetchall()
-    except sqlite3.Error:
-        return []
+    rows = conn.execute(
+        """
+        SELECT cm.id, cm.import_file_id, cm.file_kind, cm.signature, cm.mapping_json,
+               cm.created_at
+        FROM column_mappings cm
+        JOIN import_files f ON f.id = cm.import_file_id
+        WHERE f.status = 'committed'
+        ORDER BY cm.id DESC
+        """
+    ).fetchall()
     seen: set[str] = set()
     out: list[dict[str, Any]] = []
     for row in rows:
@@ -1002,6 +1005,7 @@ def _merge_mapping(
             "instruments",
             "amount_basis",
             "charges_are_credits",
+            "currency",
         ):
             if key in saved:
                 value = saved.get(key)
@@ -1030,6 +1034,7 @@ def _merge_mapping(
             "instruments",
             "amount_basis",
             "charges_are_credits",
+            "currency",
         ):
             if key in supplied:
                 value = supplied.get(key)
@@ -1113,17 +1118,14 @@ def _catalogue_index(
     else:
         kinds = ("equity", "etf", "mutual_fund")
     marks = ",".join("?" for _ in kinds)
-    try:
-        rows = conn.execute(
-            f"""
-            SELECT kind, isin, amfi_code, ticker, exchange, name, amc, category,
-                   sub_category, plan_type, option_type, currency
-            FROM instruments WHERE kind IN ({marks}) ORDER BY id
-            """,
-            kinds,
-        ).fetchall()
-    except sqlite3.Error:
-        return _CatalogueIndex([], {}, {}, {}, {})
+    rows = conn.execute(
+        f"""
+        SELECT kind, isin, amfi_code, ticker, exchange, name, amc, category,
+               sub_category, plan_type, option_type, currency
+        FROM instruments WHERE kind IN ({marks}) ORDER BY id
+        """,
+        kinds,
+    ).fetchall()
     entries: list[_CatalogueEntry] = []
     by_isin: dict[str, _CatalogueEntry] = {}
     by_ticker: dict[str, list[_CatalogueEntry]] = defaultdict(list)
@@ -1148,6 +1150,10 @@ def _catalogue_index(
         entries.append(entry)
         if entry.isin:
             by_isin[entry.isin] = entry
+        # Column-mapped broker files are INR-only (#330): never auto-match or suggest a
+        # non-INR holding by ticker or name (e.g. a US ADR with the same ticker as an Indian stock).
+        if entry.currency.strip().upper() != "INR":
+            continue
         ticker_key = _norm_key(entry.ticker or "")
         if ticker_key:
             by_ticker[ticker_key].append(entry)
@@ -1286,7 +1292,6 @@ def _is_total_row(row: RawRow, date_col: int | None) -> str | None:
 
 
 def _resolve_date_order(
-    table: LoadedTable,
     rows: list[RawRow],
     date_col: int | None,
     date_heading: str,

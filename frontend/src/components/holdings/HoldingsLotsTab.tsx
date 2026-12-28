@@ -7,6 +7,7 @@ import { QualityBadge } from "../common/QualityBadge";
 import { Money } from "../money/Money";
 import { accountNameWithOwner } from "../../lib/pan";
 import { Badge } from "../ui";
+import { formatUnits } from "../../lib/units";
 
 type LotDto = components["schemas"]["LotDto"];
 
@@ -58,7 +59,7 @@ export const HoldingsLotsTab: React.FC<{
         id: "remaining_units",
         accessorFn: (r) => Number(r.remaining_units),
         header: "Open units",
-        cell: ({ row }) => Number(row.original.remaining_units).toFixed(3),
+        cell: ({ row }) => formatUnits(row.original.remaining_units, 3),
       },
       {
         id: "cost_with_fees",
@@ -82,7 +83,11 @@ export const HoldingsLotsTab: React.FC<{
         accessorFn: (r) => r.holding_days ?? -1,
         header: "Term",
         cell: ({ row }) =>
-          row.original.term_status === null ? (
+          row.original.term_unknown_reason ? (
+            <span className="block text-xs text-ink-muted max-w-[14rem] whitespace-normal">
+              Unknown. {row.original.term_unknown_reason}
+            </span>
+          ) : row.original.term_status === null ? (
             <span
               className="text-xs text-ink-muted"
               title={row.original.rule_note ? "Needs a price and a known cost" : "Needs the purchase date"}

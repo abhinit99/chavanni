@@ -47,6 +47,7 @@ from chavanni.core.ledger.settlement import (
     match_live_events,
     match_settlements,
 )
+from chavanni.core.number_format import format_units
 
 BROKER_EVENT_TYPES = frozenset({"BUY", "SELL"})
 DEPOSITORY_EVENT_TYPES = frozenset({"TRANSFER_IN", "TRANSFER_OUT"})
@@ -125,7 +126,7 @@ def trade_text(
             }
         )
         where = f" ({', '.join(where_labels)})" if where_labels else ""
-        parts.append(f"net {a.side} of {a.quantity:f} on {a.trade_date.isoformat()}{where}")
+        parts.append(f"net {a.side} of {format_units(a.quantity)} on {a.trade_date.isoformat()}{where}")
     return "; ".join(parts)
 
 
@@ -170,7 +171,7 @@ def group_reason(
     instrument_name: str, question_kind: str, added: Decimal, *, cost_from: str | None = None
 ) -> str:
     """`cost_from` names the own demat whose recorded transfer out gives the credit its cost."""
-    amount = qty_text(abs(added))
+    amount = format_units(abs(added))
     if added > ZERO:
         head = f"This file adds {amount} units of {instrument_name} that no broker trade explains"
     elif added < ZERO:
@@ -298,9 +299,9 @@ def own_demat_question_reason(
     instrument_name: str, added: Decimal, source_label: str
 ) -> str:
     if added >= ZERO:
-        head = f"This file adds {qty_text(abs(added))} units of {instrument_name} from your demat {source_label}."
+        head = f"This file adds {format_units(abs(added))} units of {instrument_name} from your demat {source_label}."
     else:
-        head = f"This file removes {qty_text(abs(added))} units of {instrument_name} from your demat {source_label}."
+        head = f"This file removes {format_units(abs(added))} units of {instrument_name} from your demat {source_label}."
     return (
         f"{head} Skip keeps the units with their cost; Add would count them twice "
         "if they are already in the records."
@@ -486,7 +487,7 @@ def _canonical_incomplete_row(row) -> tuple[object, ...]:
         dec_text(row.units),
         opt_dec_text(row.actual_cost),
         opt_dec_text(row.sale_consideration),
-        dec_text(row.transfer_expenses),
+        opt_dec_text(row.transfer_expenses),
         dec_text(row.stt),
         row.term or "",
         row.section or "",
@@ -528,7 +529,7 @@ def capture_state(
     as_of: date,
 ) -> CapturedState:
     """Snapshot each (PAN, instrument) group and return the live state used to build it."""
-    from chavanni.core.ledger.engine import fy_bounds, indian_fy, load_ledger, replay_lots
+    from chavanni.core.ledger.engine import indian_fy, load_ledger, replay_lots
     from chavanni.core.tax.gains import realized_gains
 
     ids = sorted(
@@ -567,7 +568,6 @@ def capture_state(
     gains_by_pan_fy: dict[tuple[str, str], object] = {}
     for pan in pans:
         for fy in sorted(fy_by_pan.get(pan, ())):
-            fy_bounds(fy)
             gains_by_pan_fy[(pan, fy)] = realized_gains(ledger, fy, pan, replay=rep)
 
     resolution = ledger.link_resolution or ledger.memo.get("_link_resolution")
@@ -896,8 +896,8 @@ def select_settled_rows(
                 bad.add(rec.row_index)
         lost_keys: set[tuple[str, date]] = set()
         for sid in stored_dep_ids:
-            before_state = _match_state_tuple(base_matches.get(sid))
-            after_state = _match_state_tuple(combined_matches.get(sid))
+            before_state = _dep_match_state(base_matches.get(sid))
+            after_state = _dep_match_state(combined_matches.get(sid))
             if before_state == after_state:
                 continue
             before_alloc = _match_by_key(base_matches.get(sid))
@@ -916,7 +916,3 @@ def select_settled_rows(
             excluded |= bad
             continue
         return {rec.row_index for rec in keep}
-
-
-def _match_state_tuple(match: RowMatch | None) -> tuple[object, ...]:
-    return _dep_match_state(match)

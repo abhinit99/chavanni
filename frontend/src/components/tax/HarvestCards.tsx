@@ -2,6 +2,7 @@ import type { components } from "../../api/schema";
 import { QualityBadge } from "../common/QualityBadge";
 import { Money } from "../money/Money";
 import { Badge, Card } from "../ui";
+import { ExitLoadTerms } from "./ExitLoadTerms";
 import { EvidenceBadge, RuleDetails } from "./RuleDetails";
 import { rowEvidence, unitsLabel } from "../../lib/tax";
 import { maskInrText } from "../../lib/privacy";
@@ -95,10 +96,11 @@ export function HarvestSuggestionCard({
       {c.warnings.length > 0 && (
         <ul className="space-y-1 text-sm leading-snug text-warning">
           {c.warnings.map((w) => (
-            <li key={w.code}>{w.message}</li>
+            <li key={w.code}>{privacy ? maskInrText(w.message) : w.message}</li>
           ))}
         </ul>
       )}
+      {c.exit_load && <ExitLoadTerms key={c.exit_load.text} terms={c.exit_load} />}
     </Card>
   );
 }

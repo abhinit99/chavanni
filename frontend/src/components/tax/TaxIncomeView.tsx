@@ -6,6 +6,7 @@ import { InfoTip } from "../common/InfoTip";
 import { QualityBadge } from "../common/QualityBadge";
 import { Money } from "../money/Money";
 import { Badge, Callout, Card } from "../ui";
+import { ForeignDividendDetails } from "./ForeignTax";
 import { EvidenceBadge, RuleDetails } from "./RuleDetails";
 import { qualityBrief } from "../../lib/quality";
 import {
@@ -14,6 +15,8 @@ import {
   rowEvidence,
   fmtCompactInrAxis,
 } from "../../lib/tax";
+import { eventTypeLabel } from "../../lib/labels";
+import { plainTaxNote } from "../../lib/tax";
 
 type IncomeResponse = components["schemas"]["IncomeResponse"];
 
@@ -64,23 +67,23 @@ export const TaxIncomeView: React.FC<{
             type: "bar" as const,
             stack: "inc",
             barMaxWidth: 20,
-            itemStyle: { color: tokens.main, borderRadius: [2, 2, 0, 0] },
-            data: pts.map((m) => Number(m.taxable_dividend)),
+            itemStyle: { color: tokens.palette[1], borderRadius: [2, 2, 0, 0] },
+            data: pts.map((m) => (m.taxable_dividend === null ? null : Number(m.taxable_dividend))),
           },
           {
             name: "Exempt Dividends",
             type: "bar" as const,
             stack: "inc",
             barMaxWidth: 20,
-            itemStyle: { color: tokens.palette[2] ?? tokens.main },
-            data: pts.map((m) => Number(m.exempt_dividend)),
+            itemStyle: { color: tokens.palette[4] },
+            data: pts.map((m) => (m.exempt_dividend === null ? null : Number(m.exempt_dividend))),
           },
           {
             name: "Taxable Interest / SGB",
             type: "bar" as const,
             stack: "inc",
             barMaxWidth: 20,
-            itemStyle: { color: tokens.compare },
+            itemStyle: { color: tokens.palette[0] },
             data: pts.map((m) => (m.taxable_interest === null ? null : Number(m.taxable_interest))),
           },
           {
@@ -88,7 +91,7 @@ export const TaxIncomeView: React.FC<{
             type: "bar" as const,
             stack: "inc",
             barMaxWidth: 20,
-            itemStyle: { color: tokens.gain },
+            itemStyle: { color: tokens.palette[3] },
             data: pts.map((m) => (m.exempt_interest === null ? null : Number(m.exempt_interest))),
           },
         ],
@@ -98,12 +101,14 @@ export const TaxIncomeView: React.FC<{
   );
 
   if (!income) return null;
-    const exemptDivVal = Number(income.exempt_dividend || 0);
-    const exemptVal = Number(income.exempt_interest || 0);
+    const exemptDivVal = Number(income.exempt_dividend ?? 0);
+    const exemptVal = Number(income.exempt_interest ?? 0);
     const taxableUnknown =
-      income.taxable_interest === null && Number(income.taxable_dividend) === 0;
+      income.taxable_dividend === null ||
+      (income.taxable_interest === null && Number(income.taxable_dividend) === 0);
     return (
-      <div className="space-y-4">
+      <div className="relative space-y-4">
+        <h2 className="sr-only">Totals</h2>
         {income.events.length === 0 && (
           <Card className="p-5 sm:p-6 space-y-2">
             <h2 className="font-serif-display text-xl leading-tight text-ink">
@@ -248,7 +253,7 @@ export const TaxIncomeView: React.FC<{
             <div className="text-xs label-case tracking-wider font-semibold text-ink-muted">
               Dividends by period (Form ITR-2, Schedule OS item 10)
             </div>
-            <div className="overflow-x-auto">
+            <div className="overflow-x-auto" tabIndex={0}>
               <table className="cv-ledger-table">
                 <thead>
                   <tr>
@@ -317,7 +322,7 @@ export const TaxIncomeView: React.FC<{
                     {r.status === "not_verified" && (
                       <strong>{formatSectionRef(r.section)}: </strong>
                     )}
-                    {r.note}
+                    {plainTaxNote(r.note)}
                   </span>
                 </li>
               ))}
@@ -350,12 +355,12 @@ export const TaxIncomeView: React.FC<{
           ]}
           tableRows={income.monthly_series.map((m) => [
             m.label,
-            privacy ? "₹ •••••" : m.taxable_dividend,
-            privacy ? "₹ •••••" : m.exempt_dividend,
+            privacy ? "₹ •••••" : m.taxable_dividend ?? "—",
+            privacy ? "₹ •••••" : m.exempt_dividend ?? "—",
             privacy ? "₹ •••••" : m.taxable_interest ?? "—",
             privacy ? "₹ •••••" : m.exempt_interest ?? "—",
             privacy ? "₹ •••••" : m.unknown_interest,
-            privacy ? "₹ •••••" : m.total,
+            privacy ? "₹ •••••" : m.total ?? "—",
           ])}
         />
 
@@ -460,9 +465,55 @@ export const TaxIncomeView: React.FC<{
                               {e.trade_date}
                             </td>
                             <td className="font-semibold">{e.instrument_name}</td>
-                            <td className="text-sm">{e.event_type}</td>
+                            <td className="text-sm">{eventTypeLabel(e.event_type)}</td>
                             <td className="num">
-                              <Money value={e.amount} privacy={privacy} decimals={2} />
+                              <div className="inline-flex flex-col items-end gap-0.5">
+                                {e.currency && e.currency !== "INR" && e.native_amount ? (
+                                  <>
+                                    <Money
+                                      value={e.native_amount}
+                                      privacy={privacy}
+                                      decimals={2}
+                                      currency={e.currency}
+                                    />
+                                    <span className="text-2xs text-ink-muted whitespace-nowrap">
+                                      {e.amount !== null ? (
+                                        <Money value={e.amount} privacy={privacy} decimals={2} />
+                                      ) : (
+                                        "—"
+                                      )}
+                                      {e.foreign_tax_withheld && (
+                                        <>
+                                          {" "}
+                                          · tax withheld{" "}
+                                          <Money
+                                            value={e.foreign_tax_withheld}
+                                            privacy={privacy}
+                                            decimals={2}
+                                            currency={e.currency}
+                                          />
+                                          {e.dividend_tax_country
+                                            ? ` (${e.dividend_tax_country})`
+                                            : ""}
+                                          {e.foreign && (
+                                            <>
+                                              {" "}
+                                              ={" "}
+                                              <Money
+                                                value={e.foreign.foreign_tax}
+                                                privacy={privacy}
+                                                decimals={2}
+                                              />
+                                            </>
+                                          )}
+                                        </>
+                                      )}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <Money value={e.amount} privacy={privacy} decimals={2} />
+                                )}
+                              </div>
                             </td>
                             <td className="num">
                               <Money value={e.taxable_amount} privacy={privacy} decimals={2} />
@@ -499,6 +550,13 @@ export const TaxIncomeView: React.FC<{
                             <tr className="cv-expanded-row">
                               <td colSpan={7}>
                                 <div id={`income-details-${e.event_id}`} className="cv-expanded-cell">
+                                  {e.foreign && (
+                                    <ForeignDividendDetails
+                                      foreign={e.foreign}
+                                      currency={e.currency}
+                                      privacy={privacy}
+                                    />
+                                  )}
                                   <RuleDetails
                                     rules={e.rules}
                                     assumptions={e.assumptions}

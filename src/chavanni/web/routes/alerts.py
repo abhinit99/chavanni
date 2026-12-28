@@ -32,7 +32,7 @@ from chavanni.core.data_mode import read_active_mode
 from chavanni.core.egress import SafeEgressPolicyError
 from chavanni.core.secrets import SecretKeyError
 from chavanni.web.auth import require_full_session
-from chavanni.web.routes.common import DbDep, get_config
+from chavanni.web.routes.common import DbDep, get_config, track_coordinator_job
 from chavanni.web.schemas import (
     AlertDto,
     AlertRuleDto,
@@ -84,15 +84,11 @@ def _spawn_delivery_worker(request: Request, cfg) -> None:
 
     def _run() -> None:
         try:
-            if coordinator is not None:
-                try:
-                    with coordinator.track_job():
-                        deliver_due_alerts(cfg)
-                except HTTPException:
-                    # Restore in progress: skip background delivery cleanly.
-                    return
-            else:
+            with track_coordinator_job(coordinator):
                 deliver_due_alerts(cfg)
+        except HTTPException:
+            # Restore in progress: skip background delivery cleanly.
+            return
         except Exception:
             log.warning("Background alert delivery worker failed.")
 
@@ -122,10 +118,11 @@ def run_alerts_now(request: Request, conn: DbDep) -> AlertRunResponse:
     summary = evaluate_alert_rules(conn, cfg)
     if summary.get("enqueued_deliveries", 0) > 0:
         _spawn_delivery_worker(request, cfg)
-    active_count, version = alerts_status(conn)
+    active_count, other_count, version = alerts_status(conn)
     return AlertRunResponse(
         **summary,
         active_alert_count=active_count,
+        other_alert_count=other_count,
         alerts_version=version,
     )
 

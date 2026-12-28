@@ -66,6 +66,7 @@ EVENT_COLUMNS = (
     "nps_charge",
     "nps_scheme_change",
     "change_id",
+    "change_amount",
     "cost_known",
     "acquired_known",
     "original_acq_date",
@@ -78,6 +79,7 @@ EVENT_COLUMNS = (
 # Columns exported for every other table in the zip archive, in one place for writer and reader.
 TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
     "pans.csv": ("pan", "label", "is_primary", "created_at", "pan_id"),
+    "tax_residency.csv": ("pan", "fy", "resident_ordinarily", "updated_at"),
     "accounts.csv": (
         "id",
         "kind",
@@ -205,6 +207,7 @@ TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
         "source",
     ),
     "nav_2018_01_31.csv": ("instrument_id", "fmv", "source"),
+    "fx_rates.csv": ("base", "quote", "as_of", "source", "rate", "source_ref"),
     "mf_portfolio_holdings.csv": (
         "id",
         "scheme_id",
@@ -247,6 +250,7 @@ ARCHIVE_FILES = frozenset({MANIFEST_FILE, *TABLE_COLUMNS})
 EXPORTED_TABLES = frozenset(
     {
         "pans",
+        "tax_residency",
         "accounts",
         "account_links",
         "instruments",
@@ -259,6 +263,7 @@ EXPORTED_TABLES = frozenset(
         "statement_snapshots",
         "statement_account_lists",
         "prices",
+        "fx_rates",
         "corporate_actions",
         "instrument_links",
         "scheme_classification",
@@ -286,6 +291,10 @@ LEFT_OUT_COLUMNS: dict[str, dict[str, str]] = {
 # Feed rows are exported too, so a reloaded portfolio keeps identical figures without a sync.
 REBUILT_FROM_FEED_TABLES: frozenset[str] = frozenset()
 LEFT_OUT_TABLES: dict[str, str] = {
+    "fund_expense_ratios": (
+        "Public expense ratios and exit-load terms for every mutual fund scheme; the next sync "
+        "downloads them again and they are not part of the user's ledger."
+    ),
     "job_runs": "Operational job history; feeds and backups rebuild their own runs after import.",
     "secrets": (
         "Saved CAS passwords and alert webhook credentials are encrypted with the master key; use "
@@ -316,6 +325,13 @@ LEFT_OUT_TABLES: dict[str, str] = {
     "corporate_action_feed": (
         "Exchange corporate-action feed observations (NSE PR and BSE bhavcopy); rebuilt from "
         "exchange syncs and not part of the user's ledger."
+    ),
+    "dividend_announcements": (
+        "Dividends NSE announced for the whole market; rebuilt from NSE syncs and not part of the "
+        "user's ledger."
+    ),
+    "dividend_announcement_files": (
+        "Which daily NSE files were read for announced dividends; rebuilt from NSE syncs."
     ),
     "bse_scrip_registry": (
         "Operational BSE scrip-code to ISIN mapping cache; rebuilt from BSE bhavcopy syncs."

@@ -119,7 +119,10 @@ test("empty database: every page renders a neutral empty state", async ({ page }
   await expectNoTechnicalTerms(page);
 
   await goTab(page, "Settings");
+  await expect(page.getByRole("tab", { name: "General" })).toBeVisible();
   await expect(page.getByRole("tab", { name: "Family & PANs" })).toBeVisible();
+  await expectMainReady(page);
+  await page.getByRole("tab", { name: "Family & PANs" }).click();
   await expectMainReady(page);
   await page.getByRole("tab", { name: "Security & Secrets" }).click();
   await expectMainReady(page);
@@ -135,9 +138,11 @@ test("one PAN: every page loads and Tax selects the only person automatically", 
   // The family view stays available where it exists.
   const scope = page.getByLabel("PAN scope");
   await expect(scope).toHaveText("Family (All PANs)");
-  const scopes = await optionNames(scope);
-  expect(scopes).toContain("Family (All PANs)");
-  expect(scopes.filter((name) => name.includes(ONE_PAN.pan.slice(-4)))).toHaveLength(1);
+  // The person arrives a moment after the page.
+  await expect
+    .poll(async () => (await optionNames(scope)).filter((name) => name.includes(ONE_PAN.pan.slice(-4))).length)
+    .toBe(1);
+  expect(await optionNames(scope)).toContain("Family (All PANs)");
   await expectMainReady(page);
   await expectNoTechnicalTerms(page);
 
@@ -183,7 +188,8 @@ test("one PAN: every page loads and Tax selects the only person automatically", 
   await expect(saleRow).toBeVisible();
 
   await goTab(page, "Settings");
-  await expect(page.getByRole("tab", { name: "Family & PANs" })).toBeVisible();
+  await expect(page.getByRole("tab", { name: "General" })).toBeVisible();
+  await page.getByRole("tab", { name: "Family & PANs" }).click();
   await expect(page.getByRole("cell", { name: new RegExp(ONE_PAN.account) })).toBeVisible();
 });
 
@@ -230,7 +236,8 @@ test("two PANs: every page loads and Tax keeps the family picker", async ({ page
   await expectNoTechnicalTerms(page);
 
   await goTab(page, "Settings");
-  await expect(page.getByRole("tab", { name: "Family & PANs" })).toBeVisible();
+  await expect(page.getByRole("tab", { name: "General" })).toBeVisible();
+  await page.getByRole("tab", { name: "Family & PANs" }).click();
   await expect(page.getByRole("cell", { name: "Aarav (Primary)", exact: true })).toBeVisible();
   await expect(page.getByRole("cell", { name: "Meera (Spouse)", exact: true })).toBeVisible();
 });
@@ -265,6 +272,19 @@ test("sample mode is separate, labelled on every page, opens in two tabs and lea
     await expectSampleBanner(page);
     await expectNoTechnicalTerms(page);
   }
+
+  // The examples waiting in the Inbox can be approved, and the last one can still be undone. The
+  // demerger needs details its notice doesn't have, so it stays.
+  await goTab(page, "Inbox");
+  const examples = ["Trades sent by a connected app", /Bonus/, "Two dividends that don't match the bank statement"];
+  for (const [index, name] of examples.entries()) {
+    await page.getByRole("button", { name }).first().click();
+    await page.getByRole("button", { name: "Approve", exact: true }).click();
+    await expect(page.getByRole("tab", { name: `To review (${3 - index})`, exact: true })).toBeVisible();
+  }
+  await page.getByRole("button", { name: "Undo", exact: true }).first().click();
+  await expect(page.getByRole("button", { name: /undone/ })).toBeVisible();
+  await goTab(page, "Summary");
 
   // A second tab follows the same mode and returns to real data when the first leaves.
   const second = await context.newPage();

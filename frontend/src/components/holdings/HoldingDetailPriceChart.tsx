@@ -59,9 +59,14 @@ export const HoldingDetailPriceChart: React.FC<{
   }, [detail, privacy]);
 
   if (detail.price_history.length <= 1) return null;
+  const firstDay = detail.price_history[0].as_of;
+  const adjusted = detail.corporate_actions.some(
+    (ca) => ["SPLIT", "BONUS"].includes(ca.action_kind) && ca.ex_date > firstDay,
+  );
   return (
             <LedgerChart
               title="Price / NAV history"
+              subtitle={adjusted ? "Adjusted for splits and bonuses" : undefined}
               ariaSummary="Historical price chart"
               height={170}
               themeKey={`${themeKey}-${privacy}`}

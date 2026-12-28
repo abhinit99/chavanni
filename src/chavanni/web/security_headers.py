@@ -12,7 +12,7 @@ a 500 would carry no headers. `internal_error_response` is installed as the app'
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+import sqlite3
 from typing import Any
 from urllib.parse import unquote_to_bytes
 
@@ -20,7 +20,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from chavanni.core.config import Config
+from chavanni.core.permissions import known_problem, primary_sqlite_code
 
 # The built app is same-origin only: one script bundle, one stylesheet, self-hosted fonts and
 # `fetch` to its own API. Charts (ECharts) and the UI write inline `style` attributes, so those (and
@@ -77,9 +77,16 @@ async def internal_error_response(request: Request, exc: Exception) -> Response:
     """Answer an unhandled exception with a plain 500 that still carries the security headers.
 
     Starlette sends the response and then re-raises, so the traceback still reaches the server log.
-    Nothing about the error is shown to the browser.
+    Nothing about the error is shown to the browser, except that the disk is full or the database is
+    read-only, which only the user can fix.
     """
-    response = JSONResponse({"detail": "Internal Server Error"}, status_code=500)
+    detail = "Internal Server Error"
+    if isinstance(exc, sqlite3.Error) and primary_sqlite_code(exc) in (
+        sqlite3.SQLITE_FULL,
+        sqlite3.SQLITE_READONLY,
+    ):
+        detail = known_problem(exc) or detail
+    response = JSONResponse({"detail": detail}, status_code=500)
     response.raw_headers = add_security_headers(list(response.raw_headers), request.url.path)
     return response
 
@@ -141,6 +148,21 @@ def _has_forbidden_query(query: bytes) -> bool:
     return False
 
 
+async def send_response_for_scope(
+    response: Response, scope: Scope, receive: Receive, send: Send
+) -> None:
+    """Send an ASGI `Response`, stripping the body when the request method is HEAD."""
+    if scope.get("method") == "HEAD":
+        async def send_headers_only(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.body":
+                message = {**message, "body": b""}
+            await send(message)
+
+        await response(scope, receive, send_headers_only)
+    else:
+        await response(scope, receive, send)
+
+
 class RejectPanQueryMiddleware:
     """Refuse PAN query keys or values before routing, authentication or any PAN lookup."""
 
@@ -151,38 +173,22 @@ class RejectPanQueryMiddleware:
         if scope["type"] == "http":
             query = scope.get("query_string", b"")
             if _has_forbidden_query(query):
-                response = PlainTextResponse(
-                    "PAN query parameters are not accepted. Use pan_id.",
-                    status_code=400,
-                    headers={"Cache-Control": "no-store"},
-                )
-                if scope.get("method") == "HEAD":
-                    async def send_headers_only(message: dict[str, Any]) -> None:
-                        if message["type"] == "http.response.body":
-                            message = {**message, "body": b""}
-                        await send(message)
-
-                    await response(scope, receive, send_headers_only)
+                message = "PAN query parameters are not accepted. Use pan_id."
+                headers = {"Cache-Control": "no-store"}
+                response: Response
+                if str(scope.get("path", "")).startswith("/api/ext/"):
+                    # Apps read every refusal there as JSON.
+                    response = JSONResponse({"detail": message}, status_code=400, headers=headers)
                 else:
-                    await response(scope, receive, send)
+                    response = PlainTextResponse(message, status_code=400, headers=headers)
+                await send_response_for_scope(response, scope, receive, send)
                 return
         await self.app(scope, receive, send)
 
 
 class SecurityHeadersMiddleware:
-    def __init__(
-        self,
-        app: Any,
-        config: Config | None = None,
-        *,
-        config_getter: Callable[[], Config] | None = None,
-    ) -> None:
+    def __init__(self, app: Any) -> None:
         self.app = app
-        self._config_getter = config_getter or (lambda: config)
-
-    @property
-    def config(self) -> Config | None:
-        return self._config_getter()
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
         if scope["type"] != "http":

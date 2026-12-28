@@ -13,10 +13,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from chavanni import __version__
 from chavanni.core.config import Config
-from chavanni.core.db.connect import SCHEMA_VERSION, connect_ro
-from chavanni.core.install_kind import is_in_docker
+from chavanni.core.db.connect import SCHEMA_VERSION, connect_ro, read_schema_version
+from chavanni.core.install_kind import build_version, is_in_docker
 from chavanni.core.log_redaction import (
     PanRedactingFilter,
     mask_pans_in_text,
@@ -69,7 +68,7 @@ _CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 def _scrub_home_paths(text: str) -> str:
     try:
         home_str = str(Path.home())
-    except Exception:
+    except Exception:  # no home folder to hide
         home_str = ""
     if home_str and len(home_str) > 3 and home_str not in ("/", "\\"):
         text = text.replace(home_str, "~")
@@ -142,7 +141,7 @@ class DiagnosticsRingHandler(logging.Handler):
             scrubbed = [scrub_diagnostic_line(ln) for ln in raw_lines]
             with self._buf_lock:
                 self._buf.extend(scrubbed)
-        except Exception:
+        except Exception:  # handleError reports it
             self.handleError(record)
 
     def snapshot(self) -> list[str]:
@@ -184,7 +183,7 @@ def _load_known_identifiers(real_config: Config) -> tuple[tuple[str, ...], tuple
     """Read PANs and NPS PRANs from the real DB read-only for defense-in-depth scrubbing."""
     try:
         conn = connect_ro(real_config.db_path, check_version=False)
-    except Exception:
+    except Exception:  # diagnostics must work on a broken database; the patterns still mask
         return (), ()
     try:
         pans: list[str] = []
@@ -194,7 +193,7 @@ def _load_known_identifiers(real_config: Config) -> tuple[tuple[str, ...], tuple
                 val = str(row[0]).strip().upper()
                 if val:
                     pans.append(val)
-        except Exception:
+        except Exception:  # as above
             pass
         try:
             for row in conn.execute(
@@ -203,13 +202,18 @@ def _load_known_identifiers(real_config: Config) -> tuple[tuple[str, ...], tuple
                 val = str(row[0]).strip().upper()
                 if val:
                     prans.append(val)
-        except Exception:
+        except Exception:  # as above
             pass
         if prans:
             register_known_prans(prans)
         return tuple(pans), tuple(prans)
     finally:
         conn.close()
+
+
+def scheduler_log_path(config: Config) -> Path:
+    """Where `chavanni scheduler` writes its log, so the web app can show it too."""
+    return config.data_dir / "logs" / "scheduler.log"
 
 
 def _tail_log_file(log_file: Path, *, max_bytes: int = LOG_FILE_TAIL_BYTES) -> list[str] | None:
@@ -275,15 +279,27 @@ def read_diagnostic_logs(
     return scrubbed, total_available, truncated, source, source_label
 
 
+def read_scheduler_logs(real_config: Config, *, max_lines: int = 200) -> list[str]:
+    """Recent scrubbed lines of a scheduler that runs on its own (`chavanni scheduler`)."""
+    path = scheduler_log_path(real_config)
+    lines: list[str] = []
+    for part in (path.with_name(f"{path.name}.1"), path):
+        lines.extend(_tail_log_file(part) or [])
+    known_pans, known_prans = _load_known_identifiers(real_config)
+    return [
+        scrub_diagnostic_line(ln, known_pans=known_pans, known_prans=known_prans)
+        for ln in lines[-max(1, min(int(max_lines), RING_BUFFER_MAXLEN)) :]
+    ]
+
+
 def _read_db_schema_version(real_config: Config) -> int | None:
     try:
         conn = connect_ro(real_config.db_path, check_version=False)
-    except Exception:
+    except Exception:  # shown as unknown
         return None
     try:
-        row = conn.execute("PRAGMA user_version").fetchone()
-        return int(row[0]) if row is not None else None
-    except Exception:
+        return read_schema_version(conn)
+    except Exception:  # shown as unknown
         return None
     finally:
         conn.close()
@@ -298,7 +314,7 @@ def collect_environment_metadata(
     """Return ONLY non-sensitive environment metadata (no hostnames, usernames, paths, or PANs)."""
     return {
         "generated_at": datetime.now(UTC).isoformat(),
-        "app_version": __version__,
+        "app_version": build_version(),
         "schema_version": SCHEMA_VERSION,
         "db_schema_version": _read_db_schema_version(real_config),
         "python_version": platform.python_version(),
@@ -317,12 +333,12 @@ def _recent_job_runs_for_diagnostics(
     known_pans: tuple[str, ...],
     known_prans: tuple[str, ...],
     limit: int = DIAGNOSTICS_JOB_RUNS_LIMIT,
-) -> list[dict[str, str | None]]:
-    """Return last `limit` job runs with scrubbed errors only (never summary JSON)."""
+) -> list[dict[str, str | None]] | None:
+    """Last `limit` job runs with scrubbed errors only (never summary JSON); None if unreadable."""
     try:
         conn = connect_ro(real_config.db_path, check_version=False)
-    except Exception:
-        return []
+    except Exception:  # the text says the runs could not be read
+        return None
     try:
         rows = conn.execute(
             """
@@ -333,8 +349,8 @@ def _recent_job_runs_for_diagnostics(
             """,
             (limit,),
         ).fetchall()
-    except Exception:
-        return []
+    except Exception:  # the text says the runs could not be read
+        return None
     finally:
         conn.close()
 
@@ -383,6 +399,10 @@ def build_diagnostics_payload(
         "log_source": log_source,
         "log_source_label": log_source_label,
         "lines": log_lines,
+        # `chavanni start` runs the scheduler itself, so its lines are already above.
+        "scheduler_lines": (
+            [] if launch_mode == "start" else read_scheduler_logs(real_config, max_lines=lines)
+        ),
         "total_available": total_available,
         "truncated": truncated,
     }
@@ -428,7 +448,9 @@ def build_diagnostics_text(
         "",
         f"=== Recent Job Runs (last {DIAGNOSTICS_JOB_RUNS_LIMIT}) ===",
     ]
-    if not job_runs:
+    if job_runs is None:
+        out.append("(job runs could not be read from the database)")
+    elif not job_runs:
         out.append("(no job runs recorded)")
     else:
         for jr in job_runs:
@@ -447,4 +469,10 @@ def build_diagnostics_text(
         out.append("(no log lines captured yet)")
     else:
         out.extend(log_lines)
+    scheduler_lines = (
+        [] if launch_mode == "start" else read_scheduler_logs(real_config, max_lines=lines)
+    )
+    if scheduler_lines:
+        out.extend(["", f"=== Recent Scheduler Logs (last {len(scheduler_lines)}) ==="])
+        out.extend(scheduler_lines)
     return "\n".join(out) + "\n"

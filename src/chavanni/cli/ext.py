@@ -28,8 +28,10 @@ def _load_json_arg(raw: str) -> dict[str, Any]:
     path = Path(raw)
     if path.is_file():
         data = json.loads(path.read_text(encoding="utf-8"))
-    else:
+    elif raw.lstrip().startswith("{"):
         data = json.loads(raw)
+    else:
+        raise ValueError(f"There is no file {path}. Give a JSON file or a JSON object like '{{...}}'.")
     if not isinstance(data, dict):
         raise ValueError("JSON override must be an object.")
     return data
@@ -108,7 +110,8 @@ def run_ext_test(
         )
         validated = validate_plugin_output(exec_res.output, manifest=manifest)
     except (WasmSandboxError, PluginContractError) as exc:
-        return _fail(str(exc), json_output=json_output)
+        printed = exc.stderr_excerpt if isinstance(exc, WasmSandboxError) else exec_res.stderr_excerpt
+        return _fail(str(exc), json_output=json_output, stderr=printed)
 
     perms = build_permissions_summary(manifest, source="unverified")
     report = {
@@ -124,6 +127,7 @@ def run_ext_test(
         "stdout_bytes": exec_res.stdout_bytes,
         "permissions_summary": perms,
         "output": validated,
+        "stderr": exec_res.stderr_excerpt,
     }
 
     if json_output:
@@ -155,12 +159,20 @@ def run_ext_test(
             print(f"        ▪ {b['label']}: {b['current_pct']}%{target}{delta}")
     for alert in validated["alerts"]:
         print(f"  Alert [{alert['severity']}]: {alert['title']}")
+    for proposal in validated["proposals"]:
+        print(f"  Proposal: {proposal['title']}")
+    for line in validated["logs"]:
+        print(f"  Log: {line}")
+    if exec_res.stderr_excerpt:
+        print(f"Printed on stderr:\n{exec_res.stderr_excerpt}")
     return 0
 
 
-def _fail(message: str, *, json_output: bool) -> int:
+def _fail(message: str, *, json_output: bool, stderr: str = "") -> int:
     if json_output:
-        print(json.dumps({"ok": False, "error": message}, indent=2))
+        print(json.dumps({"ok": False, "error": message, "stderr": stderr}, indent=2))
     else:
         print(f"FAIL  {message}", file=sys.stderr)
+        if stderr:
+            print(f"Printed on stderr:\n{stderr}", file=sys.stderr)
     return 1

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
-import logging
 import re
 import sqlite3
 from datetime import UTC, date, datetime, timedelta
@@ -19,7 +19,7 @@ from fastapi import (
 
 from chavanni.core.account_labels import account_label as format_account_label
 from chavanni.core.analytics.data_health import backup_state_stamp, build_data_health
-from chavanni.core.analytics.overview import compute_overview
+from chavanni.core.analytics.overview import compute_overview, freshness_chips
 from chavanni.core.analytics.returns import (
     portfolio_totals,
     returns_left_out,
@@ -30,6 +30,7 @@ from chavanni.core.ingest.accounts import normalize_account_name
 from chavanni.core.ingest.instrument_kind import kind_for_isin
 from chavanni.core.ingest.models import IngestionError
 from chavanni.core.ledger import corporate_actions as corp_actions
+from chavanni.core.ledger.account_links import broker_link_fields
 from chavanni.core.ledger.cash import (
     FIXED_DEPOSIT_KIND,
     is_summary_deposit,
@@ -43,6 +44,7 @@ from chavanni.core.ledger.engine import (
     held_instrument_ids,
     indian_fy,
     load_ledger,
+    price_per_share_today,
 )
 from chavanni.core.ledger.fixed_deposits import (
     create_deposit,
@@ -71,6 +73,8 @@ from chavanni.core.ledger.isin_history import (
 )
 from chavanni.core.ledger.models import (
     ZERO,
+    Ledger,
+    LedgerEvent,
     effective_instrument_kind,
 )
 from chavanni.core.ledger.mutations import (
@@ -78,7 +82,6 @@ from chavanni.core.ledger.mutations import (
     ShortfallRequiredError,
     check_new_shortfalls,
     custom_valuation_price,
-    delete_events_info,
     edit_event,
     format_event_decimal,
     insert_manual_event,
@@ -117,7 +120,9 @@ from chavanni.core.ledger.save_keys import (
     with_save_meta,
 )
 from chavanni.core.log_redaction import redact_text
+from chavanni.core.pans import pan_id_for as _pan_id_for
 from chavanni.core.secrets import mask_pran
+from chavanni.core.settings import effective_staleness_days
 from chavanni.core.sgb import (
     clean_sgb_exchange_prices,
     tranche_for_isin,
@@ -131,12 +136,9 @@ from chavanni.web.auth import (
 )
 from chavanni.web.presenters import (
     _corporate_action_dtos,
-    _display_event_amount,
     _event_dto,
-    _event_quality,
     _holding_dto,
     _lot_figures,
-    _pan_id_for,
     _preview_dto,
     _quality_dto,
     _s,
@@ -144,10 +146,10 @@ from chavanni.web.presenters import (
     _sgb_details_dto,
     _sold_out_holding,
     _staleness_limits,
-    _statement_fields,
     _units_text,
     _unmatched_sale_dto,
     _validate_note_key,
+    freshness_chip_dtos,
     overview_response,
 )
 from chavanni.web.routes.common import (
@@ -158,9 +160,7 @@ from chavanni.web.routes.common import (
     table_stamp,
 )
 from chavanni.web.schemas import (
-    AccountDematChoiceDto,
     AccountDto,
-    AccountFolioLinkDto,
     BonusCreditPrefillDto,
     BulkDeleteEventsRequest,
     BulkDeleteEventsResponse,
@@ -182,6 +182,8 @@ from chavanni.web.schemas import (
     InstrumentSearchDto,
     LotDto,
     ManualEventRequest,
+    ManualPriceRequest,
+    ManualPriceResponse,
     MetaResponse,
     NoteActionRequest,
     OverviewResponse,
@@ -197,9 +199,6 @@ from chavanni.web.schemas import (
     UnmatchedSaleDto,
     _check_sqlite_id,
 )
-
-log = logging.getLogger(__name__)
-
 
 router = APIRouter()
 actions_router = APIRouter()
@@ -248,22 +247,25 @@ def _effective_kind_for_row(row: sqlite3.Row) -> str:
 
 
 def _find_instrument_by_ticker(
-    conn: sqlite3.Connection, ticker: str, kind: str
+    conn: sqlite3.Connection, ticker: str, kind: str, *, currency: str = "INR"
 ) -> sqlite3.Row | None:
     """Find an existing instrument by ticker, using effective kind for reclassified rows.
 
     Callers only use this when no ISIN was supplied (or the ISIN did not resolve): reusing a
     ticker match with a different ISIN would record the entry against the wrong holding.
     """
+    clean_ccy = str(currency or "INR").strip().upper() or "INR"
     direct = conn.execute(
-        "SELECT * FROM instruments WHERE ticker = ? AND kind = ? ORDER BY id LIMIT 1",
-        (ticker, kind),
+        "SELECT * FROM instruments WHERE ticker = ? AND kind = ? "
+        "AND upper(trim(coalesce(currency, 'INR'))) = ? ORDER BY id LIMIT 1",
+        (ticker, kind, clean_ccy),
     ).fetchone()
     if direct is not None:
         return direct
     candidates = conn.execute(
-        "SELECT * FROM instruments WHERE ticker = ? AND kind != 'benchmark' ORDER BY id",
-        (ticker,),
+        "SELECT * FROM instruments WHERE ticker = ? AND kind != 'benchmark' "
+        "AND upper(trim(coalesce(currency, 'INR'))) = ? ORDER BY id",
+        (ticker, clean_ccy),
     ).fetchall()
     return next((row for row in candidates if _effective_kind_for_row(row) == kind), None)
 
@@ -317,9 +319,14 @@ def get_meta(request: Request, conn: DbDep) -> MetaResponse:
             register_known_pran(r["external_id"])
     accounts = []
     for r in account_rows:
-        model = ledger.accounts.get(int(r["id"]))
-        link_info = links.info(int(r["id"])) if model is not None else None
+        account_id = int(r["id"])
+        model = ledger.accounts.get(account_id)
         broker = model is not None and account_role(model) == "broker"
+        link_fields = (
+            broker_link_fields(ledger, links, account_id)
+            if broker
+            else {"stored_link_outside_demat": False}
+        )
         accounts.append(
             AccountDto(
                 id=r["id"],
@@ -330,62 +337,7 @@ def get_meta(request: Request, conn: DbDep) -> MetaResponse:
                 ),
                 owner_pan=r["owner_pan"],
                 status=r["status"],
-                settles_into_account_id=link_info.demat_id if broker and link_info else None,
-                settles_into_label=(
-                    "A demat that isn't in Chavanni"
-                    if broker and link_info and link_info.source == "outside"
-                    else links.label(link_info.demat_id)
-                    if broker and link_info and link_info.demat_id is not None
-                    else None
-                ),
-                settles_into_source=link_info.source if broker and link_info else None,
-                demat_choices=[
-                    AccountDematChoiceDto(account_id=a_id, label=links.label(a_id))
-                    for a_id in (links.holder_demats(int(r["id"])) if broker else ())
-                ],
-                stored_link_account_id=(
-                    ledger.account_links.get(int(r["id"])) if broker else None
-                ),
-                stored_link_outside_demat=bool(
-                    broker
-                    and int(r["id"]) in ledger.account_links
-                    and ledger.account_links[int(r["id"])] is None
-                ),
-                proven_link_account_id=(
-                    links.proven_demat(int(r["id"])) if broker else None
-                ),
-                proven_link_label=(
-                    links.label(proven)
-                    if broker and (proven := links.proven_demat(int(r["id"]))) is not None
-                    else None
-                ),
-                folio_links=[
-                    AccountFolioLinkDto(
-                        instrument_id=iid,
-                        instrument_name=(
-                            ledger.instruments[iid].name
-                            if iid in ledger.instruments
-                            else str(iid)
-                        ),
-                        folio_choices=[
-                            AccountDematChoiceDto(account_id=fid, label=links.label(fid))
-                            for fid in folio_ids
-                        ],
-                        settles_into_folio_account_id=links.folio_of(int(r["id"]), iid),
-                        settles_into_folio_label=(
-                            links.label(active)
-                            if (active := links.folio_of(int(r["id"]), iid)) is not None
-                            else None
-                        ),
-                        stored_folio_account_id=links.stored_folio(int(r["id"]), iid),
-                        separate_units=links.folio_separate(int(r["id"]), iid),
-                        blocked=links.folio_choice_blocked(int(r["id"]), iid),
-                        blocked_reason=links.folio_choice_block_reason(int(r["id"]), iid),
-                    )
-                    for iid, folio_ids in (
-                        links.folio_pairs(int(r["id"])) if broker else ()
-                    )
-                ],
+                **link_fields,
             )
         )
     today = today_ist()
@@ -413,7 +365,7 @@ def get_meta(request: Request, conn: DbDep) -> MetaResponse:
     from chavanni.core.review_queue import queue_status
 
     pending_review_count, review_queue_version = queue_status(conn)
-    active_alert_count, alerts_version = alerts_status(conn)
+    active_alert_count, other_alert_count, alerts_version = alerts_status(conn)
     plugins_ver = plugins_version(conn)
     return MetaResponse(
         pans=pans,
@@ -427,6 +379,7 @@ def get_meta(request: Request, conn: DbDep) -> MetaResponse:
         pending_review_count=pending_review_count,
         review_queue_version=review_queue_version,
         active_alert_count=active_alert_count,
+        other_alert_count=other_alert_count,
         alerts_version=alerts_version,
         plugins_version=plugins_ver,
     )
@@ -453,9 +406,7 @@ def get_overview(
             bucket,
             period,
             today.isoformat(),
-            table_stamp(
-                conn, ("app_settings", "dismissed_notes", "job_runs", "plugin_state", "plugin_cards")
-            ),
+            table_stamp(conn, ("app_settings", "dismissed_notes", "job_runs")),
             tuple(sorted(cfg.staleness_days.items())),
         )
 
@@ -475,14 +426,23 @@ def get_overview(
         ),
         key_check=key_fn,
     )
-    resp = overview_response(data, ledger)
+    resp = overview_response(data, ledger, replay=ledger_cache.replay(ledger))
     if pan is None and bucket == "all":
-        from chavanni.core.extensions.plugins import load_overview_plugin_cards
+        from chavanni.core.extensions.plugins import (
+            load_overview_plugin_cards,
+            outdated_plugin_ids,
+            plugins_version,
+        )
         from chavanni.web.schemas import OverviewPluginCardDto
 
+        ledger_version = ledger_cache.version()
+        outdated = outdated_plugin_ids(conn, ledger_version)
+        resp.plugins_refresh_token = (
+            f"{ledger_version}:{plugins_version(conn)}" if outdated else None
+        )
         resp.plugin_cards = [
             OverviewPluginCardDto.model_validate(item)
-            for item in load_overview_plugin_cards(conn)
+            for item in load_overview_plugin_cards(conn, outdated=outdated)
         ]
     return resp
 
@@ -524,10 +484,8 @@ def get_data_health(
         )
 
     key = key_fn()
-    payload = ledger_cache.derived(
-        ledger,
-        key,
-        lambda: build_data_health(
+    def build() -> dict[str, object]:
+        health = build_data_health(
             ledger,
             conn,
             cfg,
@@ -538,7 +496,20 @@ def get_data_health(
             today=today,
             replay=ledger_cache.replay(ledger),
             include_token_warnings=True,
-        ),
+        )
+        # Added here and not in the shared payload: a connected app limited to one person must not
+        # learn when the rest of the family last imported.
+        health["freshness_chips"] = freshness_chip_dtos(
+            freshness_chips(
+                ledger, conn, today=today, staleness=effective_staleness_days(conn, cfg)
+            )
+        )
+        return health
+
+    payload = ledger_cache.derived(
+        ledger,
+        key,
+        build,
         key_check=key_fn,
     )
     return DataHealthResponse(**payload)
@@ -572,7 +543,7 @@ def get_holdings(
     ledger_cache = get_ledger_cache(request)
     require_full_session(request, conn, cfg)
     pan = _scope_pan(conn, pan_id)
-    ledger = ledger_cache.get()
+    ledger, native_ledger = ledger_cache.get_with_native()
     staleness = _staleness_limits(conn, cfg)
 
     def key_check():
@@ -581,8 +552,19 @@ def get_holdings(
     key = ("holdings", pan, bucket, tuple(sorted(staleness.items())))
 
     def build() -> list[HoldingDto]:
+        from chavanni.core.ledger.engine import foreign_holding_breakdowns
+
         rep = ledger_cache.replay(ledger)
         rows = _scope_holdings(ledger_cache, ledger, pan, bucket)
+        native_rep = ledger_cache.replay(native_ledger) if native_ledger is not None else None
+        foreign_map = foreign_holding_breakdowns(
+            ledger,
+            native_ledger,
+            rows,
+            native_replay=native_rep,
+            pan=pan or None,
+            bucket=bucket,
+        )
         rec_rows = compute_reconcile(ledger, pan=pan or None, bucket=bucket)
         left_out = returns_left_out(ledger, rep, pan=pan or None, bucket=bucket) if rows else None
         breakdowns = (
@@ -603,6 +585,7 @@ def get_holdings(
                 staleness_days=staleness,
                 left_out=left_out,
                 event_breakdown_map=breakdowns,
+                foreign_breakdown=foreign_map.get(h.instrument_id),
             )
             for h in rows
         ]
@@ -666,17 +649,15 @@ def get_holdings_summary(
         has_events = has_scope_events(ledger, pan=pan or None, bucket=bucket)
         is_empty = not rows and not has_events and not mismatches
         parts = reasons_except(hq.values(), {UNITS_MISMATCH}) + mismatches
-        pid = _pan_id_for(ledger, pan)
         return HoldingsSummaryResponse(
+            ledger_event_count=len(_events_in_scope(ledger, pan, bucket)),
             invested_quality=_quality_dto(
                 figure_quality(
                     "invested",
                     hq.values(),
                     figure_known=tot.invested is not None,
                     empty=is_empty,
-                    pan_id=pid,
                 ),
-                pan_id=pid,
             ),
             market_value_quality=_quality_dto(
                 figure_quality(
@@ -684,9 +665,7 @@ def get_holdings_summary(
                     parts,
                     figure_known=tot.net_worth is not None,
                     empty=is_empty,
-                    pan_id=pid,
                 ),
-                pan_id=pid,
             ),
             gain_quality=_quality_dto(
                 figure_quality(
@@ -694,9 +673,7 @@ def get_holdings_summary(
                     parts,
                     figure_known=tot.gain is not None,
                     empty=is_empty,
-                    pan_id=pid,
                 ),
-                pan_id=pid,
             ),
         )
 
@@ -742,7 +719,7 @@ def get_holding_detail(
     ledger_cache = get_ledger_cache(request)
     require_full_session(request, conn, cfg)
     pan = _scope_pan(conn, pan_id)
-    ledger = ledger_cache.get()
+    ledger, native_ledger = ledger_cache.get_with_native()
     if instrument_id not in ledger.instruments:
         raise HTTPException(status_code=404, detail="Instrument not found.")
     staleness = _staleness_limits(conn, cfg)
@@ -860,34 +837,32 @@ def get_holding_detail(
             acc = ledger.accounts[ev.account_id]
             if pan and acc.owner_pan != pan:
                 continue
-            evs_out.append(
-                RecentEventDto(
-                    id=ev.id,
-                    trade_date=ev.trade_date.isoformat(),
-                    event_type=ev.event_type,
-                    instrument_id=instrument_id,
-                    instrument_name=h.name,
-                    account_label=format_account_label(acc.institution, acc.external_id, acc.kind),
-                    owner_pan=acc.owner_pan,
-                    quantity=format_event_decimal(ev.quantity, 4),
-                    price=format_event_decimal(ev.price, 2),
-                    amount=format_event_decimal(_display_event_amount(ev), 2),
-                    fees=format_event_decimal(ev.fees, 2),
-                    source_kind=ev.source_kind,
-                    **_event_quality(ledger, ev),
-                    **_statement_fields(ev),
+            evs_out.append(_event_dto(ledger, ev, replay=rep))
+
+        px_hist: list[PricePointDto] = []
+        for p in ledger.prices_by_inst.get(instrument_id, [])[-120:]:
+            # Per share as shares are today, so a split or bonus doesn't look like a crash.
+            px_val = price_per_share_today(ledger, p)
+            if px_val is None:
+                continue
+            p_ccy = (p.currency or "INR").strip().upper() or "INR"
+            if p_ccy != "INR":
+                fx = (
+                    ledger.fx_store.lookup(p_ccy, p.as_of)
+                    if ledger.fx_store is not None
+                    else None
+                )
+                if fx is None:
+                    continue
+                px_val *= fx.rate
+            px_hist.append(
+                PricePointDto(
+                    as_of=p.as_of.isoformat(),
+                    price=_s(px_val) or "0.00",
+                    source=p.source,
+                    sgb_price_estimated=p.sgb_price_estimated,
                 )
             )
-
-        px_hist = [
-            PricePointDto(
-                as_of=p.as_of.isoformat(),
-                price=_s(p.price) or "0.00",
-                source=p.source,
-                sgb_price_estimated=p.sgb_price_estimated,
-            )
-            for p in ledger.prices_by_inst.get(instrument_id, [])[-120:]
-        ]
         cas = _corporate_action_dtos(
             conn,
             ledger,
@@ -897,7 +872,8 @@ def get_holding_detail(
             effects=rep.corporate_action_effects,
         )
         pending: list[PendingBonusDto] = []
-        whole = corp_actions.is_whole_unit_kind(ledger.instruments[instrument_id].effective_kind)
+        inst_obj = ledger.instruments[instrument_id]
+        whole = corp_actions.is_whole_unit_kind(inst_obj.effective_kind, inst_obj.currency)
         for due in rep.pending_bonus_credits:
             acc = ledger.accounts.get(due.account_id)
             if due.instrument_id != instrument_id or acc is None:
@@ -939,9 +915,15 @@ def get_holding_detail(
                 )
             )
         fmv18_source = ledger.nav_2018_source.get(instrument_id) if fmv18 is not None else None
-        bonus_notes = statement_bonus_difference_notes(
-            ledger, rep, pan=pan or None
-        )
+        # Only this holding's own bonuses: without an action the notes cover every share.
+        bonus_notes = [
+            note
+            for ca in ledger.corporate_actions.get(instrument_id, ())
+            if ca.action_kind == "BONUS"
+            for note in statement_bonus_difference_notes(
+                ledger, rep, action_id=ca.id, pan=pan or None
+            )
+        ]
         reconcile_ca_hint = next(
             (
                 r.corporate_action_hint
@@ -951,6 +933,31 @@ def get_holding_detail(
             None,
         )
 
+        from chavanni.core.tax.foreign import foreign_company_share_status
+        from chavanni.core.tax.fund_class import (
+            indian_listed_answer,
+            instrument_listing_status,
+        )
+
+        inst_obj = ledger.instruments.get(instrument_id)
+        foreign_bd = None
+        if (
+            inst_obj is not None
+            and (inst_obj.currency or "INR").strip().upper() != "INR"
+            and h.units > ZERO
+            and native_ledger is not None
+        ):
+            from chavanni.core.ledger.engine import foreign_holding_breakdowns
+
+            native_rep = ledger_cache.replay(native_ledger)
+            foreign_bd = foreign_holding_breakdowns(
+                ledger,
+                native_ledger,
+                [h],
+                native_replay=native_rep,
+                pan=pan or None,
+                bucket="all",
+            ).get(instrument_id)
         return HoldingDetailResponse(
             holding=_holding_dto(
                 ledger,
@@ -959,7 +966,15 @@ def get_holding_detail(
                 reconcile_rows=rec_rows,
                 pan=pan or None,
                 staleness_days=staleness,
+                foreign_breakdown=foreign_bd,
             ),
+            listing_status=(
+                instrument_listing_status(inst_obj) if inst_obj is not None else "not_applicable"
+            ),
+            indian_listed=(
+                indian_listed_answer(inst_obj.metadata) if inst_obj is not None else None
+            ),
+            foreign_company_share=foreign_company_share_status(ledger, inst_obj),
             fixed_deposits=_fixed_deposit_details(ledger, rep, instrument_id, pan),
             lots=lots_out,
             events=evs_out,
@@ -1212,13 +1227,23 @@ def get_lots(
     return ledger_cache.derived(ledger, key, build, key_check=key_check)
 
 
+def _events_in_scope(ledger: Ledger, pan: str | None, bucket: str) -> list[LedgerEvent]:
+    """The rows of the Ledger events list, oldest first."""
+    return [
+        ev
+        for ev in ledger.listed_events
+        if (not pan or ledger.accounts[ev.account_id].owner_pan == pan)
+        and ledger.instruments[ev.instrument_id].matches_bucket(bucket)
+    ]
+
+
 @router.get("/api/events", response_model=list[RecentEventDto], tags=["portfolio"])
 def get_events(
     request: Request,
     conn: DbDep,
     pan_id: str | None = Query(default=None),
     bucket: str = Query(default="all"),
-    limit: int = Query(default=1000, ge=1, le=5000),
+    limit: int = Query(default=1000, ge=1, le=1_000_000),
 ) -> list[RecentEventDto]:
     cfg = get_config(request)
     ledger_cache = get_ledger_cache(request)
@@ -1228,33 +1253,11 @@ def get_events(
     key = ("events", pan, bucket, limit)
 
     def build() -> list[RecentEventDto]:
+        rep = ledger_cache.replay(ledger)
         out: list[RecentEventDto] = []
-        for ev in reversed(ledger.listed_events):
+        for ev in reversed(_events_in_scope(ledger, pan, bucket)):
             ev = ledger.settlement_remainders.get(ev.id, ev)
-            acc = ledger.accounts[ev.account_id]
-            inst = ledger.instruments[ev.instrument_id]
-            if pan and acc.owner_pan != pan:
-                continue
-            if not inst.matches_bucket(bucket):
-                continue
-            out.append(
-                RecentEventDto(
-                    id=ev.id,
-                    trade_date=ev.trade_date.isoformat(),
-                    event_type=ev.event_type,
-                    instrument_id=inst.id,
-                    instrument_name=inst.name,
-                    account_label=format_account_label(acc.institution, acc.external_id, acc.kind),
-                    owner_pan=acc.owner_pan,
-                    quantity=format_event_decimal(ev.quantity, 4),
-                    price=format_event_decimal(ev.price, 2),
-                    amount=format_event_decimal(_display_event_amount(ev), 2),
-                    fees=format_event_decimal(ev.fees, 2),
-                    source_kind=ev.source_kind,
-                    **_event_quality(ledger, ev),
-                    **_statement_fields(ev),
-                )
-            )
+            out.append(_event_dto(ledger, ev, replay=rep))
             if len(out) >= limit:
                 break
         return out
@@ -1282,7 +1285,24 @@ def patch_event(
         save_key = clean_save_key(body.save_key)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    save_fp = fingerprint_request_body(body) if save_key else None
+    empty_edit_fields = {
+        name
+        for name in (
+            "foreign_tax_withheld",
+            "dividend_tax_date",
+            "dividend_tax_country",
+            "vested_shares",
+            "withheld_shares",
+            "salary_tax_withheld",
+            "employer_tax_inr_per_share",
+            "rsu_vest_key",
+            "linked_vest_key",
+            "grant_number",
+            "vest_date",
+        )
+        if getattr(body, name) is None
+    }
+    save_fp = fingerprint_request_body(body, omit=empty_edit_fields) if save_key else None
     ledger = load_ledger(conn)
     if save_key:
         try:
@@ -1317,7 +1337,7 @@ def patch_event(
             except ValueError:
                 sent_amt = None
             shown_amt = statement_display_amount(
-                shown.statement_units, shown_units, shown.amount
+                shown.statement_units, shown_units, shown.raw_amount
             )
             if sent_amt is not None and sent_amt == shown_amt:
                 patch_amount = None
@@ -1356,6 +1376,17 @@ def patch_event(
             employer_amount=body.employer_amount,
             voluntary_amount=body.voluntary_amount,
             taxable_corpus=body.taxable_corpus,
+            foreign_tax_withheld=body.foreign_tax_withheld,
+            dividend_tax_date=body.dividend_tax_date,
+            dividend_tax_country=body.dividend_tax_country,
+            vested_shares=body.vested_shares,
+            withheld_shares=body.withheld_shares,
+            salary_tax_withheld=body.salary_tax_withheld,
+            employer_tax_inr_per_share=body.employer_tax_inr_per_share,
+            rsu_vest_key=body.rsu_vest_key,
+            linked_vest_key=body.linked_vest_key,
+            grant_number=body.grant_number,
+            vest_date=body.vest_date,
             confirm_shortfall=body.confirm_shortfall,
             save_key=save_key,
             save_fingerprint=save_fp,
@@ -1388,12 +1419,7 @@ def patch_event(
     if fresh is not None:
         return _event_dto(after, fresh)
     if ev is not None:
-        acc = after.accounts.get(ev.account_id)
-        updated["quality"] = quality_payload(
-            event_quality(after, ev, pan_id=_pan_id_for(after, acc.owner_pan if acc else None)),
-            pan_id=_pan_id_for(after, acc.owner_pan if acc else None),
-            instrument_id=ev.instrument_id,
-        )
+        updated["quality"] = quality_payload(event_quality(after, ev))
     return RecentEventDto(**updated)
 
 
@@ -1418,16 +1444,29 @@ def remove_single_event(
         (body.confirm_shortfall if body is not None else False) or confirm_shortfall
     )
     try:
-        cnt, change_ids = delete_events_info(conn, [event_id], confirm_shortfall=confirm)
+        from chavanni.core.ledger.mutations import delete_events_detailed
+
+        deleted_records, change_ids = delete_events_detailed(
+            conn, [event_id], confirm_shortfall=confirm
+        )
     except ShortfallRequiredError as exc:
         raise HTTPException(status_code=409, detail=exc.detail()) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    cnt = len(deleted_records)
     if cnt == 0:
         raise HTTPException(status_code=404, detail=f"Active event #{event_id} not found.")
-    message = (
-        f"Deleted the whole NPS scheme change ({cnt} rows)." if change_ids else None
-    )
+    rsu_expanded = cnt > 1 and any(r.get("rsu_vest_key") for r in deleted_records)
+    if change_ids:
+        message = f"Deleted the whole NPS scheme change ({cnt} rows)."
+    elif rsu_expanded:
+        extra = cnt - 1
+        message = (
+            f"Deleted the RSU vest and {extra} linked cover "
+            f"{'sale' if extra == 1 else 'sales'} ({cnt} rows)."
+        )
+    else:
+        message = None
     return BulkDeleteEventsResponse(reversed_events=cnt, message=message)
 
 
@@ -1440,7 +1479,9 @@ def bulk_remove_events(
     cfg = get_config(request)
     require_full_session(request, conn, cfg)
     try:
-        cnt, change_ids = delete_events_info(
+        from chavanni.core.ledger.mutations import delete_events_detailed
+
+        deleted_records, change_ids = delete_events_detailed(
             conn,
             body.event_ids,
             reason=body.reason,
@@ -1450,9 +1491,17 @@ def bulk_remove_events(
         raise HTTPException(status_code=409, detail=exc.detail()) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    message = (
-        f"Deleted the whole NPS scheme change(s) ({cnt} rows)." if change_ids else None
+    cnt = len(deleted_records)
+    req_set = {int(i) for i in body.event_ids if int(i) > 0}
+    rsu_expanded = any(
+        r.get("rsu_vest_key") and int(r["orig_id"]) not in req_set for r in deleted_records
     )
+    if change_ids:
+        message = f"Deleted the whole NPS scheme change(s) ({cnt} rows)."
+    elif rsu_expanded:
+        message = f"Deleted the selected RSU vest(s) and their linked cover sales ({cnt} rows)."
+    else:
+        message = None
     return BulkDeleteEventsResponse(reversed_events=cnt, message=message)
 
 
@@ -1508,13 +1557,52 @@ def add_manual_event(body: ManualEventRequest, request: Request, conn: DbDep) ->
         save_key = clean_save_key(body.save_key)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    # A legacy retry without FD fields keeps its original request fingerprint.
-    empty_fd_fields = {
+    # A legacy retry without the newer fields keeps its original request fingerprint.
+    empty_new_fields = {
         name
-        for name in ("fd_reference", "fd_rate_pct", "fd_maturity_date", "fd_instrument_id")
-        if not getattr(body, name)
+        for name in (
+            "fd_reference",
+            "fd_rate_pct",
+            "fd_maturity_date",
+            "fd_instrument_id",
+            "more_dates",
+            "existing_instrument_id",
+            "confirm_different_instrument",
+            "indian_listed",
+            "foreign_tax_withheld",
+            "dividend_tax_date",
+            "dividend_tax_country",
+            "rsu_vest_key",
+            "linked_vest_key",
+            "vested_shares",
+            "withheld_shares",
+            "salary_tax_withheld",
+            "employer_tax_inr_per_share",
+            "grant_number",
+            "vest_date",
+            "cover_sale_date",
+            "cover_sale_shares",
+            "cover_sale_price",
+            "cover_sale_amount",
+            "cover_sale_fees",
+        )
+        if not getattr(body, name) and getattr(body, name) is not False
     }
-    save_fp = fingerprint_request_body(body, omit=empty_fd_fields) if save_key else None
+    if body.confirm_different_instrument is False:
+        empty_new_fields.add("confirm_different_instrument")
+    if body.indian_listed is None:
+        empty_new_fields.add("indian_listed")
+    from chavanni.core.ingest.pipeline.common import check_or_release_isin_currency_conflict
+    from chavanni.core.ledger.models import (
+        normalize_currency,
+        validate_instrument_currency_rules,
+    )
+
+    if normalize_currency(body.currency) == "INR":
+        empty_new_fields.add("currency")
+    if body.event_type.strip().upper() == "RSU_VEST" and "quantity" not in body.model_fields_set:
+        empty_new_fields.add("quantity")
+    save_fp = fingerprint_request_body(body, omit=empty_new_fields) if save_key else None
     now = datetime.now(UTC).isoformat()
     pan = body.pan.strip().upper()
     if not _PAN_RE.match(pan):
@@ -1534,6 +1622,19 @@ def add_manual_event(body: ManualEventRequest, request: Request, conn: DbDep) ->
     raw_name = str(body.name or "").strip()
     raw_isin = clean_isin(body.isin) if body.isin else None
     raw_ticker = str(body.ticker or "").strip().upper() or None
+    try:
+        clean_currency = validate_instrument_currency_rules(
+            currency=body.currency,
+            kind=kind,
+            isin=raw_isin,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if clean_currency != "INR" and body.indian_listed is True:
+        raise HTTPException(
+            status_code=400,
+            detail="A share in a foreign currency cannot be marked as listed in India.",
+        )
     if kind != FIXED_DEPOSIT_KIND and (
         body.fd_reference or body.fd_rate_pct or body.fd_maturity_date or body.fd_instrument_id
     ):
@@ -1546,21 +1647,127 @@ def add_manual_event(body: ManualEventRequest, request: Request, conn: DbDep) ->
     existing_inst_row = None
     try:
         if kind not in ("nps", FIXED_DEPOSIT_KIND):
-            if raw_isin:
-                existing_inst_row = resolve_isin_row(conn, raw_isin)
+            if body.existing_instrument_id is not None:
+                existing_inst_row = conn.execute(
+                    "SELECT * FROM instruments WHERE id = ?",
+                    (int(body.existing_instrument_id),),
+                ).fetchone()
+                if existing_inst_row is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"Instrument {body.existing_instrument_id} not found.",
+                    )
+                ex_kind = str(existing_inst_row["kind"] or "")
+                eff_ex_kind = _effective_kind_for_row(existing_inst_row)
+                kind_compatible = (
+                    ex_kind != "benchmark"
+                    and (
+                        ex_kind == kind
+                        or eff_ex_kind == kind
+                        or (ex_kind in ("equity", "etf") and kind in ("equity", "etf"))
+                    )
+                )
+                if not kind_compatible:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Instrument #{body.existing_instrument_id} does not match kind '{kind}'.",
+                    )
+                ex_isin = str(existing_inst_row["isin"] or "").strip().upper()
+                ex_ticker = str(existing_inst_row["ticker"] or "").strip().upper()
+                if raw_isin and ex_isin and ex_isin != raw_isin:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Instrument #{body.existing_instrument_id} has a different ISIN.",
+                    )
+                if raw_ticker and ex_ticker and ex_ticker != raw_ticker and (not raw_isin or ex_isin != raw_isin):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Instrument #{body.existing_instrument_id} has a different ticker.",
+                    )
+                ex_ccy = normalize_currency(existing_inst_row["currency"])
+                if ex_ccy != clean_currency:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"Instrument #{body.existing_instrument_id} is in {ex_ccy}, "
+                            f"which does not match currency {clean_currency}."
+                        ),
+                    )
+            if existing_inst_row is None and raw_isin:
+                cand_isin_row = resolve_isin_row(conn, raw_isin)
+                if cand_isin_row is not None:
+                    if normalize_currency(cand_isin_row["currency"]) == clean_currency:
+                        existing_inst_row = cand_isin_row
+                    else:
+                        check_or_release_isin_currency_conflict(
+                            conn, raw_isin, clean_currency, release=False
+                        )
             if existing_inst_row is None and raw_ticker and not raw_isin:
-                existing_inst_row = _find_instrument_by_ticker(conn, raw_ticker, kind)
+                if kind in ("equity", "etf"):
+                    from chavanni.core.ledger.listing import indian_ticker_matches
+                    from chavanni.core.tax.fund_class import indian_listed_answer
+
+                    # Only reuse an existing ISIN-less instrument with the same ticker and currency;
+                    # never silently attach an ISIN-less entry to an Indian-ISIN catalogue row (#327).
+                    existing_unlisted = conn.execute(
+                        """
+                        SELECT * FROM instruments
+                        WHERE upper(trim(coalesce(ticker, ''))) = ?
+                          AND kind = ?
+                          AND coalesce(trim(isin), '') = ''
+                          AND upper(trim(coalesce(currency, 'INR'))) = ?
+                        ORDER BY id LIMIT 1
+                        """,
+                        (raw_ticker, kind, clean_currency),
+                    ).fetchone()
+                    if clean_currency == "INR":
+                        already_marked_not_indian = False
+                        if existing_unlisted is not None:
+                            try:
+                                ex_meta = json.loads(existing_unlisted["metadata"] or "{}")
+                            except (TypeError, ValueError):
+                                ex_meta = {}
+                            already_marked_not_indian = (
+                                indian_listed_answer(ex_meta if isinstance(ex_meta, dict) else {})
+                                is False
+                            )
+                        nse_matches = indian_ticker_matches(conn, raw_ticker, kind=kind)
+                        if (
+                            nse_matches
+                            and not body.confirm_different_instrument
+                            and not already_marked_not_indian
+                        ):
+                            first = nse_matches[0]
+                            raise HTTPException(
+                                status_code=409,
+                                detail={
+                                    "code": "ticker_matches_indian_share",
+                                    "message": (
+                                        f"Ticker {raw_ticker} matches {first['name']} ({first['isin']}) "
+                                        f"on {first['exchange']}. Choose that share or confirm this is "
+                                        "a different share."
+                                    ),
+                                    "matches": nse_matches,
+                                },
+                            )
+                    existing_inst_row = existing_unlisted
+                else:
+                    existing_inst_row = _find_instrument_by_ticker(
+                        conn, raw_ticker, kind, currency=clean_currency
+                    )
             if existing_inst_row is None and not raw_isin and not raw_ticker and raw_name:
                 existing_inst_row = conn.execute(
                     "SELECT * FROM instruments WHERE kind = ? AND lower(name) = lower(?) "
-                    "AND isin IS NULL AND ticker IS NULL ORDER BY id LIMIT 1",
-                    (kind, raw_name),
+                    "AND isin IS NULL AND ticker IS NULL "
+                    "AND upper(trim(coalesce(currency, 'INR'))) = ? ORDER BY id LIMIT 1",
+                    (kind, raw_name, clean_currency),
                 ).fetchone()
                 if existing_inst_row is None:
                     candidates = conn.execute(
                         "SELECT * FROM instruments WHERE kind != 'benchmark' "
-                        "AND lower(name) = lower(?) AND isin IS NULL AND ticker IS NULL ORDER BY id",
-                        (raw_name,),
+                        "AND lower(name) = lower(?) AND isin IS NULL AND ticker IS NULL "
+                        "AND upper(trim(coalesce(currency, 'INR'))) = ? ORDER BY id",
+                        (raw_name, clean_currency),
                     ).fetchall()
                     existing_inst_row = next(
                         (row for row in candidates if _effective_kind_for_row(row) == kind),
@@ -1588,6 +1795,17 @@ def add_manual_event(body: ManualEventRequest, request: Request, conn: DbDep) ->
         raise HTTPException(status_code=400, detail="Instrument name is required.")
     try:
         trade_d = parse_event_date(body.trade_date)
+        trade_dates = [trade_d, *(parse_event_date(day) for day in body.more_dates)]
+        if len(trade_dates) > 1:
+            if kind not in ("epf", "ppf", FIXED_DEPOSIT_KIND) or ev_type not in (
+                "CONTRIBUTION", "INTEREST"
+            ):
+                raise ValueError(
+                    "Only a contribution to, or interest on, an EPF, a PPF or a fixed deposit can "
+                    "be added on several dates at once."
+                )
+            if len(set(trade_dates)) != len(trade_dates):
+                raise ValueError("Each date can be in the list only once.")
         if kind == "nps" and ev_type in ("DIVIDEND", "DIVIDEND_REINVEST", "INTEREST"):
             raise ValueError(
                 f"{ev_type} is not supported for NPS; NPS tax isn't supported yet."
@@ -1609,7 +1827,7 @@ def add_manual_event(body: ManualEventRequest, request: Request, conn: DbDep) ->
             )
         if kind == "custom" and ev_type in ("CONTRIBUTION", "WITHDRAWAL"):
             validate_custom_event(
-                event_type=ev_type, instrument_kind=kind, quantity=ZERO, amount=ZERO
+                event_type=ev_type, instrument_kind=kind, quantity=ZERO
             )
         if (
             kind == "custom"
@@ -1628,7 +1846,65 @@ def add_manual_event(body: ManualEventRequest, request: Request, conn: DbDep) ->
                 "Enter the number of units for this custom asset. For a one-off asset such as a "
                 "plot, enter 1."
             )
-        qty_d = parse_event_decimal("quantity", body.quantity)
+        from chavanni.core.rsu import (
+            RSU_ALL_DETAIL_KEYS,
+            RSU_GRANT_NUMBER_KEY,
+            RSU_LINKED_VEST_KEY,
+            RSU_VEST_DATE_KEY,
+            RSU_VEST_KEY,
+            RSU_WITHHELD_SHARES_KEY,
+            active_linked_cover_sales,
+            active_vests_for_key,
+            new_manual_rsu_vest_key,
+            validate_rsu_detail,
+        )
+
+        has_cover_sale = any(
+            str(getattr(body, k) or "").strip()
+            for k in (
+                "cover_sale_date",
+                "cover_sale_shares",
+                "cover_sale_price",
+                "cover_sale_amount",
+                "cover_sale_fees",
+            )
+        )
+        if has_cover_sale and ev_type != "RSU_VEST":
+            raise ValueError("Cover sale fields are only supported when adding an RSU_VEST.")
+        if ev_type == "RSU_VEST" and kind != "equity":
+            raise ValueError("RSU vests are only supported for equity instruments.")
+
+        raw_vested_text = str(body.vested_shares or "").strip()
+        raw_withheld_text = str(body.withheld_shares or "").strip()
+        vested_in = parse_event_decimal("vested_shares", raw_vested_text) if raw_vested_text else None
+        withheld_in = (
+            parse_event_decimal("withheld_shares", raw_withheld_text) if raw_withheld_text else None
+        )
+        if has_cover_sale and withheld_in is not None and withheld_in > ZERO:
+            raise ValueError(
+                "Choose either shares withheld for tax or shares sold to cover tax, not both."
+            )
+        if (
+            ev_type == "RSU_VEST"
+            and vested_in is not None
+            and withheld_in is not None
+            and "quantity" not in body.model_fields_set
+        ):
+            qty_d = vested_in - withheld_in
+        elif (
+            ev_type == "RSU_VEST"
+            and vested_in is not None
+            and withheld_in is None
+            and "quantity" not in body.model_fields_set
+        ):
+            qty_d = vested_in
+        else:
+            qty_d = parse_event_decimal("quantity", body.quantity)
+        if has_cover_sale and vested_in is not None and abs(qty_d - vested_in) > Decimal("0.000001"):
+            raise ValueError(
+                "With a cover sale, shares received on the vest must equal vested_shares "
+                "(gross shares), without also withholding shares."
+            )
         costly_acq = ev_type in {
             "OPENING_LOT",
             "SWITCH_IN",
@@ -1654,7 +1930,7 @@ def add_manual_event(body: ManualEventRequest, request: Request, conn: DbDep) ->
         amount_missing_or_zero = amt_d == ZERO
         if kind == "custom":
             validate_custom_event(
-                event_type=ev_type, instrument_kind=kind, quantity=qty_d, amount=amt_d
+                event_type=ev_type, instrument_kind=kind, quantity=qty_d
             )
         if kind == "nps" and ev_type == "BUY":
             from chavanni.core.nps import parse_nps_nav
@@ -1670,12 +1946,76 @@ def add_manual_event(body: ManualEventRequest, request: Request, conn: DbDep) ->
             px_d = custom_valuation_price(amt_d, qty_d)
         else:
             px_d = parse_event_decimal("price", body.price)
+        # When an RSU vest sends shares and per-share FMV without an explicit amount string,
+        # derive the exact Decimal amount on the server so JS float drift never enters the ledger.
+        if (
+            ev_type == "RSU_VEST"
+            and body.amount is None
+            and qty_d > ZERO
+            and px_d > ZERO
+        ):
+            amt_d = (qty_d * px_d).quantize(Decimal("0.01"))
         fees_d = parse_event_decimal("fees", body.fees.strip() or "0")
         if kind == FIXED_DEPOSIT_KIND:
             validate_fixed_deposit_event(
                 ev_type, amount=amt_d, fees=fees_d, quantity=qty_d, price=px_d
             )
         validate_event_values(ev_type, qty_d, px_d, amt_d)
+        if ev_type == "RSU_VEST" and (vested_in is not None or withheld_in is not None) and px_d > ZERO and amt_d > ZERO:
+            # Structured RSU vest with gross/withheld fields must match net_shares * FMV tightly.
+            expected_net_amt = qty_d * px_d
+            if abs(expected_net_amt - amt_d) > Decimal("0.05") + qty_d * Decimal("0.0005"):
+                raise ValueError(
+                    "RSU vest amount must match shares received × market value per share."
+                )
+
+        cover_sale_spec: dict[str, object] | None = None
+        if has_cover_sale:
+            if not str(body.cover_sale_date or "").strip():
+                raise ValueError("Enter the cover sale date.")
+            cover_d = parse_event_date(str(body.cover_sale_date).strip())
+            if cover_d > today_ist():
+                raise ValueError("Cover sale date cannot be in the future.")
+            if cover_d < trade_d:
+                raise ValueError(
+                    f"Cover sale date ({cover_d.isoformat()}) cannot be before the vest date "
+                    f"({trade_d.isoformat()})."
+                )
+            if not str(body.cover_sale_shares or "").strip():
+                raise ValueError("Enter the number of shares sold to cover tax.")
+            cover_qty = parse_event_decimal("cover_sale_shares", str(body.cover_sale_shares))
+            if cover_qty <= ZERO:
+                raise ValueError("cover_sale_shares must be greater than zero.")
+            raw_cpx = str(body.cover_sale_price or "").strip()
+            raw_camt = str(body.cover_sale_amount or "").strip()
+            if not raw_cpx and not raw_camt:
+                raise ValueError("Enter the cover sale price per share or total proceeds.")
+            if raw_cpx and raw_camt:
+                cover_px = parse_event_decimal("cover_sale_price", raw_cpx)
+                cover_amt = parse_event_decimal("cover_sale_amount", raw_camt)
+            elif raw_cpx:
+                cover_px = parse_event_decimal("cover_sale_price", raw_cpx)
+                cover_amt = (cover_qty * cover_px).quantize(Decimal("0.01"))
+            else:
+                cover_amt = parse_event_decimal("cover_sale_amount", raw_camt)
+                cover_px = (cover_amt / cover_qty).quantize(Decimal("0.00000001"))
+            if cover_px <= ZERO or cover_amt <= ZERO:
+                raise ValueError(
+                    "Cover sale price and proceeds must be greater than zero."
+                )
+            cover_fees = parse_event_decimal(
+                "cover_sale_fees", str(body.cover_sale_fees or "0").strip() or "0"
+            )
+            if cover_fees < ZERO:
+                raise ValueError("cover_sale_fees cannot be negative.")
+            validate_event_values("SELL", cover_qty, cover_px, cover_amt)
+            cover_sale_spec = {
+                "trade_date": cover_d,
+                "quantity": cover_qty,
+                "price": cover_px,
+                "amount": cover_amt,
+                "fees": cover_fees,
+            }
         if kind == "nps":
             from chavanni.core.nps import (
                 normalize_scheme_name,
@@ -1739,6 +2079,36 @@ def add_manual_event(body: ManualEventRequest, request: Request, conn: DbDep) ->
             ):
                 # Entering 0 in the amount field says nothing was paid: a known zero cost.
                 epf_detail["cost_known"] = True
+        from chavanni.core.ledger.mutations import validate_foreign_dividend_fields
+
+        epf_detail.update(
+            validate_foreign_dividend_fields(
+                event_type=ev_type,
+                gross_amount=amt_d,
+                foreign_tax_withheld=body.foreign_tax_withheld,
+                dividend_tax_date=body.dividend_tax_date,
+                dividend_tax_country=body.dividend_tax_country,
+            )
+        )
+        rsu_payload = {
+            k: getattr(body, k)
+            for k in RSU_ALL_DETAIL_KEYS
+            if hasattr(body, k) and getattr(body, k) not in (None, "")
+        }
+        if ev_type == "RSU_VEST":
+            # Give every manual RSU vest a stable source key so a later cover sale can link to it.
+            rsu_payload.setdefault(RSU_VEST_KEY, new_manual_rsu_vest_key())
+        if rsu_payload:
+            epf_detail.update(
+                validate_rsu_detail(
+                    event_type=ev_type,
+                    quantity=qty_d,
+                    detail=rsu_payload,
+                    price=px_d,
+                    amount=amt_d,
+                    currency=clean_currency,
+                )
+            )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1751,6 +2121,7 @@ def add_manual_event(body: ManualEventRequest, request: Request, conn: DbDep) ->
                 detail_obj = json.loads(first["detail"] or "{}")
                 reply = dict(detail_obj.get("save_reply") or {})
                 reply["event_id"] = int(first["id"])
+                reply["event_ids"] = [int(row["id"]) for row in existing]
                 return reply
             if conn.execute("SELECT 1 FROM pans WHERE pan = ?", (pan,)).fetchone() is None:
                 is_first = conn.execute("SELECT count(*) FROM pans").fetchone()[0] == 0
@@ -1811,7 +2182,7 @@ def add_manual_event(body: ManualEventRequest, request: Request, conn: DbDep) ->
                     if inst is not None:
                         inst_id = int(inst["id"])
                         earliest = earliest_deposit_date(conn, acc_id, inst_id)
-                        first_day = min(earliest, trade_d) if earliest is not None else trade_d
+                        first_day = min([*trade_dates, *([earliest] if earliest else [])])
                         if body.fd_rate_pct or body.fd_maturity_date:
                             previous = deposit_terms(inst["metadata"])
                             merged = fixed_deposit_terms(
@@ -1822,7 +2193,7 @@ def add_manual_event(body: ManualEventRequest, request: Request, conn: DbDep) ->
                             validate_maturity_date(merged.get("maturity_date"), first_day)
                             set_deposit_terms(conn, inst, merged)
                     else:
-                        validate_maturity_date(terms.get("maturity_date"), trade_d)
+                        validate_maturity_date(terms.get("maturity_date"), min(trade_dates))
                         inst_id = create_deposit(conn, inst_name, terms)
                 else:
                     inst = None
@@ -1831,17 +2202,39 @@ def add_manual_event(body: ManualEventRequest, request: Request, conn: DbDep) ->
                             "SELECT id FROM instruments WHERE id = ?", (existing_inst_id,)
                         ).fetchone()
                     if inst is None and isin_value:
-                        inst = resolve_isin_row(conn, isin_value)
+                        cand_isin = resolve_isin_row(conn, isin_value)
+                        if cand_isin is not None:
+                            if normalize_currency(cand_isin["currency"]) == clean_currency:
+                                inst = cand_isin
+                            else:
+                                check_or_release_isin_currency_conflict(
+                                    conn, isin_value, clean_currency, release=True
+                                )
                     if inst is None and ticker_value and not isin_value:
-                        inst = _find_instrument_by_ticker(conn, ticker_value, kind)
+                        if kind in ("equity", "etf"):
+                            inst = conn.execute(
+                                """
+                                SELECT id FROM instruments
+                                WHERE upper(trim(coalesce(ticker, ''))) = ?
+                                  AND kind = ?
+                                  AND coalesce(trim(isin), '') = ''
+                                  AND upper(trim(coalesce(currency, 'INR'))) = ?
+                                ORDER BY id LIMIT 1
+                                """,
+                                (ticker_value, kind, clean_currency),
+                            ).fetchone()
+                        else:
+                            inst = _find_instrument_by_ticker(
+                                conn, ticker_value, kind, currency=clean_currency
+                            )
                     if inst is None and not isin_value and not ticker_value:
                         # For manual entries without an ISIN or ticker, reuse the same
-                        # unnamed-identifier instrument by kind and name so later contributions and
-                        # interest land on the same fund.
+                        # unnamed-identifier instrument by kind, name and currency.
                         inst = conn.execute(
                             "SELECT id FROM instruments WHERE kind = ? AND lower(name) = lower(?) "
-                            "AND isin IS NULL AND ticker IS NULL",
-                            (kind, inst_name),
+                            "AND isin IS NULL AND ticker IS NULL "
+                            "AND upper(trim(coalesce(currency, 'INR'))) = ?",
+                            (kind, inst_name, clean_currency),
                         ).fetchone()
                     if inst is None:
                         if isin_value:
@@ -1853,18 +2246,52 @@ def add_manual_event(body: ManualEventRequest, request: Request, conn: DbDep) ->
                                 raise ValueError(
                                     "ISIN has a wrong check digit. Check the ISIN and try again."
                                 )
+                            check_or_release_isin_currency_conflict(
+                                conn, isin_value, clean_currency, release=True
+                            )
+                        from chavanni.core.tax.fund_class import (
+                            INDIAN_LISTED_METADATA_KEY,
+                            is_indian_isin,
+                        )
+
+                        new_meta: dict[str, object] = {}
+                        if (
+                            clean_currency == "INR"
+                            and kind in ("equity", "etf")
+                            and body.indian_listed is not None
+                        ):
+                            new_meta[INDIAN_LISTED_METADATA_KEY] = bool(body.indian_listed)
+                        new_exchange = (
+                            "NSE"
+                            if (
+                                clean_currency == "INR"
+                                and (
+                                    kind == "sgb"
+                                    or (
+                                        kind in ("equity", "etf")
+                                        and (
+                                            is_indian_isin(isin_value)
+                                            or body.indian_listed is True
+                                        )
+                                    )
+                                )
+                            )
+                            else None
+                        )
                         inst_id = int(
                             conn.execute(
                                 """
-                                INSERT INTO instruments (kind, isin, ticker, exchange, name, currency)
-                                VALUES (?, ?, ?, ?, ?, 'INR')
+                                INSERT INTO instruments (kind, isin, ticker, exchange, name, currency, metadata)
+                                VALUES (?, ?, ?, ?, ?, ?, ?)
                                 """,
                                 (
                                     kind,
                                     isin_value,
                                     ticker_value,
-                                    "NSE" if kind in ("equity", "etf", "sgb") else None,
+                                    new_exchange,
                                     inst_name,
+                                    clean_currency,
+                                    json.dumps(new_meta, sort_keys=True),
                                 ),
                             ).lastrowid
                         )
@@ -1897,24 +2324,113 @@ def add_manual_event(body: ManualEventRequest, request: Request, conn: DbDep) ->
             if save_key:
                 epf_detail = with_save_meta(epf_detail, save_key, save_fp)
                 epf_detail["save_reply"] = save_reply
+            if ev_type == "SELL" and epf_detail.get(RSU_LINKED_VEST_KEY):
+                target_vests = active_vests_for_key(
+                    conn,
+                    instrument_id=inst_id,
+                    vest_key=str(epf_detail[RSU_LINKED_VEST_KEY]),
+                    owner_pan=pan,
+                )
+                for tv in target_vests:
+                    vest_d = date.fromisoformat(str(tv["trade_date"])[:10])
+                    if trade_d < vest_d:
+                        raise ValueError(
+                            f"Cover sale date ({trade_d.isoformat()}) cannot be before its "
+                            f"linked RSU vest on {vest_d.isoformat()}."
+                        )
+                    tv_det = json.loads(tv["detail"] or "{}") if tv["detail"] else {}
+                    if (
+                        isinstance(tv_det, dict)
+                        and tv_det.get(RSU_WITHHELD_SHARES_KEY) not in (None, "")
+                        and Decimal(str(tv_det[RSU_WITHHELD_SHARES_KEY])) > ZERO
+                    ):
+                        raise ValueError(
+                            "That RSU vest already uses shares withheld for tax and cannot also "
+                            "link a cover sale."
+                        )
+            if ev_type == "RSU_VEST" and epf_detail.get(RSU_VEST_KEY):
+                vkey_str = str(epf_detail[RSU_VEST_KEY])
+                existing_covers = active_linked_cover_sales(
+                    conn,
+                    instrument_id=inst_id,
+                    vest_key=vkey_str,
+                    owner_pan=pan,
+                )
+                if existing_covers:
+                    if (
+                        epf_detail.get(RSU_WITHHELD_SHARES_KEY) not in (None, "")
+                        and Decimal(str(epf_detail[RSU_WITHHELD_SHARES_KEY])) > ZERO
+                    ):
+                        raise ValueError(
+                            "Cannot combine withheld shares with linked cover sales on the same vest."
+                        )
+                    earliest_cover = min(
+                        date.fromisoformat(str(c["trade_date"])[:10]) for c in existing_covers
+                    )
+                    if trade_d > earliest_cover:
+                        raise ValueError(
+                            f"RSU vest date ({trade_d.isoformat()}) cannot be after its linked "
+                            f"cover sale on {earliest_cover.isoformat()}."
+                        )
+                existing_vests = active_vests_for_key(
+                    conn,
+                    instrument_id=inst_id,
+                    vest_key=vkey_str,
+                    owner_pan=pan,
+                )
+                for ev_row in existing_vests:
+                    if str(ev_row["trade_date"])[:10] != trade_d.isoformat():
+                        raise ValueError(
+                            f"Another RSU vest on {str(ev_row['trade_date'])[:10]} already uses "
+                            "this vest key. Give each vest date its own key."
+                        )
             before_unmatched: dict[tuple[int, int, date], Decimal] | None = (
                 None
                 if body.confirm_shortfall and kind != "nps"
                 else unmatched_units_by_key(conn, [inst_id])
             )
-            ev_id = insert_manual_event(
-                conn,
-                account_id=acc_id,
-                instrument_id=inst_id,
-                event_type=ev_type,
-                trade_date=trade_d,
-                quantity=qty_d,
-                price=px_d,
-                amount=amt_d,
-                fees=fees_d,
-                now=now,
-                detail=epf_detail,
-            )
+            event_ids = [
+                insert_manual_event(
+                    conn,
+                    account_id=acc_id,
+                    instrument_id=inst_id,
+                    event_type=ev_type,
+                    trade_date=day,
+                    quantity=qty_d,
+                    price=px_d,
+                    amount=amt_d,
+                    fees=fees_d,
+                    currency=clean_currency,
+                    now=now,
+                    detail=epf_detail,
+                )
+                for day in trade_dates
+            ]
+            if cover_sale_spec is not None:
+                cover_detail: dict[str, object] = {
+                    RSU_LINKED_VEST_KEY: str(epf_detail[RSU_VEST_KEY]),
+                    RSU_VEST_DATE_KEY: trade_d.isoformat(),
+                }
+                if epf_detail.get(RSU_GRANT_NUMBER_KEY):
+                    cover_detail[RSU_GRANT_NUMBER_KEY] = str(epf_detail[RSU_GRANT_NUMBER_KEY])
+                if save_key:
+                    cover_detail = with_save_meta(cover_detail, save_key, save_fp)
+                    cover_detail["save_reply"] = save_reply
+                cover_id = insert_manual_event(
+                    conn,
+                    account_id=acc_id,
+                    instrument_id=inst_id,
+                    event_type="SELL",
+                    trade_date=cover_sale_spec["trade_date"],
+                    quantity=cover_sale_spec["quantity"],
+                    price=cover_sale_spec["price"],
+                    amount=cover_sale_spec["amount"],
+                    fees=cover_sale_spec["fees"],
+                    currency=clean_currency,
+                    now=now,
+                    detail=cover_detail,
+                )
+                event_ids.append(cover_id)
             if before_unmatched is not None:
                 check_new_shortfalls(conn, [inst_id], before_unmatched)
     except ShortfallRequiredError as exc:
@@ -1931,11 +2447,11 @@ def add_manual_event(body: ManualEventRequest, request: Request, conn: DbDep) ->
             ) from exc
         if isinstance(exc, LookupError):
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        if isinstance(exc, ValueError):
+        if isinstance(exc, (ValueError, IngestionError)):
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         raise
     schedule_price_refresh_if_needed(cfg, conn)
-    return {"event_id": ev_id, **save_reply}
+    return {"event_id": event_ids[0], "event_ids": event_ids, **save_reply}
 
 
 @actions_router.get("/api/corporate-actions", response_model=list[CorporateActionDto], tags=["portfolio"])
@@ -1963,6 +2479,44 @@ def list_corporate_actions(
     )
 
 
+@contextlib.contextmanager
+def _corporate_action_errors():
+    try:
+        yield
+    except SaveKeyConflict as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except corp_actions.CorporateActionNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except corp_actions.CorporateActionConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except corp_actions.CorporateActionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _require_new_company_isin(row: sqlite3.Row, payload: dict) -> None:
+    if (
+        row["action_kind"] in ("MERGER", "DEMERGER")
+        and row["new_instrument_id"] is not None
+        and payload.get("new_instrument_id") is None
+        and not str(payload.get("new_isin") or "").strip()
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="The new company needs an ISIN. An edit can't clear it; delete this action "
+            "and add it again.",
+        )
+    if (
+        row["action_kind"] == "ISIN_CHANGE"
+        and not str(payload.get("new_isin") or "").strip()
+        and payload.get("new_instrument_id") is None
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="An ISIN change needs the new ISIN. An edit can't clear it; delete this "
+            "action and add it again.",
+        )
+
+
 @actions_router.post("/api/corporate-actions", response_model=CorporateActionSavedResponse, tags=["portfolio"])
 def add_corporate_action(
     body: CorporateActionRequest, request: Request, conn: DbDep
@@ -1977,7 +2531,7 @@ def add_corporate_action(
     draft = dataclasses.replace(
         _draft_from(body), save_key=save_key, save_fingerprint=save_fp
     )
-    try:
+    with _corporate_action_errors():
         with write_tx(conn):
             existing = find_action_row(conn, save_key, save_fp or "")
             if existing is not None:
@@ -1985,14 +2539,6 @@ def add_corporate_action(
                     raise HTTPException(status_code=409, detail=SAVE_GONE_MESSAGE)
                 return CorporateActionSavedResponse(id=int(existing["id"]), status="saved")
             new_id = corp_actions.create_action(conn, draft)
-    except SaveKeyConflict as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except corp_actions.CorporateActionNotFound as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except corp_actions.CorporateActionConflict as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except corp_actions.CorporateActionError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return CorporateActionSavedResponse(id=new_id, status="saved")
 
 
@@ -2024,27 +2570,7 @@ def update_corporate_action(
     if row is None or row["retired_at"] is not None:
         raise HTTPException(status_code=404, detail=f"Corporate action #{action_id} not found.")
     merged_body = body.model_dump()
-    if (
-        row["action_kind"] in ("MERGER", "DEMERGER")
-        and row["new_instrument_id"] is not None
-        and merged_body.get("new_instrument_id") is None
-        and not str(merged_body.get("new_isin") or "").strip()
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail="The new company needs an ISIN. An edit can't clear it; delete this action "
-            "and add it again.",
-        )
-    if (
-        row["action_kind"] == "ISIN_CHANGE"
-        and not str(merged_body.get("new_isin") or "").strip()
-        and merged_body.get("new_instrument_id") is None
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail="An ISIN change needs the new ISIN. An edit can't clear it; delete this "
-            "action and add it again.",
-        )
+    _require_new_company_isin(row, merged_body)
     _keep_unchanged_new_company(conn, row, merged_body)
     merged_body.pop("save_key", None)
     draft = dataclasses.replace(
@@ -2058,15 +2584,9 @@ def update_corporate_action(
         save_key=save_key,
         save_fingerprint=save_fp,
     )
-    try:
+    with _corporate_action_errors():
         with write_tx(conn):
             new_id = corp_actions.edit_action(conn, action_id, draft)
-    except corp_actions.CorporateActionNotFound as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except corp_actions.CorporateActionConflict as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except corp_actions.CorporateActionError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return CorporateActionSavedResponse(id=new_id, status="saved")
 
 
@@ -2080,12 +2600,8 @@ def remove_corporate_action(
 ) -> CorporateActionSavedResponse:
     cfg = get_config(request)
     require_full_session(request, conn, cfg)
-    try:
+    with _corporate_action_errors():
         corp_actions.delete_action(conn, action_id)
-    except corp_actions.CorporateActionNotFound as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except corp_actions.CorporateActionError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return CorporateActionSavedResponse(id=action_id, status="deleted")
 
 
@@ -2135,32 +2651,12 @@ def preview_corporate_action(
         payload = body.model_dump()
         if from_target:
             payload["instrument_id"] = old_source
-        if (
-            old["action_kind"] in ("MERGER", "DEMERGER")
-            and old["new_instrument_id"] is not None
-            and payload.get("new_instrument_id") is None
-            and not str(payload.get("new_isin") or "").strip()
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail="The new company needs an ISIN. An edit can't clear it; delete this "
-                "action and add it again.",
-            )
-        if (
-            old["action_kind"] == "ISIN_CHANGE"
-            and not str(payload.get("new_isin") or "").strip()
-            and payload.get("new_instrument_id") is None
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail="An ISIN change needs the new ISIN. An edit can't clear it; delete this "
-                "action and add it again.",
-            )
+        _require_new_company_isin(old, payload)
         _keep_unchanged_new_company(conn, old, payload)
         body = CorporateActionPreviewRequest(**payload)
     draft = _draft_from(body)
     as_of = ledger_cache.get().as_of
-    try:
+    with _corporate_action_errors():
         conn.execute("BEGIN IMMEDIATE")
         try:
             before_ledger = load_ledger(conn, as_of=as_of)
@@ -2179,12 +2675,6 @@ def preview_corporate_action(
             )
         finally:
             conn.execute("ROLLBACK")
-    except corp_actions.CorporateActionNotFound as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except corp_actions.CorporateActionConflict as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except corp_actions.CorporateActionError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return _preview_dto(result)
 
 
@@ -2205,7 +2695,7 @@ def preview_corporate_action_delete(
     require_full_session(request, conn, cfg)
     pan = _scope_pan(conn, pan_id)
     as_of = ledger_cache.get().as_of
-    try:
+    with _corporate_action_errors():
         conn.execute("BEGIN IMMEDIATE")
         try:
             before_ledger = load_ledger(conn, as_of=as_of)
@@ -2221,10 +2711,6 @@ def preview_corporate_action_delete(
             )
         finally:
             conn.execute("ROLLBACK")
-    except corp_actions.CorporateActionNotFound as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except corp_actions.CorporateActionError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return _preview_dto(result)
 
 
@@ -2272,6 +2758,29 @@ def search_instruments(
     def _search_price(r: sqlite3.Row, effective_kind: str) -> str | None:
         if r["latest_price"] is None:
             return None
+        from chavanni.core.tax.fund_class import (
+            INDIAN_EQUITY_PRICE_SOURCES,
+            LISTING_STATUS_NOT_INDIAN,
+        )
+        from chavanni.core.tax.fund_class import listing_status as compute_listing_status
+
+        try:
+            meta = json.loads(r["metadata"] or "{}")
+        except (TypeError, ValueError):
+            meta = {}
+        if (
+            compute_listing_status(
+                kind=r["kind"],
+                isin=r["isin"],
+                metadata=meta if isinstance(meta, dict) else {},
+                effective_kind=effective_kind,
+                amfi_code=r["amfi_code"],
+                currency=r["currency"],
+            )
+            == LISTING_STATUS_NOT_INDIAN
+            and str(r["price_source"] or "") in INDIAN_EQUITY_PRICE_SOURCES
+        ):
+            return None
         price = Decimal(r["latest_price"])
         if effective_kind == "sgb":
             # The same clean price the holding shows, without the accrued coupon (#22).
@@ -2295,7 +2804,10 @@ def search_instruments(
         }
     )
     alias_sql = ""
-    params: list[object] = [like, like, like, like]
+    # Every word must be in the name, in any order: "kotak bank" is Kotak Mahindra Bank.
+    words = [f"%{word}%" for word in q.split()] or ["%%"]
+    name_sql = " AND ".join("i.name LIKE ?" for _ in words)
+    params: list[object] = [*words, like, like, like]
     if alias_ids:
         alias_sql = " OR i.id IN (" + ",".join("?" for _ in alias_ids) + ")"
         params.extend(alias_ids)
@@ -2313,13 +2825,28 @@ def search_instruments(
             params.append(kind_filter)
     query_sql = f"""
         SELECT i.id, i.kind, i.isin, i.amfi_code, i.ticker, i.exchange, i.name, i.plan_type,
-               i.category, i.sub_category, i.metadata,
+               i.category, i.sub_category, i.currency, i.metadata,
                p.price AS latest_price, p.as_of AS price_as_of, p.source AS price_source
         FROM instruments i
         LEFT JOIN prices p ON p.rowid = (
             SELECT q.rowid FROM prices q
             WHERE q.instrument_id = i.id
-            ORDER BY q.as_of DESC LIMIT 1
+              AND (
+                  upper(trim(coalesce(i.currency, 'INR'))) = 'INR'
+                  OR upper(trim(coalesce(q.currency, 'INR'))) = upper(trim(coalesce(i.currency, 'INR')))
+              )
+            ORDER BY q.as_of DESC,
+                     CASE q.source
+                         WHEN 'manual' THEN 4
+                         WHEN 'amfi_nav' THEN 3
+                         WHEN 'nse_bhavcopy' THEN 3
+                         WHEN 'bse_bhavcopy' THEN 3
+                         WHEN 'protean_nps_nav' THEN 3
+                         WHEN 'mfapi_nifty50_tri' THEN 2
+                         ELSE 1
+                     END DESC,
+                     q.source DESC
+            LIMIT 1
         )
         WHERE i.kind != 'benchmark'
           AND NOT EXISTS (
@@ -2327,7 +2854,7 @@ def search_instruments(
               WHERE l.old_instrument_id = i.id AND l.undone_at IS NULL
           )
           AND (
-              ? = '%%' OR i.name LIKE ? OR i.isin LIKE ? OR i.ticker LIKE ? OR i.amfi_code LIKE ?
+              ? = '%%' OR ({name_sql}) OR i.isin LIKE ? OR i.ticker LIKE ? OR i.amfi_code LIKE ?
               {alias_sql}
           )
           {kind_sql}
@@ -2358,6 +2885,7 @@ def search_instruments(
                     exchange=r["exchange"],
                     name=r["name"],
                     plan_type=r["plan_type"],
+                    currency=str(r["currency"] or "INR").strip().upper() or "INR",
                     latest_price=_search_price(r, row_kind),
                 )
             )
@@ -2367,3 +2895,52 @@ def search_instruments(
             break
         offset += chunk_size
     return results
+
+
+@router.put(
+    "/api/instruments/{instrument_id}/price",
+    response_model=ManualPriceResponse,
+    tags=["portfolio"],
+)
+def put_manual_instrument_price(
+    instrument_id: SqliteId,
+    body: ManualPriceRequest,
+    request: Request,
+    conn: DbDep,
+) -> ManualPriceResponse:
+    """Save a hand-entered closing price for a holding in its own currency (#332)."""
+    from chavanni.core.ledger.mutations import set_manual_price
+
+    cfg = get_config(request)
+    require_full_session(request, conn, cfg)
+    try:
+        saved = set_manual_price(conn, int(instrument_id), body.as_of, body.price)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return ManualPriceResponse(**saved)
+
+
+@router.delete(
+    "/api/instruments/{instrument_id}/price",
+    tags=["portfolio"],
+)
+def remove_manual_instrument_price(
+    instrument_id: SqliteId,
+    as_of: str,
+    request: Request,
+    conn: DbDep,
+) -> dict[str, bool]:
+    """Delete a hand-entered closing price for a holding on `as_of` (#332)."""
+    from chavanni.core.ledger.mutations import delete_manual_price
+
+    cfg = get_config(request)
+    require_full_session(request, conn, cfg)
+    try:
+        deleted = delete_manual_price(conn, int(instrument_id), as_of)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"deleted": deleted}

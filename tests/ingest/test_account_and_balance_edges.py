@@ -315,7 +315,8 @@ def test_two_stated_balances_one_day_last_wins_and_note_says_which(
         h = next(x for x in client.get("/api/holdings").json() if x["instrument_id"] == inst)
         assert D(h["market_value"]) == D("190")
         note = h["quality_note"] or ""
-        assert "2025-03-31" in note and "250" in note and "200" in note
+        # Written with the rupee sign, so privacy mode can hide them.
+        assert "2025-03-31" in note and "₹250" in note and "₹200" in note
         assert "counts" in note and "ignored" in note
         events = client.get("/api/events?limit=100").json()
         vals = [e for e in events if e["event_type"] == "VALUATION"]
@@ -529,6 +530,9 @@ def test_nps_charge_and_known_contribution_then_change_has_one_cause(tmp_path: P
     assert "drew on a contribution whose cost or purchase date is unknown" not in (
         item.get("detail") or ""
     )
+    if item["code"] == "unmatched_disposal":
+        # Its own instruction stands alone.
+        assert item["explanation"] == "No matching purchase is on record."
 
 
 # --------------------------------------------------------------------------------------

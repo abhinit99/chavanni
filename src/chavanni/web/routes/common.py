@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import sqlite3
 from collections.abc import Iterable, Iterator, Sequence
@@ -128,7 +129,7 @@ def get_data_context(request: Request) -> Iterator[DataContext]:
 DataContextDep = Annotated[DataContext, Depends(get_data_context)]
 
 
-def get_db(request: Request, ctx: DataContextDep):
+def get_db(ctx: DataContextDep):
     conn = connect_rw(ctx.config.db_path)
     try:
         yield conn
@@ -167,9 +168,6 @@ def get_real_config(request: Request) -> Config:
     return request.app.state.config
 
 
-ConfigDep = Annotated[Config, Depends(get_config)]
-
-
 def get_ledger_cache(request: Request) -> LedgerCache:
     ctx = getattr(request.state, "data_context", None)
     if ctx is not None:
@@ -178,14 +176,27 @@ def get_ledger_cache(request: Request) -> LedgerCache:
     return controller.current_cache()
 
 
-LedgerCacheDep = Annotated[LedgerCache, Depends(get_ledger_cache)]
+def track_coordinator_job(coordinator: Any) -> contextlib.AbstractContextManager[None]:
+    """Track a background job on `coordinator` when present, or yield immediately."""
+    return coordinator.track_job() if coordinator is not None else contextlib.nullcontext()
+
+
+def track_job(request: Request) -> contextlib.AbstractContextManager[None]:
+    """Track a foreground job against the app's restore coordinator when present."""
+    return track_coordinator_job(getattr(request.app.state, "restore_coordinator", None))
+
+
+def track_import(request: Request) -> contextlib.AbstractContextManager[None]:
+    """Track an import commit against the app's restore coordinator when present."""
+    coordinator = getattr(request.app.state, "restore_coordinator", None)
+    return coordinator.track_import() if coordinator is not None else contextlib.nullcontext()
 
 
 def schedule_price_refresh_if_needed(cfg: Config, conn: sqlite3.Connection) -> None:
     # Sample mode never downloads prices or makes any network request.
     if cfg.sample_mode or read_active_mode(cfg) == "sample":
         return
-    if import_prices.instruments_needing_prices(conn):
+    if import_prices.instruments_needing_prices(conn) or import_prices.needs_fx_sync(conn):
         import_prices.schedule_price_refresh(cfg)
 
 

@@ -50,7 +50,6 @@ from chavanni.web.app import create_app
 from chavanni.web.auth import create_session, session_cookie_name
 
 PAN = "QQQQQ1111Q"
-OTHER_PAN = "WWWWW1234W"
 FY = "2026-27"
 MONEY = Decimal("0.01")
 
@@ -161,22 +160,6 @@ def add_event(
 
 def _gain_by_id(conn: Any, pan: str = PAN, fy: str = "2025-26"):
     return realized_gains(load_ledger(conn, as_of=date(2026, 3, 31)), fy, pan)
-
-
-def _spec(row):
-    return (
-        row.buy_event_id,
-        row.sell_event_id,
-        row.account_label,
-        row.units,
-        row.buy_amount,
-        row.buy_fees,
-        row.buy_stt,
-        row.sale_amount,
-        row.sale_fees,
-        row.sale_stt,
-        row.gain,
-    )
 
 
 # --------------------------------------------------------------------------------------
@@ -614,12 +597,13 @@ def _assert_return_scenario(
             ],
             (Decimal("22.1"), True),
             (Decimal("22.1"), True),
-            (Decimal("20.0"), True),
+            # (100,000 + 120,000) / (100,000 + 100,000)
+            (Decimal("10.0"), True),
             _flat_twr_points(
                 _A_FLOW_DATES,
                 Decimal("100000.00"),
                 switch_date="2024-10-01",
-                after=Decimal("20.0"),
+                after=Decimal("10.0"),
             ),
         ),
         (
@@ -630,12 +614,13 @@ def _assert_return_scenario(
             ],
             (Decimal("-18.1"), True),
             (Decimal("-18.1"), True),
-            (Decimal("-20.0"), True),
+            # (100,000 + 80,000) / (100,000 + 100,000)
+            (Decimal("-10.0"), True),
             _flat_twr_points(
                 _A_FLOW_DATES,
                 Decimal("100000.00"),
                 switch_date="2024-10-01",
-                after=Decimal("-20.0"),
+                after=Decimal("-10.0"),
             ),
         ),
     ],
@@ -689,12 +674,13 @@ def test_intraday_return_scenarios_match_main_first_year(
             ],
             (Decimal("10.5"), True),
             (Decimal("10.5"), True),
-            (Decimal("9.5"), True),
+            # (100,000 + 70,000) / (100,000 + 50,000), over two years
+            (Decimal("6.4"), True),
             _flat_twr_points(
                 _B_FLOW_DATES,
                 Decimal("100000.00"),
                 switch_date="2025-01-01",
-                after=Decimal("20.0"),
+                after=Decimal("13.3"),
             ),
         ),
         (
@@ -705,12 +691,13 @@ def test_intraday_return_scenarios_match_main_first_year(
             ],
             (Decimal("-9.5"), True),
             (Decimal("-9.5"), True),
-            (Decimal("-10.5"), True),
+            # (100,000 + 50,000) / (100,000 + 70,000), over two years
+            (Decimal("-6.1"), True),
             _flat_twr_points(
                 _B_FLOW_DATES,
                 Decimal("100000.00"),
                 switch_date="2025-01-01",
-                after=Decimal("-20.0"),
+                after=Decimal("-11.8"),
             ),
         ),
         (
@@ -1572,7 +1559,6 @@ def _model_replay(ledger: Ledger, as_of: date | None = None):
                     stt = Decimal(str(ev.detail.get("stt", "0")))
                 if qty <= ZERO:
                     continue
-                total_qty = qty
                 sale_rem = amount
                 fee_rem = fees
                 stt_rem = stt
@@ -1584,19 +1570,22 @@ def _model_replay(ledger: Ledger, as_of: date | None = None):
                         acq_fee = lot.remaining_fees
                         lots.pop(0)
                     else:
-                        frac = take / lot.remaining_units
-                        cost = lot.remaining_cost * frac
-                        acq_fee = lot.remaining_fees * frac
+                        from chavanni.core.ledger.engine import _allocate_cost_and_fees
+
+                        cost, acq_fee = _allocate_cost_and_fees(
+                            lot.remaining_cost, lot.remaining_fees, take, lot.remaining_units
+                        )
                         lot.remaining_units -= take
                         lot.remaining_cost -= cost
                         lot.remaining_fees -= acq_fee
                     if take == qty:
                         slice_sale, slice_fee, slice_stt = sale_rem, fee_rem, stt_rem
                     else:
-                        frac = take / total_qty
-                        slice_sale = amount * frac
-                        slice_fee = fees * frac
-                        slice_stt = stt * frac
+                        from chavanni.core.ledger.engine import _allocate_paisa
+
+                        slice_sale = _allocate_paisa(sale_rem, take, qty)
+                        slice_fee = _allocate_paisa(fee_rem, take, qty)
+                        slice_stt = _allocate_paisa(stt_rem, take, qty)
                         sale_rem -= slice_sale
                         fee_rem -= slice_fee
                         stt_rem -= slice_stt

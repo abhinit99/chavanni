@@ -4,7 +4,15 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, BeforeValidator, Field, StrictBool
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    StrictBool,
+    field_validator,
+    model_validator,
+)
 
 from chavanni.core.settings import MCP_TOKEN_MAX_DAYS
 
@@ -136,8 +144,35 @@ class AuthStatusResponse(BaseModel):
     has_legacy_passkeys: bool = False
 
 
+class UpdateDto(BaseModel):
+    version: str
+    kind: Literal["docker", "source", "mac", "deb", "tar"] = Field(
+        description="How this copy was installed, which decides how it is updated."
+    )
+    download_url: str | None = Field(
+        default=None, description="The file to install; null where commands do the update."
+    )
+    commands: list[str]
+    release_url: str
+    guide_url: str
+
+
+class UpdateStatusResponse(BaseModel):
+    current_version: str
+    checking: bool = Field(
+        default=False, description="True while a check runs in the background; ask again soon."
+    )
+    update: UpdateDto | None = Field(
+        default=None, description="The newer version, or null when there is none or it isn't known."
+    )
+
+
 class RecoveryLoginRequest(BaseModel):
     recovery_key: str
+
+
+class SignInLinkRequest(BaseModel):
+    code: str
 
 
 class RegisterOptionsRequest(BaseModel):
@@ -277,6 +312,10 @@ class MetaResponse(BaseModel):
         default=0,
         description="Number of active alerts in Inbox -> Alerts.",
     )
+    other_alert_count: int = Field(
+        default=0,
+        description="Active alerts that aren't about an item waiting in To review.",
+    )
     alerts_version: str = Field(
         default="",
         description="Content version of Inbox alerts, deliveries, and webhook config.",
@@ -289,6 +328,10 @@ class MetaResponse(BaseModel):
 
 class DataModeResponse(BaseModel):
     data_mode: str = Field(description="real or sample")
+    page_build: str | None = Field(
+        default=None,
+        description="Name of the web app's current page files; an open tab with another one is old.",
+    )
     sample_database_path: str | None = Field(
         default=None, description="Where the disposable sample database lives, when active."
     )
@@ -303,6 +346,10 @@ class DataModeResponse(BaseModel):
     active_alert_count: int = Field(
         default=0,
         description="Number of active alerts in Inbox -> Alerts.",
+    )
+    other_alert_count: int = Field(
+        default=0,
+        description="Active alerts that aren't about an item waiting in To review.",
     )
     alerts_version: str = Field(
         default="",
@@ -339,6 +386,31 @@ class TaxRuleDto(BaseModel):
     sentence: str
     assumptions: list[str] = Field(default_factory=list)
     unsupported: bool = False
+
+
+class InstrumentListingRequest(BaseModel):
+    indian_listed: StrictBool | None = Field(
+        default=None,
+        description="True if listed on an Indian exchange, False if not, null to clear the answer.",
+    )
+
+
+class InstrumentListingBatchItem(BaseModel):
+    instrument_id: SqliteId
+    indian_listed: StrictBool | None = None
+
+
+class InstrumentListingBatchRequest(BaseModel):
+    answers: list[InstrumentListingBatchItem] = Field(min_length=1, max_length=200)
+
+
+class InstrumentListingResponse(BaseModel):
+    instrument_id: int
+    name: str
+    isin: str | None = None
+    ticker: str | None = None
+    indian_listed: bool | None = None
+    listing_status: str
 
 
 class TaxLabelsResponse(BaseModel):
@@ -432,6 +504,12 @@ class AllocationRowDto(BaseModel):
             "cost_unknown_count and are left out of invested, gain and day change."
         ),
     )
+    rate_missing_count: int = Field(
+        default=0,
+        description=(
+            "Those of unpriced_count left without a value because an exchange rate is missing."
+        ),
+    )
     quality: QualityDto
 
 
@@ -454,12 +532,67 @@ class RecentEventDto(BaseModel):
     instrument_kind: str | None = Field(
         default=None, description="Instrument kind, so edit forms know when to show EPF amounts."
     )
+    account_id: int | None = Field(
+        default=None, description="The account the row is in, so a copy of it lands in the same one."
+    )
     account_label: str
     owner_pan: str | None
     quantity: str
     price: str
     amount: str
     fees: str
+    currency: str = Field(
+        default="INR",
+        description="Stored native currency of the transaction row.",
+    )
+    foreign_tax_withheld: str | None = Field(
+        default=None,
+        description="Foreign tax withheld on a DIVIDEND in the row's currency, when recorded.",
+    )
+    dividend_tax_date: str | None = Field(
+        default=None,
+        description="Date foreign tax was withheld or paid on a DIVIDEND (YYYY-MM-DD), when recorded.",
+    )
+    dividend_tax_country: str | None = Field(
+        default=None,
+        description="Country that withheld tax on a DIVIDEND (e.g. 'US'), when recorded.",
+    )
+    rsu_vest_key: str | None = Field(
+        default=None,
+        description="Stable source key identifying an RSU_VEST lot, when recorded.",
+    )
+    linked_vest_key: str | None = Field(
+        default=None,
+        description="Stable rsu_vest_key targeted by a sell-to-cover SELL, when recorded.",
+    )
+    vested_shares: str | None = Field(
+        default=None,
+        description="Gross shares vested before tax withholding, when recorded on an RSU_VEST.",
+    )
+    withheld_shares: str | None = Field(
+        default=None,
+        description="Shares withheld for tax and never issued on an RSU_VEST, when recorded.",
+    )
+    salary_tax_withheld: str | None = Field(
+        default=None,
+        description="Salary tax withheld on an RSU_VEST in the row's currency, when recorded.",
+    )
+    employer_tax_inr_per_share: str | None = Field(
+        default=None,
+        description="Full market value per share, in rupees, that the employer used for salary tax on an RSU_VEST or a foreign BUY, when recorded.",
+    )
+    grant_number: str | None = Field(
+        default=None,
+        description="Employer grant identifier on an RSU_VEST or linked SELL, when recorded.",
+    )
+    vest_date: str | None = Field(
+        default=None,
+        description="Vest date (YYYY-MM-DD) on an RSU_VEST or linked SELL, when recorded.",
+    )
+    vest_period: str | None = Field(
+        default=None,
+        description="Vest period label on an RSU_VEST, when recorded.",
+    )
     employee_amount: str | None = Field(
         default=None, description="Employee share of an EPF contribution, when recorded."
     )
@@ -548,6 +681,11 @@ class ReturnsLeftOutDto(BaseModel):
     twr: bool = Field(description="Whether TWR leaves those instruments out too.")
 
 
+class SplitDateShareDto(BaseModel):
+    instrument_id: int
+    name: str
+
+
 class PluginCardBadgeDto(BaseModel):
     label: str
     tone: Literal["neutral", "info", "positive", "warning", "danger"]
@@ -600,6 +738,7 @@ class OverviewPluginCardDto(BaseModel):
     card_key: str
     run_date: str
     generated_at: str
+    outdated: bool = Field(default=False, description="The ledger changed after this card was made.")
     stale_refresh: bool = False
     stale_error: str | None = None
     card: PluginCardContentDto
@@ -631,6 +770,10 @@ class PluginDto(BaseModel):
     outputs: list[str]
     settings_schema: list[PluginSettingSpecDto]
     settings_values: dict[str, str | int | bool]
+    settings_reset: list[str] = Field(
+        default_factory=list,
+        description="Labels of saved settings that this version refuses; they have their defaults.",
+    )
     last_run_at: str | None = None
     last_run_status: str | None = None
     last_run_duration_ms: int | None = None
@@ -783,6 +926,13 @@ class OverviewResponse(BaseModel):
             "valued for equity market-cap mix yet."
         ),
     )
+    market_cap_rate_missing_count: int = Field(
+        default=0,
+        description=(
+            "Those of market_cap_unpriced_count left without a value because an exchange rate "
+            "is missing."
+        ),
+    )
     sector_mix: list[BreakdownSliceDto] = Field(default_factory=list)
     top_holdings: list[OverviewHoldingDto] = Field(default_factory=list)
     top_gainers: list[OverviewHoldingDto] = Field(default_factory=list)
@@ -812,21 +962,35 @@ class OverviewResponse(BaseModel):
     unpriced_count: int = Field(
         default=0,
         description=(
-            "Holdings with no current price, whatever their cost (they are not also counted in "
+            "Holdings with no current value, whatever their cost (they are not also counted in "
             "cost_unknown_count). Invested and gain leave them out; net worth has no value for them."
+        ),
+    )
+    rate_missing_count: int = Field(
+        default=0,
+        description=(
+            "Those of unpriced_count left without a value because an exchange rate is missing."
         ),
     )
     xirr_excluded_count: int = Field(
         default=0,
         description=(
             "Instruments XIRR leaves out in this scope: those with an unknown cost or purchase date, "
-            "a sale with no known price, a transfer out with no value, a holding with no price, or a sale "
-            "with no matching earlier purchase. The reasons are in `returns_left_out`."
+            "a sale with no known price, a transfer out with no value, a holding with no price, a split "
+            "that isn't recorded, or a sale with no matching earlier purchase. The reasons are in "
+            "`returns_left_out`."
         ),
     )
     twr_excluded_count: int = Field(
         default=0,
-        description="Instruments TWR leaves out: those with a sale or transfer out that has no known price or value, a holding with no price, or a sale with no matching earlier purchase.",
+        description="Instruments TWR leaves out: those with a sale or transfer out that has no known price or value, a holding with no price, a sale with no matching earlier purchase, or no usable value in the period because a split isn't recorded or its recorded date needs checking.",
+    )
+    twr_split_date_shares: list[SplitDateShareDto] = Field(
+        default_factory=list,
+        description=(
+            "Shares this period's TWR leaves out because a split is recorded on a different day "
+            "from the one the price source lists, so no price is usable when money moved."
+        ),
     )
     returns_left_out: list[ReturnsLeftOutDto] = Field(
         default_factory=list, description="Why instruments are left out of XIRR and TWR, with counts."
@@ -854,6 +1018,13 @@ class OverviewResponse(BaseModel):
     plugin_cards: list[OverviewPluginCardDto] = Field(
         default_factory=list,
         description="Cached Overview cards emitted by enabled, unpaused sandboxed WASM plugins (household scope only).",
+    )
+    plugins_refresh_token: str | None = Field(
+        default=None,
+        description=(
+            "Set when a plugin that is on last ran on older data. Post to "
+            "`/api/extensions/plugins/refresh` once per value to run those plugins again."
+        ),
     )
 
 
@@ -927,6 +1098,10 @@ class HoldingDto(BaseModel):
     name: str
     kind: str
     bucket: str
+    currency: str = Field(
+        default="INR",
+        description="Native currency of the instrument (for example 'INR' or 'USD').",
+    )
     fd_reference_masked: str | None = None
     amc: str | None
     category: str | None
@@ -940,19 +1115,75 @@ class HoldingDto(BaseModel):
     cost_basis: str | None = Field(description="None when any open lot's cost is unknown.")
     latest_price: str | None
     price_date: str | None
+    fx_rate: str | None = Field(
+        default=None,
+        description="Exchange rate (INR per 1 unit of native currency) used to convert this foreign holding's value to rupees.",
+    )
+    fx_rate_date: str | None = Field(
+        default=None,
+        description="Date of the exchange rate used to convert a foreign holding's value to rupees.",
+    )
     price_source: str | None
+    takes_manual_price: bool = Field(
+        description="True when a closing price can be typed in for this kind of holding."
+    )
+    fx_missing_date: str | None = Field(
+        default=None,
+        description="Date with no exchange rate, when that leaves a foreign holding without a value.",
+    )
     market_value: str | None = Field(
-        description="Market value when a price is available; None for a holding with no price."
+        description="Market value in INR when a price is available; None for a holding with no price."
     )
     day_change: str | None = Field(
         description=(
-            "Day change from the feed previous close, or for funds from the previous stored NAV "
-            "on a different date at most 5 calendar days earlier; None when unavailable."
+            "Day change in INR from the feed previous close (for foreign holdings, each session's "
+            "close is converted at that session's own FX rate), or for funds from the previous "
+            "stored NAV on a different date at most 5 calendar days earlier; None when unavailable."
         )
     )
     day_change_pct: str | None
     unrealized_gain: str | None
     unrealized_gain_pct: str | None
+    native_avg_cost: str | None = Field(
+        default=None,
+        description="Average cost per unit in the instrument's native currency (foreign holdings only).",
+    )
+    native_cost_basis: str | None = Field(
+        default=None,
+        description="Total cost basis in the instrument's native currency (foreign holdings only).",
+    )
+    native_latest_price: str | None = Field(
+        default=None,
+        description="Latest closing price in the instrument's native currency (foreign holdings only).",
+    )
+    native_market_value: str | None = Field(
+        default=None,
+        description="Market value in the instrument's native currency (foreign holdings only).",
+    )
+    native_day_change: str | None = Field(
+        default=None,
+        description="Day change in the instrument's native currency (foreign holdings only).",
+    )
+    native_day_change_pct: str | None = Field(
+        default=None,
+        description="Day change percentage in the instrument's native currency (foreign holdings only).",
+    )
+    native_unrealized_gain: str | None = Field(
+        default=None,
+        description="Unrealized gain in the instrument's native currency (foreign holdings only).",
+    )
+    native_unrealized_gain_pct: str | None = Field(
+        default=None,
+        description="Unrealized gain percentage in the instrument's native currency (foreign holdings only).",
+    )
+    share_gain_inr: str | None = Field(
+        default=None,
+        description="Part of INR unrealized gain from the share's own price movement at the current FX rate.",
+    )
+    fx_gain_inr: str | None = Field(
+        default=None,
+        description="Part of INR unrealized gain from currency movement (`unrealized_gain - share_gain_inr`).",
+    )
     xirr_pct: str | None
     xirr_annualised: bool
     xirr_left_out_reasons: list[str] = Field(
@@ -1020,6 +1251,9 @@ class HoldingsSummaryResponse(BaseModel):
     invested_quality: QualityDto
     market_value_quality: QualityDto
     gain_quality: QualityDto
+    ledger_event_count: int = Field(
+        description="All ledger events in this scope; `/api/events` gives the newest `limit`."
+    )
 
 
 class LotDto(BaseModel):
@@ -1063,6 +1297,11 @@ class LotDto(BaseModel):
         default=None,
         description="Set when the term rests on a reading marked not verified (a split lot, an SGB), or "
         "says why a split lot's term is unknown.",
+    )
+    term_unknown_reason: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Why a foreign lot has no term, and what to answer, where that is known.",
     )
     market_value: str | None
     unrealized_gain: str | None
@@ -1258,6 +1497,19 @@ class HoldingDetailResponse(BaseModel):
             "The 31-Jan-2018 value is then used only for sales before it."
         ),
     )
+    listing_status: str = Field(
+        default="not_applicable",
+        description="listed_in_india | not_listed_in_india | listing_unknown | not_applicable",
+    )
+    indian_listed: bool | None = Field(
+        default=None,
+        description="User's saved answer to 'Is this listed in India?' (null if unanswered).",
+    )
+    foreign_company_share: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="For a foreign share: company_share | fund | unknown. Only company shares are worked out for tax.",
+    )
     reconcile_corporate_action_hint: str | None = Field(
         default=None,
         description=(
@@ -1380,6 +1632,12 @@ class DataHealthSummaryDto(BaseModel):
     priced_holdings_count: int
     complete_holdings_count: int
     unpriced_count: int = Field(description="Holdings with no price; not counted in the percentage.")
+    rate_missing_count: int = Field(
+        default=0,
+        description=(
+            "Those of unpriced_count left without a value because an exchange rate is missing."
+        ),
+    )
     priced_value: str | None = Field(description="Market value of all priced holdings, or null when none have a price.")
     complete_value: str | None = Field(description="Market value of priced holdings without any quality reason.")
     complete_pct: str | None = Field(
@@ -1460,6 +1718,7 @@ class SecondBackupFolderDto(BaseModel):
     last_attempt_at: str | None = None
     last_attempt_status: str | None = None
     same_device: bool | None = None
+    other_installation: bool = False
     encrypted: bool = Field(default=False, description="New copies are encrypted with a passphrase.")
     encryption_error: str | None = Field(
         default=None, description="Why no encrypted copy can be made until the passphrase is entered."
@@ -1500,7 +1759,232 @@ class DataHealthResponse(BaseModel):
     items: list[DataHealthItemDto] = Field(default_factory=list)
     sources: list[DataHealthSourceDto] = Field(default_factory=list)
     feeds: list[DataHealthFeedDto] = Field(default_factory=list)
+    freshness_chips: list[FreshnessChipDto] = Field(
+        default_factory=list,
+        description="Age of each kind of statement and price feed for the whole family, as on Summary.",
+    )
     backup: DataHealthBackupDto
+
+
+class ExchangeRateUsedDto(BaseModel):
+    """Rupees per unit of the foreign currency, or a null rate when none is known."""
+
+    rate: str | None
+    published_on: str | None = Field(description="Date the rate was published.")
+    needed_for: str = Field(description="Month-end the rate stands for.")
+
+
+class ForeignGainDto(BaseModel):
+    """A foreign share's sale in its own currency, and its gain by the other common method."""
+
+    currency: str
+    cost_basis: str = Field(
+        description="market_rate | employer_value | month_end_fallback (needs the employer's value)"
+    )
+    native_cost: str | None = Field(description="Null when the cost is a rupee figure.")
+    native_purchase_fees: str | None = Field(description="Purchase fees, part of native_cost if set.")
+    native_sale: str
+    native_sale_fees: str
+    purchase_rate: ExchangeRateUsedDto | None
+    sale_rate: ExchangeRateUsedDto
+    other_gain: str | None = Field(
+        description="Foreign-currency gain at the sale's rate, in rupees. Never in any total."
+    )
+    other_term: str | None
+    other_note: str | None = Field(description="Why other_gain is null.")
+    needs_employer_value: bool
+    warning: str | None = None
+    lot_event: RecentEventDto | None = Field(
+        default=None,
+        description="The vest or ESPP purchase, to enter the employer's value with PATCH /api/events/{id}.",
+    )
+
+
+class ForeignTaxDto(BaseModel):
+    """Sent for one person with foreign shares or income in the year."""
+
+    residency: str = Field(description="Resident and ordinarily resident in this year: yes | no | unknown")
+    disclaimer: str
+
+
+class AssetFigureDto(BaseModel):
+    """One Schedule FA figure. `amount` is null unless `state` is known; it is never a guess."""
+
+    state: Literal["known", "missing", "not_due"] = Field(
+        description="not_due: it needs 31 December's price or rate, and the year isn't over."
+    )
+    amount: str | None = Field(description="Rupees.")
+    native: str | None = Field(description="The same in the foreign currency, when known.")
+    on: str | None = Field(description="The day the value and its exchange rate are for.")
+    price_date: str | None = Field(description="The day of the closing price used.")
+    rate: str | None
+    rate_date: str | None = Field(description="The day SBI published the rate used.")
+
+
+class AssetPaymentDto(BaseModel):
+    """One dividend's or sale's part for a lot, at that day's own rate, to compare."""
+
+    event_id: int
+    date: str
+    native: str
+    own_day_amount: str | None
+    own_day_rate: str | None
+    own_day_rate_date: str | None
+
+
+class ForeignAssetRowDto(BaseModel):
+    row_id: str
+    instrument_id: int
+    instrument_name: str
+    ticker: str | None
+    isin: str | None
+    isin_country: str | None = Field(
+        description="First two letters of the ISIN. Not always the company's country."
+    )
+    kind: Literal["company_share", "fund", "unknown"]
+    currency: str
+    acquired: str | None
+    acquired_as: str
+    units_first: str = Field(description="Units on 1 January, or on the first day held in the year.")
+    units_end: str | None = Field(description="Units on 31 December, or today if that is sooner.")
+    first: AssetFigureDto
+    highest: AssetFigureDto
+    closing: AssetFigureDto
+    dividends: AssetFigureDto
+    proceeds: AssetFigureDto
+    dividend_payments: list[AssetPaymentDto]
+    sale_payments: list[AssetPaymentDto]
+    notes: list[str]
+
+
+class UntiedAmountDto(BaseModel):
+    """Dividends or proceeds of a share that belong to none of its lots. In the totals."""
+
+    instrument_id: int
+    instrument_name: str
+    column: Literal["dividends", "proceeds"]
+    figure: AssetFigureDto
+    payments: list[AssetPaymentDto]
+    reason: str
+
+
+class MissingAssetFactDto(BaseModel):
+    kind: str
+    instrument_id: int
+    instrument_name: str
+    columns: list[str]
+    dates: list[str]
+    what_to_do: str
+
+
+class ForeignAssetsDto(BaseModel):
+    """Schedule FA table A3 by calendar year. No rows unless residency is yes."""
+
+    start: str
+    end: str
+    residency: Literal["yes", "no", "unknown"]
+    year_over: bool
+    year_confirmed: bool = Field(
+        description="False when no return form read names this calendar year for this tax year."
+    )
+    rows: list[ForeignAssetRowDto]
+    untied: list[UntiedAmountDto]
+    closing_total: AssetFigureDto | None = Field(description="Null unless residency is yes.")
+    dividends_total: AssetFigureDto | None = Field(description="Null unless residency is yes.")
+    proceeds_total: AssetFigureDto | None = Field(description="Null unless residency is yes.")
+    missing: list[MissingAssetFactDto]
+    can_fetch_prices: bool
+    disclaimer: str
+    notes: list[str]
+
+
+class ForeignTaxRowDto(BaseModel):
+    country: str | None = Field(description="Null when no country was recorded.")
+    income_type: str
+    currency: str
+    tax_status: Literal["taxed", "none", "not_recorded"]
+    dividends: int
+    native_income: str | None = Field(
+        description="Null while another payment of the same share needs correcting."
+    )
+    income: str | None
+    native_tax: str | None
+    tax: str | None
+
+
+class ForeignTaxWorksheetDto(BaseModel):
+    """Foreign dividends and their foreign tax by country, for one tax year."""
+
+    form: str
+    rows: list[ForeignTaxRowDto]
+    tax_total: str | None
+    accountant: Literal["needed", "not_reached", "unknown"] | None = Field(
+        description="Form 44 needs an accountant from ₹1 lakh of foreign tax. Null for Form 67."
+    )
+    accountant_note: str | None = Field(description="What `accountant` means, in words.")
+    left_out: list[str]
+    disclaimer: str
+    notes: list[str]
+
+
+class ForeignWorksheetsResponse(BaseModel):
+    fy: str
+    assets: ForeignAssetsDto | None = Field(
+        description="Null when the person had nothing foreign in the calendar year."
+    )
+    tax: ForeignTaxWorksheetDto | None = Field(
+        description="Null with no foreign holding or income in the tax year, or residency not yes."
+    )
+
+
+class MissingPricesRequest(BaseModel):
+    pan_id: str
+    fy: str
+
+
+class MissingPricesResponse(BaseModel):
+    asked: int = Field(description="Shares Yahoo Finance was asked about.")
+    prices_saved: int
+    message: str | None = Field(description="Why some or all prices could not be fetched.")
+
+
+class OtherMethodDto(BaseModel):
+    """Foreign share gains by the other common method. Not in the totals or the estimated tax."""
+
+    short_gain: str | None
+    long_gain: str | None
+    employee_sales: int = Field(description="Employee share sales, counted at the same rupee cost.")
+    missing_sales: int = Field(description="Sales with no figure by this method; the totals are then null.")
+    note: str = Field(description="What the totals cover and what is missing; empty when they cover all.")
+
+
+class ForeignDividendDto(BaseModel):
+    gross_rate: ExchangeRateUsedDto | None
+    foreign_tax: str | None = Field(description="Foreign tax in rupees. Not a tax credit.")
+    foreign_tax_rate: ExchangeRateUsedDto | None
+
+
+class TaxResidencyRequest(BaseModel):
+    pan_id: str
+    fy: str
+    resident_ordinarily: StrictBool | None = Field(description="Null clears the answer.")
+
+
+class TaxResidencyResponse(BaseModel):
+    pan_id: str
+    fy: str
+    resident_ordinarily: bool | None
+
+
+class CompanyShareAnswer(BaseModel):
+    instrument_id: SqliteId
+    company_share: StrictBool | None = Field(
+        description="True for a company share, False for an ETF or fund, null to clear the answer."
+    )
+
+
+class CompanyShareRequest(BaseModel):
+    answers: list[CompanyShareAnswer] = Field(min_length=1, max_length=200)
 
 
 class RealizedGainRowDto(BaseModel):
@@ -1597,12 +2081,15 @@ class RealizedGainRowDto(BaseModel):
         default=None, description="Not verified line for bonus-stripping treatment (#62)."
     )
     quality: QualityDto
+    foreign: ForeignGainDto | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class IncompleteGainRowDto(BaseModel):
     """A sale left out of every total because its cost, date, price or earlier purchase is unknown."""
 
-    sell_event_id: int
+    sell_event_id: int = Field(
+        description="Negative for a sale that a broker report shows but the ledger doesn't have."
+    )
     lot_id: int | None = Field(
         default=None, description="None for a sale with no matching purchase on record."
     )
@@ -1620,7 +2107,7 @@ class IncompleteGainRowDto(BaseModel):
     acq_date: str | None
     sell_date: str
     holding_days: int | None
-    units: str
+    units: str | None
     actual_cost: str | None
     sale_consideration: str | None = Field(
         description="None when a depository statement shows a market sale but no price."
@@ -1630,7 +2117,17 @@ class IncompleteGainRowDto(BaseModel):
         exclude_if=lambda value: value is None,
         description="Gain when both cost and sale amount are known (a custom asset sale left out for tax).",
     )
-    transfer_expenses: str
+    figures_note: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Which exchange rate is behind the rupee figures, when they aren't tax figures.",
+    )
+    transfer_expenses: str | None = Field(
+        description=(
+            "None when the sale isn't recorded, has fees and no exchange rate to convert them, "
+            "or is an NPS one with no fee recorded."
+        )
+    )
     stt: str
     term: str | None
     section: str | None
@@ -1641,8 +2138,10 @@ class IncompleteGainRowDto(BaseModel):
     status: str = Field(
         description=(
             "needs_sale_price | needs_cost | needs_purchase_date | "
-            "needs_cost_and_purchase_date | needs_earlier_purchase | needs_sgb_details | "
-            "needs_sgb_details_and_cost | nps_tax_unsupported | work_this_out_by_hand"
+            "needs_cost_and_purchase_date | needs_earlier_purchase | needs_earlier_sales | "
+            "sale_not_recorded | needs_sgb_details | "
+            "needs_sgb_details_and_cost | needs_fx_rate | nps_tax_unsupported | "
+            "work_this_out_by_hand"
         )
     )
     quality_reasons: list[str] = Field(default_factory=list, description=QUALITY_REASONS_DESC)
@@ -1659,6 +2158,10 @@ class IncompleteGainRowDto(BaseModel):
     lot_event: RecentEventDto | None = Field(
         default=None,
         description="The event that opened the lot, to enter its cost and purchase date with PATCH /api/events/{id}.",
+    )
+    needs_employer_value: bool = Field(
+        default=False,
+        description="The cost needs the rupee value per share the employer used for salary tax.",
     )
     quality: QualityDto
 
@@ -1711,6 +2214,17 @@ class SpeculativeGainRowDto(BaseModel):
 class GainsResponse(BaseModel):
     fy: str
     pan: str
+    foreign_tax: ForeignTaxDto | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    other_method: OtherMethodDto | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    slab_includes_foreign: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="True when stcg_slab_gain counts short-term gains on foreign shares.",
+    )
     rows: list[RealizedGainRowDto]
     incomplete_rows: list[IncompleteGainRowDto] = Field(
         default_factory=list,
@@ -1808,6 +2322,10 @@ class GainsResponse(BaseModel):
         default=0,
         description="Number of things missing from the year-end tax pack (incomplete sales and unknown EPF splits).",
     )
+    foreign_worksheets: bool = Field(
+        default=False,
+        description="True when there is something for the foreign assets and foreign tax worksheets.",
+    )
     unknown_figures: list[str] = Field(
         default_factory=list,
         description="Figures the Tax page shows as — and the tax pack writes as unknown.",
@@ -1873,10 +2391,30 @@ class GainsResponse(BaseModel):
 class HarvestWarningDto(BaseModel):
     code: str = Field(
         description=(
-            "Warning code: exit_load_unknown, short_term_part or uses_tax_free_room."
+            "Warning code: exit_load_unknown, short_term_part, split_not_recorded "
+            "or uses_tax_free_room."
         )
     )
     message: str
+
+
+class HarvestExitLoadDto(BaseModel):
+    status: str = Field(
+        description=(
+            "published, or why no terms are shown: not_downloaded, not_published, withheld, "
+            "unclear, states_nothing, undated, later or old."
+        )
+    )
+    note: str = Field(description="What the terms are and their limits, or why there are none.")
+    text: str | None = Field(
+        description=(
+            "The published terms word for word, as plain text with line breaks. Quoted from an "
+            "outside file; nothing is worked out or deducted from it."
+        )
+    )
+    document_date: str | None = Field(description="Date of the scheme document.")
+    source: str
+    source_url: str
 
 
 class HarvestSuggestionDto(BaseModel):
@@ -1917,6 +2455,10 @@ class HarvestSuggestionDto(BaseModel):
         ),
     )
     warnings: list[HarvestWarningDto]
+    exit_load: HarvestExitLoadDto | None = Field(
+        default=None,
+        description="Published exit-load terms of a mutual fund; null for other holdings.",
+    )
     rule_notes: list[str] = Field(
         default_factory=list,
         description=(
@@ -2144,10 +2686,25 @@ class PlanAuditRowDto(BaseModel):
     instrument_id: int
     scheme_name: str
     isin: str | None
-    plan_type: str
-    market_value: str
-    ter: str | None
-    estimated_annual_drag: str | None
+    plan_type: str = Field(description="direct, regular or unknown.")
+    market_value: str | None = Field(description="Market value, or null when the fund has no price.")
+    ter: str | None = Field(
+        description="Published yearly expense ratio of the fund's own plan, in percent; null when unknown."
+    )
+    regular_ter: str | None = Field(description="Published ratio of the Regular plan, in percent.")
+    direct_ter: str | None = Field(description="Published ratio of the Direct plan, in percent.")
+    ter_date: str | None = Field(description="Date the published ratios took effect.")
+    estimated_annual_drag: str | None = Field(
+        description="Yearly extra cost of a Regular plan at the published ratios; null when it isn't shown, with the reason in cost_note."
+    )
+    cost_note: str | None = Field(description="Why no yearly extra cost is shown; show it as it is.")
+
+
+class ExpenseRatioSourceDto(BaseModel):
+    name: str
+    url: str
+    oldest_date: str
+    newest_date: str
 
 
 class LookThroughResponse(BaseModel):
@@ -2176,8 +2733,21 @@ class LookThroughResponse(BaseModel):
     sector_allocation: list[BreakdownSliceDto]
     market_cap_allocation: list[BreakdownSliceDto]
     plan_audit: list[PlanAuditRowDto]
-    regular_plan_value: str
-    estimated_annual_commission_drag: str
+    regular_plan_value: str | None = Field(
+        description="Value of priced funds known to be in Regular plans; null when none of them has a price."
+    )
+    estimated_annual_commission_drag: str | None = Field(
+        description="Yearly extra cost of Regular plans at published ratios: the sum of the funds where it is known (plan_audit_notes says how many are left out), 0 when every fund is Direct, null when none is known. Use all_direct, not 0, to say All Direct."
+    )
+    all_direct: bool = Field(
+        description="True when there is at least one mutual fund and every one is known to be Direct."
+    )
+    plan_audit_notes: list[str] = Field(
+        description="Plain sentences on what the plan audit can't tell; show them as they are."
+    )
+    expense_ratio_source: ExpenseRatioSourceDto | None = Field(
+        description="Where the ratios shown in plan_audit come from, and their oldest and newest dates; null when none is shown."
+    )
 
 
 class UnconfirmedAccountDto(BaseModel):
@@ -2225,6 +2795,7 @@ class DiffEventDto(BaseModel):
     account_label: str
     instrument_key: str
     instrument_name: str
+    instrument_kind: str
     fd_reference_masked: str | None = None
     isin: str | None
     event_type: str
@@ -2233,6 +2804,25 @@ class DiffEventDto(BaseModel):
     price: str
     amount: str
     fees: str
+    currency: str = "INR"
+    fx_rate: str | None = None
+    fx_date: str | None = None
+    fx_source: str | None = None
+    inr_amount: str | None = None
+    fx_missing_date: str | None = None
+    fx_not_fetched: bool = False
+    foreign_tax_withheld: str | None = None
+    dividend_tax_date: str | None = None
+    dividend_tax_country: str | None = None
+    rsu_vest_key: str | None = None
+    linked_vest_key: str | None = None
+    vested_shares: str | None = None
+    withheld_shares: str | None = None
+    salary_tax_withheld: str | None = None
+    employer_tax_inr_per_share: str | None = None
+    grant_number: str | None = None
+    vest_date: str | None = None
+    vest_period: str | None = None
     settled_quantity: str = Field(
         default="0.0000",
         description="Units of a depository row that existing broker trades settle (they add no units).",
@@ -2319,6 +2909,32 @@ class AppliedRecipeDto(BaseModel):
     source: str = Field(description="bundled | user")
 
 
+class InstrumentMatchCandidateDto(BaseModel):
+    instrument_id: int
+    name: str
+    ticker: str | None = None
+    isin: str | None = None
+    exchange: str | None = None
+    currency: str = "INR"
+
+
+class InstrumentMatchQuestionDto(BaseModel):
+    instrument_key: str
+    ticker: str | None = None
+    incoming_name: str
+    incoming_isin: str | None = None
+    kind: str
+    question_kind: str
+    prompt: str
+    candidate_instrument_id: int | None = None
+    candidate_name: str | None = None
+    candidate_isin: str | None = None
+    candidate_exchange: str | None = None
+    candidates: list[InstrumentMatchCandidateDto] = Field(default_factory=list)
+    blocking: bool = True
+    row_count: int
+
+
 class ImportPreviewResponse(BaseModel):
     preview_token: str
     file_sha256: str
@@ -2352,6 +2968,18 @@ class ImportPreviewResponse(BaseModel):
     settled_depository: list[SettledDepositoryRowDto] = Field(
         default_factory=list,
         description="Stored depository rows that this file's broker trades settle when it is committed.",
+    )
+    instrument_questions: list[InstrumentMatchQuestionDto] = Field(
+        default_factory=list,
+        description="ISIN-less ticker matches against Indian shares (or reverse matches) needing confirmation.",
+    )
+    foreign_isin_rupee_confirmation_needed: bool = Field(
+        default=False,
+        description="True when non-Indian ISIN rows require explicit confirmation that amounts will be read as rupees.",
+    )
+    foreign_isin_instruments: list[str] = Field(
+        default_factory=list,
+        description="Non-Indian ISIN holdings in this preview whose amounts will be read as rupees.",
     )
     warnings: list[str]
     used_saved_mapping: bool = Field(
@@ -2678,6 +3306,7 @@ class HoldingChangeDto(BaseModel):
     person: str = Field(description="Person label and masked PAN, or No PAN.")
     account: str
     name: str
+    instrument_kind: str
     units_before: str
     units_after: str
 
@@ -2709,6 +3338,14 @@ class CommitImportRequest(BaseModel):
         description="One 'add' or 'skip' per question group_key (depository_groups[].group_key).",
     )
     account_overrides: dict[str, SqliteId] = Field(default_factory=dict)
+    instrument_answers: dict[str, str] = Field(
+        default_factory=dict,
+        description="Per instrument_key answer: 'use_existing:<id>' or 'different_share'.",
+    )
+    confirm_foreign_isin_rupees: bool = Field(
+        default=False,
+        description="True confirms that amounts for non-Indian ISIN holdings should be read as rupees.",
+    )
     confirm_lost_edits: bool = Field(
         default=False,
         description="True confirms that hand edits/deletions listed by a re-read preview may be lost.",
@@ -2738,6 +3375,8 @@ class ImportFileDto(BaseModel):
     transcribed_by_agent: bool = False
     auto_applied: bool = False
     producer_label: str | None = None
+    # What the file has that wasn't added, one sentence each.
+    rows_not_added: list[str] = []
 
 
 class UndoDecisionDto(BaseModel):
@@ -2756,6 +3395,10 @@ class ReverseImportDto(BaseModel):
     reversed_events: int
     restored_events: int
     decisions: list[UndoDecisionDto]
+
+
+# Ten years of a monthly entry, besides the first.
+MAX_MORE_DATES = 119
 
 
 class ManualEventRequest(BaseModel):
@@ -2779,10 +3422,98 @@ class ManualEventRequest(BaseModel):
     name: str
     event_type: str
     trade_date: str
+    currency: str = Field(
+        default="INR",
+        description="ISO currency code for this share and entry (defaults to 'INR'; supported: 'INR', 'USD').",
+    )
+    foreign_tax_withheld: str | None = Field(
+        default=None,
+        description="Optional foreign tax withheld on a DIVIDEND in the entry's currency (<= gross amount).",
+    )
+    dividend_tax_date: str | None = Field(
+        default=None,
+        description="Optional date foreign tax was withheld or paid on a DIVIDEND (YYYY-MM-DD).",
+    )
+    dividend_tax_country: str | None = Field(
+        default=None,
+        description="Optional country that withheld tax on a DIVIDEND (e.g. 'US').",
+    )
+    rsu_vest_key: str | None = Field(
+        default=None,
+        description="Optional stable source key for an RSU_VEST (auto-generated for manual vests when omitted).",
+    )
+    linked_vest_key: str | None = Field(
+        default=None,
+        description="Optional rsu_vest_key linking a SELL to its RSU vest lot.",
+    )
+    vested_shares: str | None = Field(
+        default=None,
+        description="Gross shares vested on an RSU_VEST before any shares withheld for tax.",
+    )
+    withheld_shares: str | None = Field(
+        default=None,
+        description="Shares withheld for tax and never issued on an RSU_VEST (not a sale).",
+    )
+    salary_tax_withheld: str | None = Field(
+        default=None,
+        description="Optional salary tax withheld on an RSU_VEST in the entry's currency.",
+    )
+    employer_tax_inr_per_share: str | None = Field(
+        default=None,
+        description="Optional full market value per share, in rupees, that the employer used for salary tax on an RSU_VEST or a foreign BUY (used for tax only).",
+    )
+    grant_number: str | None = Field(
+        default=None,
+        description="Optional employer grant identifier for an RSU_VEST or cover SELL.",
+    )
+    vest_date: str | None = Field(
+        default=None,
+        description="Optional vest date (YYYY-MM-DD) for an RSU_VEST or cover SELL.",
+    )
+    cover_sale_date: str | None = Field(
+        default=None,
+        description="Sale date (YYYY-MM-DD) for shares sold to cover tax alongside a manual RSU_VEST.",
+    )
+    cover_sale_shares: str | None = Field(
+        default=None,
+        description="Number of shares sold to cover tax alongside a manual RSU_VEST.",
+    )
+    cover_sale_price: str | None = Field(
+        default=None,
+        description="Per-share sale price in the entry's currency for shares sold to cover tax.",
+    )
+    cover_sale_amount: str | None = Field(
+        default=None,
+        description="Total sale proceeds in the entry's currency for shares sold to cover tax (derived from shares × price when omitted).",
+    )
+    cover_sale_fees: str | None = Field(
+        default=None,
+        description="Optional brokerage/charges in the entry's currency on the cover sale.",
+    )
+    more_dates: list[str] = Field(
+        default_factory=list,
+        max_length=MAX_MORE_DATES,
+        description=(
+            "Further dates to add the same entry on, such as a monthly contribution. Only for a "
+            "CONTRIBUTION or INTEREST of an EPF, a PPF or a fixed deposit. All dates are saved, or none."
+        ),
+    )
     fd_reference: str | None = Field(default=None, max_length=128)
     fd_rate_pct: str | None = Field(default=None, max_length=16)
     fd_maturity_date: str | None = Field(default=None, max_length=10)
     fd_instrument_id: SqliteId | None = None
+    existing_instrument_id: SqliteId | None = Field(
+        default=None,
+        description="Existing instrument ID explicitly chosen by the user (e.g. from search or ticker confirmation).",
+    )
+    confirm_different_instrument: bool = Field(
+        default=False,
+        description="Set true when the user confirms an ISIN-less ticker is NOT the matching Indian NSE/BSE share.",
+    )
+    indian_listed: StrictBool | None = Field(
+        default=None,
+        description="Optional answer to 'Is this listed in India?' when saving a new share or ETF.",
+    )
     quantity: str = "1"
     price: str = "1"
     amount: str | None = Field(
@@ -3010,7 +3741,12 @@ class IncomeEventDto(BaseModel):
     kind: str
     account_label: str
     owner_pan: str | None
-    amount: str
+    amount: str | None
+    currency: str = "INR"
+    native_amount: str | None = None
+    foreign_tax_withheld: str | None = None
+    dividend_tax_date: str | None = None
+    dividend_tax_country: str | None = None
     taxable_amount: str | None = Field(description="None when the EPF tax-year split is not recorded.")
     exempt_amount: str | None = Field(description="None when the EPF tax-year split is not recorded.")
     tax_bucket: str
@@ -3022,6 +3758,9 @@ class IncomeEventDto(BaseModel):
     assumptions: list[str] = Field(default_factory=list)
     rule_version: str = ""
     quality: QualityDto
+    foreign: ForeignDividendDto | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class IncomeRuleNoteDto(BaseModel):
@@ -3038,7 +3777,7 @@ class InstrumentIncomeDto(BaseModel):
     isin: str | None
     kind: str
     events_count: int
-    total_amount: str
+    total_amount: str | None
     taxable_amount: str | None
     exempt_amount: str | None
     quality: QualityDto
@@ -3052,28 +3791,31 @@ class DividendQuarterDto(BaseModel):
     label: str
     start_date: str
     end_date: str
-    taxable_dividend: str
-    exempt_dividend: str
-    total_dividend: str
+    taxable_dividend: str | None
+    exempt_dividend: str | None
+    total_dividend: str | None
 
 
 class MonthlyIncomePointDto(BaseModel):
     month_key: str
     label: str
-    taxable_dividend: str
-    exempt_dividend: str
+    taxable_dividend: str | None
+    exempt_dividend: str | None
     taxable_interest: str | None
     exempt_interest: str | None
-    total: str
+    total: str | None
     unknown_interest: str = "0.00"
 
 
 class IncomeResponse(BaseModel):
     fy: str
     pan: str | None
-    total_income: str
-    taxable_dividend: str
-    exempt_dividend: str
+    foreign_tax: ForeignTaxDto | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    total_income: str | None
+    taxable_dividend: str | None
+    exempt_dividend: str | None
     taxable_interest: str | None
     exempt_interest: str | None
     not_verified: bool = Field(
@@ -3095,8 +3837,8 @@ class IncomeResponse(BaseModel):
         default="0.00", description="EPF interest left out of taxable_interest/exempt_interest because its split is unknown."
     )
     rule_version: str = ""
-    total_dividend: str = "0.00"
-    gross_interest: str = "0.00"
+    total_dividend: str | None = None
+    gross_interest: str | None = None
     epf_taxable_interest: str | None = None
     epf_exempt_interest: str | None = None
     epf_unknown_interest: str = "0.00"
@@ -3118,7 +3860,26 @@ class InstrumentSearchDto(BaseModel):
     exchange: str | None
     name: str
     plan_type: str | None
+    currency: str = Field(
+        default="INR",
+        description="Native currency of the instrument (for example 'INR' or 'USD').",
+    )
     latest_price: str | None = None
+
+
+class ManualPriceRequest(BaseModel):
+    as_of: str = Field(description="Price date as YYYY-MM-DD (not after today).")
+    price: str = Field(
+        description="Closing price in the instrument's own currency as a plain decimal string."
+    )
+
+
+class ManualPriceResponse(BaseModel):
+    instrument_id: int
+    as_of: str
+    price: str
+    currency: str
+    source: str
 
 
 class McpTokenPanDto(BaseModel):
@@ -3198,28 +3959,55 @@ class ExtSubmissionReceiptDto(BaseModel):
     deduplicated: bool = False
 
 
-class ExtSubmitStatementRequest(BaseModel):
+_RETRY_KEY_TEXT = "Send the same key when you repeat a request, so that it isn't queued twice."
+
+
+class ExtError(BaseModel):
+    """Every refusal of `/api/ext/*` has this shape."""
+
+    detail: str = Field(description="What was wrong, in words.")
+
+
+class _ExtRequest(BaseModel):
+    """A body in which a misspelt name is refused, so that it can't be ignored without a word."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_unknown_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            unknown = sorted(str(k) for k in set(data) - set(cls.model_fields))
+            if unknown:
+                raise ValueError(
+                    f"Unknown field(s): {', '.join(unknown)}. "
+                    f"Valid fields: {', '.join(cls.model_fields)}."
+                )
+        return data
+
+
+class ExtSubmitStatementRequest(_ExtRequest):
     statement: dict[str, Any]
-    retry_key: str | None = None
-    title: str | None = None
+    retry_key: str | None = Field(default=None, description=_RETRY_KEY_TEXT)
+    title: str | None = Field(default=None, description="Shown to the owner in the Inbox.")
 
 
-class ExtProposeCorporateActionRequest(BaseModel):
+class ExtProposeCorporateActionRequest(_ExtRequest):
     operations: list[dict[str, Any]]
     evidence: dict[str, Any] | list[dict[str, Any]] | None = None
     choices: list[dict[str, Any]] | None = None
-    retry_key: str | None = None
-    title: str | None = None
+    retry_key: str | None = Field(default=None, description=_RETRY_KEY_TEXT)
+    title: str | None = Field(default=None, description="Shown to the owner in the Inbox.")
 
 
-class ExtProposeTransactionChangesRequest(BaseModel):
+class ExtProposeTransactionChangesRequest(_ExtRequest):
     changes: list[dict[str, Any]]
     evidence: dict[str, Any] | list[dict[str, Any]] | None = None
-    retry_key: str | None = None
-    title: str | None = None
+    retry_key: str | None = Field(default=None, description=_RETRY_KEY_TEXT)
+    title: str | None = Field(default=None, description="Shown to the owner in the Inbox.")
 
 
-class ExtAppRunRequest(BaseModel):
+class ExtAppRunRequest(_ExtRequest):
     app_name: str = ""
     app_version: str = ""
     coverage: str = ""
@@ -3431,6 +4219,7 @@ class ReviewStatementDiffEventDto(BaseModel):
     account_key: str
     account_label: str
     instrument_name: str
+    instrument_kind: str
     isin: str | None = None
     event_type: str
     trade_date: str
@@ -3438,6 +4227,16 @@ class ReviewStatementDiffEventDto(BaseModel):
     price: str
     amount: str
     fees: str
+    currency: str = "INR"
+    fx_rate: str | None = None
+    fx_date: str | None = None
+    fx_source: str | None = None
+    inr_amount: str | None = None
+    fx_missing_date: str | None = None
+    fx_not_fetched: bool = False
+    foreign_tax_withheld: str | None = None
+    dividend_tax_date: str | None = None
+    dividend_tax_country: str | None = None
 
 
 class ReviewStatementPreviewDto(BaseModel):
@@ -3458,6 +4257,9 @@ class ReviewStatementPreviewDto(BaseModel):
     diff_events: list[ReviewStatementDiffEventDto] = Field(default_factory=list)
     depository_groups: list[DepositoryGroupDto] = Field(default_factory=list)
     settled_depository: list[SettledDepositoryRowDto] = Field(default_factory=list)
+    instrument_questions: list[InstrumentMatchQuestionDto] = Field(default_factory=list)
+    foreign_isin_rupee_confirmation_needed: bool = False
+    foreign_isin_instruments: list[str] = Field(default_factory=list)
     auto_apply_reasons: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
@@ -3593,6 +4395,7 @@ class DiagnosticsResponse(BaseModel):
     log_source: Literal["file", "memory"]
     log_source_label: str
     lines: list[str]
+    scheduler_lines: list[str] = []
     total_available: int
     truncated: bool
 
@@ -3700,6 +4503,50 @@ class EventUpdateRequest(BaseModel):
             "Plain ASCII decimal sent by the client, up to 15 integer digits and 8 decimal places. "
             "A value numerically equal to the stored one counts as not sent."
         ),
+    )
+    foreign_tax_withheld: str | None = Field(
+        default=None,
+        description="Foreign tax withheld on a DIVIDEND in the row's currency; empty string clears it.",
+    )
+    dividend_tax_date: str | None = Field(
+        default=None,
+        description="Date foreign tax was withheld on a DIVIDEND (YYYY-MM-DD); empty string clears it.",
+    )
+    dividend_tax_country: str | None = Field(
+        default=None,
+        description="Country that withheld tax on a DIVIDEND (e.g. 'US'); empty string clears it.",
+    )
+    vested_shares: str | None = Field(
+        default=None,
+        description="Gross shares vested on an RSU_VEST; empty string clears it.",
+    )
+    withheld_shares: str | None = Field(
+        default=None,
+        description="Shares withheld for tax on an RSU_VEST; empty string clears it.",
+    )
+    salary_tax_withheld: str | None = Field(
+        default=None,
+        description="Salary tax withheld on an RSU_VEST in the row's currency; empty string clears it.",
+    )
+    employer_tax_inr_per_share: str | None = Field(
+        default=None,
+        description="Full market value per share, in rupees, that the employer used for salary tax on an RSU_VEST or a foreign BUY; empty string clears it.",
+    )
+    rsu_vest_key: str | None = Field(
+        default=None,
+        description="Stable source key on an RSU_VEST; empty string clears it when unlinked.",
+    )
+    linked_vest_key: str | None = Field(
+        default=None,
+        description="Stable rsu_vest_key linking a SELL to its RSU vest lot; empty string unlinks it.",
+    )
+    grant_number: str | None = Field(
+        default=None,
+        description="Employer grant identifier on an RSU_VEST or SELL; empty string clears it.",
+    )
+    vest_date: str | None = Field(
+        default=None,
+        description="Vest date (YYYY-MM-DD) on an RSU_VEST or SELL; empty string clears it.",
     )
     employee_amount: str | None = Field(
         default=None,
@@ -3830,7 +4677,9 @@ class CorporateActionFeedRowDto(BaseModel):
     source: str
     exchange: str
     trade_date: str
-    ex_date: str
+    ex_date: str | None = Field(
+        default=None, description="Empty when the exchange gave only a record date."
+    )
     record_date: str | None = None
     symbol: str
     series: str
@@ -4115,6 +4964,7 @@ class AlertDeliveryDto(BaseModel):
 class AlertDto(BaseModel):
     id: int
     source: str
+    source_label: str
     dedup_key: str
     rule_id: str | None = None
     severity: Literal["info", "warning", "action"]
@@ -4137,6 +4987,7 @@ class AlertsListResponse(BaseModel):
     alerts: list[AlertDto]
     counts: dict[str, int]
     active_alert_count: int
+    other_alert_count: int
     alerts_version: str
     webhook_enabled: bool
     webhook_paused: bool
@@ -4154,6 +5005,7 @@ class AlertRunResponse(BaseModel):
     resolved: int
     enqueued_deliveries: int
     active_alert_count: int
+    other_alert_count: int
     alerts_version: str
 
 
@@ -4238,3 +5090,58 @@ class WebhookTestResponse(BaseModel):
     status_code: int | None = None
     error: str | None = None
     tested_at: str
+
+
+class FxRateEntryDto(BaseModel):
+    base: str
+    quote: str
+    as_of: str
+    source: str
+    source_label: str
+    rate: str
+    source_ref: str | None = None
+
+
+class FxRateLookupDto(BaseModel):
+    base: str
+    quote: str
+    requested_date: str
+    found: bool
+    as_of: str | None = None
+    rate: str | None = None
+    source: str | None = None
+    source_label: str | None = None
+    source_ref: str | None = None
+    carried_back_days: int | None = None
+
+
+class FxRatesOverviewResponse(BaseModel):
+    base: str
+    quote: str
+    feed_enabled: bool
+    has_foreign_trades: bool
+    bundled_first_date: str | None = None
+    bundled_last_date: str | None = None
+    bundled_days: int
+    saved_sbi_days: int
+    saved_sbi_last_date: str | None = None
+    lookup: FxRateLookupDto | None = None
+    manual_rates: list[FxRateEntryDto] = Field(default_factory=list)
+    recent_rates: list[FxRateEntryDto] = Field(default_factory=list)
+
+
+class ManualFxRateRequest(BaseModel):
+    base: str = Field(default="USD", min_length=3, max_length=3)
+    as_of: str = Field(..., min_length=10, max_length=10)
+    rate: str = Field(..., min_length=1, max_length=32)
+
+    @field_validator("rate", mode="before")
+    @classmethod
+    def _require_string_rate(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Rate must be passed as a decimal string, not a JSON number.")
+        return value
+
+
+class DeleteManualFxRateResponse(BaseModel):
+    deleted: bool

@@ -16,10 +16,13 @@ from casparser.enums import FileType
 from fastapi.testclient import TestClient
 
 from chavanni.core import clock
+from chavanni.core.analytics.lookthrough import compute_look_through
 from chavanni.core.db.connect import connect_rw, write_tx
+from chavanni.core.extensions.views import classify_holding_asset_class
 from chavanni.core.ingest.models import IngestionError
 from chavanni.core.ingest.pipeline import commit_import, preview_import, reverse_import
 from chavanni.core.ledger.engine import compute_holdings, compute_reconcile, load_ledger
+from chavanni.core.ledger.models import Ledger
 from chavanni.core.ledger_export import export_ledger_archive
 from chavanni.core.tax.gains import realized_gains
 from tests.ledger.test_settlement_cut_points import cas_spec as cas_spec_122d
@@ -286,7 +289,7 @@ def test_bad_custom_value_order_in_archive_is_refused(tmp_path: Path, raw: str) 
 
 
 @pytest.mark.parametrize(
-    "raw", ["NaN", "1e999", '"abc"', "[]", "true", "null", "-1", '"1_0"', '"१०"']
+    "raw", ["NaN", "1e999", '"abc"', "[]", "true", "null", "-1", '"1_0"', '"१०"', '"1E+16"', '"-1E-7"']
 )
 def test_bad_statement_detail_number_in_archive_is_refused(tmp_path: Path, raw: str) -> None:
     cfg0, conn0 = setup(tmp_path / "build")
@@ -403,7 +406,9 @@ def test_multi_price_custom_holding_is_not_exact_in_family_person_and_data_healt
     health = client.get("/api/data-health").json()
     assert health["summary"]["complete_holdings_count"] == 0
     assert health["summary"]["priced_holdings_count"] == 1
-    assert any(item["code"] == "custom_price_old" for item in health["items"])
+    item = next(item for item in health["items"] if item["code"] == "custom_price_old")
+    assert f"instrument={family['instrument_id']}" in item["link_path"]
+    assert "fix=value" in item["link_path"] and item["link_label"]
 
 
 # ----------------------------------------------------------------------------------------------
@@ -613,6 +618,137 @@ def test_a_share_in_a_statements_bond_section_stays_a_share(tmp_path: Path) -> N
         assert kind == "equity"
     finally:
         conn.close()
+
+
+GOVERNMENT_BOND = "IN0020220029"
+GOLD_BOND = "IN0020200195"
+
+
+def test_only_gold_bonds_in_a_cdsl_file_become_gold_bonds(tmp_path: Path) -> None:
+    cfg, conn = setup(tmp_path)
+    rows = {
+        GOVERNMENT_BOND: ("GOI LOAN 7.54% 2036", "custom"),
+        "IN2220220106": ("MAHARASHTRA 7.62% 2030", "custom"),
+        "IN002026Y261": ("GOI 182D 01/04/27", "custom"),
+        GOLD_BOND: ("2.50% GOLDBONDS 2028 SR-VI", "sgb"),
+        "IN0020290012": ("SOVEREIGN GOLD BOND 2.50% 2037", "sgb"),  # not in the built-in table
+    }
+    for n, (isin, (name, _kind)) in enumerate(rows.items()):
+        raw = udiff_credit_file("1208160012345678", "02-01-2026", 10, "Market Buy", isin=isin, name=name)
+        commit_import(conn, cfg, preview_import(conn, raw, f"credit-{n}.csv"), raw)
+    assert {isin: _kind_of(conn, isin) for isin in rows} == {i: k for i, (_n, k) in rows.items()}
+    conn.close()
+
+
+def test_only_gold_bonds_in_a_cas_bond_section_become_gold_bonds(tmp_path: Path) -> None:
+    cfg, conn = setup(tmp_path)
+    model = demat_cas_model(
+        "2026-08-31",
+        [
+            {
+                "client_id": "12345678",
+                "type": "CDSL Demat Account",
+                "bonds": [
+                    (GOVERNMENT_BOND, "GOI LOAN 7.54% 2036", 100, 110),
+                    (GOLD_BOND, "2.50% GOLDBONDS 2028 SR-VI", 2, 7800),
+                ],
+            }
+        ],
+        file_type=FileType.CDSL,
+    )
+    import_file(conn, cfg, cas_spec_122d("government-and-gold", model))
+    assert (_kind_of(conn, GOVERNMENT_BOND), _kind_of(conn, GOLD_BOND)) == ("custom", "sgb")
+    held = {h.isin: h for h in compute_holdings(load_ledger(conn, as_of=date(2026, 12, 20)))}
+    assert held[GOVERNMENT_BOND].market_value == D("11000")
+    conn.close()
+
+
+def test_government_bonds_saved_as_gold_bonds_are_corrected_on_upgrade(tmp_path: Path) -> None:
+    from chavanni.core.db.migrate import migrate
+
+    cfg, conn = setup(tmp_path)
+    for side, day, price in (("BUY", "2025-01-10", 100), ("SELL", "2026-12-10", 110)):
+        raw = _csv_row("sgb", GOVERNMENT_BOND, "GOI LOAN 7.54% 2036", side, day, 100, price)
+        commit_import(conn, cfg, preview_import(conn, raw, f"{side}.csv"), raw)
+    kept = {
+        GOLD_BOND: "2.50% BONDS 2028",  # a gold bond by its ISIN
+        "IN0020290012": "SOVEREIGN GOLD BOND 2.50% 2037",  # by its name
+    }
+    with write_tx(conn):
+        for isin, name in kept.items():
+            conn.execute(
+                "INSERT INTO instruments (kind, isin, name, exchange) VALUES ('sgb', ?, ?, 'NSE')",
+                (isin, name),
+            )
+    before = realized_gains(load_ledger(conn, as_of=date(2026, 12, 20)), "2026-27", PAN)
+    assert ([r.gain for r in before.rows], before.incomplete_rows) == ([D("1000")], [])
+    old_archive = export_ledger_archive(conn)
+    for added_after_13 in (
+        "fund_expense_ratios", "dividend_announcements", "dividend_announcement_files"
+    ):
+        conn.execute(f"DROP TABLE {added_after_13}")
+    conn.execute("PRAGMA user_version = 13")
+    conn.close()
+
+    migrate(cfg.db_path)
+
+    conn = connect_rw(cfg.db_path)
+    try:
+        assert _kind_of(conn, GOVERNMENT_BOND) == "custom"
+        assert {isin: _kind_of(conn, isin) for isin in kept} == dict.fromkeys(kept, "sgb")
+        # No checked tax rule for bonds, so the sale leaves the totals and is asked about.
+        after = realized_gains(load_ledger(conn, as_of=date(2026, 12, 20)), "2026-27", PAN)
+        assert (after.rows, len(after.incomplete_rows)) == ([], 1)
+    finally:
+        conn.close()
+
+    # An archive exported before the upgrade is corrected when it is imported.
+    cfg2, conn2 = setup(tmp_path / "from-archive")
+    commit_import(conn2, cfg2, preview_import(conn2, old_archive, "ledger.zip"), old_archive)
+    assert _kind_of(conn2, GOVERNMENT_BOND) == "custom"
+    assert {isin: _kind_of(conn2, isin) for isin in kept} == dict.fromkeys(kept, "sgb")
+    conn2.close()
+
+
+def test_government_bonds_count_as_fixed_and_gold_whichever_file_they_came_from(
+    tmp_path: Path,
+) -> None:
+    bonds = {
+        "IN0020220029": "GOI 7.54% 2036",
+        "IN2220220106": "SDL MH 7.62% 2030",
+        "IN002026Y261": "91 DAY T-BILL",
+    }
+    share = "INE002A01018"
+    allocation = {}
+    for kind in ("equity", "custom"):
+        cfg, conn = setup(tmp_path / kind)
+        rows = [("equity", share, "Sample Share"), *((kind, isin, name) for isin, name in bonds.items())]
+        for i, (row_kind, isin, name) in enumerate(rows):
+            _import_csv(conn, cfg, _csv_row(row_kind, isin, name, "BUY", "2026-01-05", 10, 100), f"{i}.csv")
+        with write_tx(conn):
+            conn.execute(
+                "INSERT INTO prices (instrument_id, as_of, source, price, currency) "
+                "SELECT id, '2026-12-18', 'nse_bhavcopy', '100', 'INR' FROM instruments"
+            )
+        ledger = load_ledger(conn, as_of=date(2026, 12, 20))
+        conn.close()
+
+        def held(bucket: str, ledger: Ledger = ledger) -> set[str | None]:
+            return {h.isin for h in compute_holdings(ledger, bucket=bucket)}
+
+        assert held("fixed_gold") == set(bonds)
+        assert held("stocks") == held("equity") == {share}
+        holdings = compute_holdings(ledger)
+        assert {h.isin: h.bucket for h in holdings} == {share: "equity", **dict.fromkeys(bonds, "fixed_gold")}
+        # The saved kind, which prices, units and tax depend on, stays as it was.
+        assert {h.kind for h in holdings if h.isin in bonds} == {kind}
+        if kind == "equity":
+            classes = {h.isin: classify_holding_asset_class(ledger, h)[0] for h in holdings}
+            assert classes == {share: "equity", **dict.fromkeys(bonds, "debt")}
+        allocation[kind] = {
+            row.label: row.value for row in compute_look_through(ledger, holdings_list=holdings).asset_allocation
+        }
+    assert allocation["equity"] == allocation["custom"] == {"Direct Stocks": D("1000"), "Other Assets": D("3000")}
 
 
 def test_two_demats_same_day_different_prices_use_last_entered_for_both(tmp_path: Path) -> None:
@@ -1140,6 +1276,37 @@ def test_archive_roundtrip_keeps_tradebook_share_kind_and_statement_price(tmp_pa
     assert h.units == D("15") and h.market_value == D("16500")
     rec = [r for r in compute_reconcile(ledger) if r.isin == BOND_ISIN]
     assert rec and rec[0].status == "match"
+    conn2.close()
+
+
+@pytest.mark.parametrize(
+    ("units", "value", "stored_price"),
+    [
+        ("10.000", "10000.00", "1.00E+3"),
+        ("100000", "0.01", "1E-7"),
+    ],
+)
+def test_a_bond_price_worked_out_from_its_value_survives_export_and_restore(
+    tmp_path: Path, units: str, value: str, stored_price: str
+) -> None:
+    spec = _bond_cas("stmt", "2026-08-31", qty=1, price=0)
+    bond = spec["cas"].accounts[0].bonds[0]
+    bond.num_bonds, bond.market_price, bond.value = D(units), D("0"), D(value)
+
+    def stored(db) -> str:
+        detail = db.execute("SELECT detail FROM ledger_events").fetchone()["detail"]
+        return json.loads(detail)["statement_price"]
+
+    cfg, conn = setup(tmp_path / "source")
+    import_file(conn, cfg, spec)
+    assert stored(conn) == stored_price
+    archive = export_ledger_archive(conn)
+    conn.close()
+    cfg2, conn2 = setup(tmp_path / "restored")
+    commit_import(conn2, cfg2, preview_import(conn2, archive, "ledger.zip"), archive)
+    assert stored(conn2) == stored_price
+    holding = compute_holdings(load_ledger(conn2, as_of=date(2026, 12, 20)))[0]
+    assert (holding.units, holding.market_value) == (D(units), D(value))
     conn2.close()
 
 

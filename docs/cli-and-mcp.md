@@ -18,18 +18,19 @@ Data commands default to real data and print `Data source: real data (...)`; pas
 | `chavanni mcp-token pause <token_id>` / `resume <token_id>` | Temporarily pause or resume an active token without revoking it. |
 | `chavanni mcp-token revoke <token_id>` | Permanently revoke a token. |
 | `chavanni pans` | List each PAN's label, opaque `pan_id`, and masked PAN. Read-only. |
-| `chavanni import <file> [--source ...] [--password ...] [--pan ...] [--include-conflicts] [--unmatched-depository add\|skip] [--force-reparse] [--commit]` | Preview (default) or commit a CAS PDF, Zerodha, Groww, Kuvera or Upstox report, CDSL Easi file, CSV, `statement-v1` JSON, or Chavanni CSV. `--unmatched-depository` answers all depository questions; `--force-reparse` replaces already imported conflict rows; `--commit` prints the result and runs a foreground price refresh. |
-| `chavanni run <job>` | Run one job: `sync-nav`, `sync-nps-nav`, `sync-bhavcopy`, `sync-corporate-actions`, `propose-corporate-actions`, `sync-historical-nav`, `sync-historical-equity`, `sync-equity-metadata`, `sync-mf-portfolios`, `sync-benchmark`, `sync-all`, `evaluate-alerts`, `deliver-alerts`, `run-plugins`, or `backup`. |
+| `chavanni import <file> [--source ...] [--password ...] [--pan ...] [--include-conflicts] [--unmatched-depository add\|skip] [--ticker-match existing\|different] [--confirm-foreign-rupees] [--force-reparse] [--commit]` | Preview (default) or commit a CAS PDF, Zerodha, Groww, Kotak Neo, Kuvera, Upstox, Charles Schwab or E\*TRADE report, CDSL Easi file, CSV, `statement-v1` JSON, or Chavanni CSV. `--unmatched-depository` answers all depository questions; `--ticker-match` answers share/ETF ticker match questions (`existing` re-previews against the matched share, `different` saves a separate share); `--confirm-foreign-rupees` confirms reading non-Indian ISIN amounts as rupees; the preview names each row skipped as a possible duplicate; `--include-conflicts` adds them, with `--force-reparse` if the file is already imported; `--commit` prints the result and runs a foreground price refresh. |
+| `chavanni run <job>` | Run one job: `sync-nav`, `sync-nps-nav`, `sync-bhavcopy`, `sync-corporate-actions`, `sync-fx-rates`, `sync-us-prices`, `propose-corporate-actions`, `sync-historical-nav`, `sync-historical-equity`, `sync-equity-metadata`, `sync-mf-portfolios`, `sync-benchmark`, `sync-fund-costs`, `sync-all`, `evaluate-alerts`, `deliver-alerts`, `run-plugins`, or `backup`. |
 | `chavanni backfill-corporate-actions --from YYYY-MM-DD --to YYYY-MM-DD [--delay 0.25]` | Owner-started historical backfill of NSE PR corporate-action archives (requires corporate-action data sync to be enabled; on by default; refuses `--sample`). |
 | `chavanni secret set <name>` / `chavanni secret list` | Store a secret from an interactive prompt (AES-256-GCM encrypted) or list secret names. `list` is read-only. |
-| `chavanni auth bootstrap` / `chavanni auth create-session` | Issue a 15-minute single-use passkey bootstrap token or create a local full session ID. |
+| `chavanni auth bootstrap` | Issue a 15-minute single-use token for registering a passkey. |
+| `chavanni auth create-session` | Print a link that signs you in once, within 15 minutes. With `--id`, print a session ID for a script instead. |
 | `chavanni ext test <folder>` | Check a plugin's `manifest.toml` and run it on sample data. |
 | `chavanni export-openapi --output <path>` | Write the FastAPI OpenAPI JSON schema without opening the database. |
 | `chavanni seed-demo` | Seed a made-up two-PAN family portfolio into the **real** ledger unless `--sample` is passed. |
 | `chavanni restore <file> [--yes]` | Replace the database with a checked backup, or restore an encrypted full backup (prompting for passphrase). Current state is saved first, and active MCP tokens are paused until you resume them. |
 | `chavanni backup-encrypted <file> [--overwrite]` | Write a complete encrypted backup (database, master key, config, installation id, raw statements). Alias: `backup-full`. |
 
-**Schema upgrades:** only `migrate` and long-running services (`start`, `web`, `scheduler`, `mcp`) upgrade the schema on start. Other commands refuse an out-of-date existing database, exit non-zero, and point to `chavanni migrate`. See [Getting Started](getting-started.md#upgrading).
+**Schema upgrades:** only `migrate` and long-running services (`start`, `web`, `scheduler`, `mcp`) upgrade the schema on start. Other commands refuse an out-of-date existing database, exit non-zero, and point to `chavanni migrate`. See [Update or switch](updating.md#how-database-upgrades-work).
 
 `pans`, `secret list`, and `mcp-token list` read only an existing current-schema database and create nothing when missing or older. On a writable folder they may create SQLite `-shm`/`-wal` sidecars beside a current WAL database; on a read-only folder they use immutable reads only when no sidecars exist. `restore` is the explicit recovery path for older backups.
 
@@ -37,7 +38,7 @@ Data commands default to real data and print `Data source: real data (...)`; pas
 
 ### Read tools (strictly read-only, require `read` permission)
 
-Chavanni exposes 14 strictly read-only tools backed by `connect_ro` (`?mode=ro` + `PRAGMA query_only=ON`):
+Chavanni exposes 15 strictly read-only tools backed by `connect_ro` (`?mode=ro` + `PRAGMA query_only=ON`):
 
 | Tool | Returns |
 | --- | --- |
@@ -50,11 +51,14 @@ Chavanni exposes 14 strictly read-only tools backed by `connect_ro` (`?mode=ro` 
 | `list_events` | Ledger events in scope (includes both rounded display values and exact stored `exact_quantity`, `exact_price`, `exact_amount`, `exact_fees`, `instrument_kind`, `cost_known`, `acquired_known`, `acquired_on`, EPF/NPS detail amounts, and NPS flags) |
 | `get_reconcile_status` | Statement reconciliation comparisons |
 | `get_job_status` | Recent feed/job status. PAN-limited tokens get each job's status and data date, without counts, tickers or error texts. |
-| `get_realized_gains` | Realized gains for a PAN and financial year |
-| `get_tax_harvesting` | Harvesting candidates and headroom |
-| `get_look_through` | Look-through company exposure and coverage |
+| `get_realized_gains` | Realized gains for a PAN and financial year. Foreign share sales add the currency figures, the rates used and the gain by the other common method |
+| `get_tax_harvesting` | Harvesting candidates, headroom and funds' published exit-load terms |
+| `get_look_through` | Look-through company exposure and coverage, and the plan audit with published expense ratios |
 | `get_income_summary` | Dividends and interest for a PAN and financial year |
+| `get_foreign_tax_worksheets` | Schedule FA rows by calendar year and foreign tax by country, for one person and financial year. Asks for a `pan` when the token can see more than one. `null` means not known; `missing` says what to add |
 | `get_corporate_action_feed` | Stored NSE PR and conditional BSE bhavcopy corporate-action observations, coverage summary, and feed status (PAN-scoped) |
+
+`get_holdings`, `get_lots`, `list_events` and the `assets` part of `get_foreign_tax_worksheets` return `rows`, `total_count` and `truncated`. When `truncated` is true, ask again with a higher `offset`. `limit` is at most 500; it is 500 for holdings, 50 for lots and events, and 100 for foreign assets unless you set it. Take totals from `get_overview` instead of adding up rows.
 
 ### Schema & proposal tools (wait in Inbox → To review)
 
@@ -63,9 +67,9 @@ AI agents can never mutate your ledger directly. Write tools only queue items in
 | Tool | Permission | Purpose |
 | --- | --- | --- |
 | `get_statement_schema` | `read` or `submit` | Returns the machine-readable `statement-v1` JSON Schema and 4 runnable examples (equity/MF, EPF, PPF, NPS). |
-| `submit_statement` | `submit` | Validates and queues a `statement-v1` JSON payload (up to 5 MiB; decimal strings only; supports explicit closing `snapshots`). Returns an opaque `{submission_id, state: "queued", deduplicated}` receipt. |
+| `submit_statement` | `submit` | Validates and queues a `statement-v1` JSON payload (up to 5 MiB; decimal strings only; supports optional `currency` (`INR` default, `USD`), foreign dividend fields `foreign_tax_withheld`/`dividend_tax_date`/`dividend_tax_country`, and explicit closing `snapshots`). Returns an opaque `{submission_id, state: "queued", deduplicated}` receipt. |
 | `propose_corporate_action` | `propose` | Validates and queues one or more corporate actions (`SPLIT`, `BONUS`, `DEMERGER`, `MERGER`, `ISIN_CHANGE`, including multi-op sets like `SPLIT` + `ISIN_CHANGE` and optional `evidence` / `choices`). Returns an opaque `{submission_id, state: "queued", deduplicated}` receipt. |
-| `propose_transaction_changes` | `propose` | Validates and queues up to **200** bulk transaction edits (`"transaction_edit"`) or deletions (`"transaction_delete"`). Each entry requires `event_id` and `expected` (`event_type`, `trade_date`, `quantity`, `price`, `amount`, `fees` from `list_events` `exact_*` fields); edits include a non-empty `changes` subset of the 12 editable fields (`""` or `null` clears clearable fields). Returns an opaque `{submission_id, state: "queued", deduplicated}` receipt. |
+| `propose_transaction_changes` | `propose` | Validates and queues up to **200** bulk transaction edits (`"transaction_edit"`) or deletions (`"transaction_delete"`). Each entry names a row by `event_id`, says what it holds now in `expected` and, for an edit, what to change in `changes` ([fields](#transaction-change-fields)). Returns an opaque `{submission_id, state: "queued", deduplicated}` receipt. |
 
 #### Corporate-action fields
 
@@ -96,6 +100,16 @@ A split that also changes the ISIN is two entries, `SPLIT` and `ISIN_CHANGE`. `e
 }
 ```
 
+#### Transaction-change fields
+
+`propose_transaction_changes` and `POST /api/ext/propose/transaction-changes` take the same body: `changes`, and optional `evidence`, `retry_key` and `title`. Each entry in `changes` has `op` (`transaction_edit` or `transaction_delete`), `event_id` from `list_events`, `expected`, an optional `reason` and, for an edit, `changes`.
+
+- **`expected`** is the row as it is stored now. It needs `event_type`, `trade_date`, and `quantity`, `price`, `amount` and `fees` copied from `exact_quantity`, `exact_price`, `exact_amount` and `exact_fees`. It may also have `cost_known`, `acquired_on`, `employee_amount`, `employer_amount`, `voluntary_amount` and `taxable_corpus`.
+- **`changes`** takes any of these 20 fields. Changing a trade's quantity, price or amount can recalculate its price or amount.
+  - Can't be cleared: `event_type`, `trade_date`, `quantity`, `price`, `amount`, `fees`, `cost_known`.
+  - `""` or `null` clears: `acquired_on`, `employee_amount`, `employer_amount`, `voluntary_amount`, `taxable_corpus`, `vested_shares`, `withheld_shares`, `salary_tax_withheld`, `employer_tax_inr_per_share`, `rsu_vest_key`, `linked_vest_key`, `grant_number`, `vest_date`.
+- A foreign dividend's tax (`foreign_tax_withheld`, `dividend_tax_date`, `dividend_tax_country`) can't be edited this way.
+
 ### Permission presets & restore safety
 
 - **`read_only`** (`read`): query portfolio data only. Note: any token with `read` can send portfolio figures to whatever external AI provider your client uses.
@@ -119,7 +133,7 @@ Token management is in **Settings → Connected apps & AI** or via `chavanni mcp
   > Check my holdings via `get_holdings` and `get_reconcile_status`. If a stock split or ISIN change explains a unit mismatch, call `propose_corporate_action` with the exact ratio, ex-date, and exchange announcement URL/quote so I can review the before/after impact in Inbox.
 
 - **Bulk transaction fixes or duplicate cleanup (via `propose_transaction_changes`)**:
-  > List my FY 2024-25 equity trades via `list_events`. For every trade missing brokerage fees, match it against my contract note and call `propose_transaction_changes` with `op: "transaction_edit"`, exact `expected` values from `exact_*`, and the updated `fees` so I can review each diff, untick any row I want to skip, and approve or undo the whole batch in Inbox.
+  > List my FY 2024-25 equity trades via `list_events`. For every trade missing brokerage fees, match it against my contract note and call `propose_transaction_changes` with `op: "transaction_edit"`, `expected` copied from the row (numbers from `exact_*`), and the updated `fees` so I can review each diff, untick any row I want to skip, and approve or undo the whole batch in Inbox.
 
 ### Use your own agent for corporate actions
 
@@ -145,9 +159,9 @@ Every MCP read tool has a 1:1 REST mirror:
 - `GET /api/ext/pans`
 - `GET /api/ext/overview` (`pan_id`, `bucket`, `as_of`)
 - `GET /api/ext/data-health` (`pan_id`, `bucket`, `as_of`)
-- `GET /api/ext/holdings` (`pan_id`, `bucket`, `as_of`)
+- `GET /api/ext/holdings` (`pan_id`, `bucket`, `as_of`, `limit`, `offset`)
 - `GET /api/ext/unmatched-sales` (`pan_id`, `bucket`, `as_of`)
-- `GET /api/ext/lots` (`pan_id`, `instrument_id`, `bucket`, `as_of`)
+- `GET /api/ext/lots` (`pan_id`, `instrument_id`, `bucket`, `as_of`, `limit`, `offset`)
 - `GET /api/ext/events` (`pan_id`, `instrument_id`, `event_type`, `from_date`, `to_date`, `limit`, `offset`)
 - `GET /api/ext/reconcile` (`pan_id`, `bucket`)
 - `GET /api/ext/jobs` (`limit`)
@@ -155,7 +169,23 @@ Every MCP read tool has a 1:1 REST mirror:
 - `GET /api/ext/tax-harvesting` (`pan_id`, `fy`, `bucket`, `limit`)
 - `GET /api/ext/look-through` (`pan_id`, `bucket`, `as_of`, `top_n`, `min_overlap_pct`)
 - `GET /api/ext/income` (`pan_id`, `fy`)
+- `GET /api/ext/foreign-tax-worksheets` (`pan_id`, `fy`, `limit`, `offset`)
 - `GET /api/ext/corporate-action-feed` (`isin`, `symbol`, `exchange`, `category`, `from_date`, `to_date`, `held_only`, `limit`)
+
+`holdings`, `lots`, `events` and `foreign-tax-worksheets` come in pages, as [in MCP](#read-tools-strictly-read-only-require-read-permission).
+
+### Errors
+
+Every refusal is `{"detail": "..."}` with the reason in words:
+
+- `400`: a value is wrong, or a parameter or field name isn't known. The message lists the valid names.
+- `401`: no token, or it is unknown, revoked or expired.
+- `403`: the token is paused or lacks the permission.
+- `409`: the retry key was already used for other content.
+- `413`: the request is too large.
+- `503`: access for connected apps is turned off in Settings, or Chavanni is busy with another change and you can try again in a moment.
+
+`chavanni export-openapi` writes a description of every address, its fields and its errors.
 
 ### Write & operational endpoints
 
@@ -165,7 +195,7 @@ Every MCP read tool has a 1:1 REST mirror:
 | `POST /api/ext/submit/statement` | `submit` | Queues a `statement-v1` JSON payload in Inbox (shares retry-key namespace with MCP). |
 | `POST /api/ext/submit/file` | `submit` | Multipart upload of a `.pdf`, `.csv`, or `.xlsx` file (≤ 20 MiB). Rejects any `password` field; returns uniform `{submission_id, state: "queued", deduplicated}`. |
 | `POST /api/ext/propose/corporate-action` | `propose` | Queues corporate action proposals in Inbox. |
-| `POST /api/ext/propose/transaction-changes` | `propose` | Queues bulk transaction edit/delete proposals in Inbox. |
+| `POST /api/ext/propose/transaction-changes` | `propose` | Queues bulk transaction edit/delete proposals in Inbox, with [the same fields as MCP](#transaction-change-fields). |
 | `POST /api/ext/app-runs` | Any active token | Records a bounded run summary (coverage, counts, predefined error codes) shown as `Last seen ...` in Settings. |
 
 ### Opt-in CAS auto-apply & DKIM trust boundary

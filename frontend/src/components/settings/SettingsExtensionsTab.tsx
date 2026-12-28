@@ -12,11 +12,11 @@ import {
 } from "../ui/icons";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import type { components } from "../../api/schema";
-import { apiJson, dataModeHeaders } from "../../lib/api";
-import { ToggleSwitch } from "../common/ToggleSwitch";
+import { apiFetch, apiJson, dataModeHeaders } from "../../lib/api";
+import { formatIst } from "../../lib/istDate";
 import { PluginCardView } from "../overview/OverviewPluginCards";
 import { BrokerRecipesCard } from "./BrokerRecipesCard";
-import { Badge, Button, Callout, Card, Checkbox, Dialog, Input, NativeSelect } from "../ui";
+import { Badge, Button, Callout, Card, Checkbox, ConfirmDialog, Dialog, Input, NativeSelect, Switch } from "../ui";
 
 type SettingsSummaryResponse = components["schemas"]["SettingsSummaryResponse"];
 type PreferencesUpdateResponse = components["schemas"]["PreferencesUpdateResponse"];
@@ -26,7 +26,7 @@ type PluginPreviewResponse = components["schemas"]["PluginPreviewResponse"];
 type PluginActionResponse = components["schemas"]["PluginActionResponse"];
 type PluginGlobalToggleResponse = components["schemas"]["PluginGlobalToggleResponse"];
 
-export interface JobRunResultPayload {
+interface JobRunResultPayload {
   job_name: string;
   status: string;
   summary: Record<string, unknown>;
@@ -128,6 +128,16 @@ function formatProposerOutcome(res: JobRunResultPayload | void): {
   };
 }
 
+/** Such as "1 card, 2 alerts and 1 proposal", without the kinds it has none of. */
+function formatOutputCounts(cards: number, alerts: number, proposals: number): string {
+  const parts = ([[cards, "card"], [alerts, "alert"], [proposals, "proposal"]] as const)
+    .filter(([n]) => n > 0)
+    .map(([n, word]) => `${n} ${word}${n === 1 ? "" : "s"}`);
+  if (parts.length === 0) return "nothing to show";
+  const last = parts.pop();
+  return parts.length > 0 ? `${parts.join(", ")} and ${last}` : last!;
+}
+
 export const SettingsExtensionsTab: React.FC<SettingsExtensionsTabProps> = ({
   summary,
   sampleMode,
@@ -162,6 +172,9 @@ export const SettingsExtensionsTab: React.FC<SettingsExtensionsTabProps> = ({
   const [previewData, setPreviewData] = useState<PluginPreviewResponse | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
   const [previewErr, setPreviewErr] = useState<string | null>(null);
+
+  const [replaceUpload, setReplaceUpload] = useState<{ file: File; question: string } | null>(null);
+  const [removing, setRemoving] = useState<PluginDto | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -318,7 +331,11 @@ export const SettingsExtensionsTab: React.FC<SettingsExtensionsTabProps> = ({
         setErrMsg(`${plugin.name} run failed: ${res.run.error ?? "error"}`);
       } else {
         setStatusMsg(
-          `${plugin.name} finished in ${res.run?.duration_ms ?? 0} ms (${res.run?.cards_count ?? 0} card).`
+          `${plugin.name} returned ${formatOutputCounts(
+            res.run?.cards_count ?? 0,
+            res.run?.alerts_count ?? 0,
+            res.run?.proposals_count ?? 0
+          )}.`
         );
       }
       await onRefresh?.();
@@ -368,28 +385,35 @@ export const SettingsExtensionsTab: React.FC<SettingsExtensionsTabProps> = ({
     }
   };
 
-  const handleUploadZip = async (file: File) => {
+  const handleUploadZip = async (file: File, replace = false) => {
     setUploading(true);
     setErrMsg(null);
     setStatusMsg(null);
     try {
       const form = new FormData();
       form.append("file", file);
-      const res = await fetch("/api/extensions/plugins/upload", {
+      const res = await apiFetch(`/api/extensions/plugins/upload${replace ? "?replace=true" : ""}`, {
         method: "POST",
         headers: dataModeHeaders(),
         body: form,
         credentials: "same-origin",
       });
       const payload = await res.json().catch(() => ({}));
+      if (res.status === 409 && !replace && typeof payload?.detail === "string") {
+        setReplaceUpload({ file, question: payload.detail });
+        return;
+      }
       if (!res.ok) {
         throw new Error(typeof payload?.detail === "string" ? payload.detail : `Upload failed (${res.status})`);
       }
       const installed = payload as PluginDto;
       setStatusMsg(
-        `Installed "${installed.name}" (Unverified). Preview it on sample data before turning it on.`
+        replace
+          ? `Replaced with ${installed.name} ${installed.version}. Turn it on when you're ready.`
+          : `Installed "${installed.name}" (Unverified). Preview it on sample data before turning it on.`
       );
       await loadPlugins();
+      if (replace) await onRefresh?.();
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : "Failed to install plugin ZIP");
     } finally {
@@ -442,12 +466,12 @@ export const SettingsExtensionsTab: React.FC<SettingsExtensionsTabProps> = ({
             </p>
           </div>
           <div data-testid="plugins-global-toggle">
-            <ToggleSwitch
+            <Switch
               checked={pluginsEnabled}
               disabled={globalBusy}
               label={pluginsEnabled ? "Plugins on" : "All plugins off"}
-              ariaLabel="Enable sandboxed WASM plugins"
-              onChange={(next) => void handleGlobalToggle(next)}
+              aria-label="Enable sandboxed WASM plugins"
+              onCheckedChange={(next) => void handleGlobalToggle(next)}
             />
           </div>
         </div>
@@ -552,12 +576,12 @@ export const SettingsExtensionsTab: React.FC<SettingsExtensionsTabProps> = ({
                     </div>
 
                     <div data-testid={`plugin-toggle-${plugin.id}`}>
-                      <ToggleSwitch
+                      <Switch
                         checked={plugin.enabled}
                         disabled={isBusy}
                         label={plugin.enabled ? "On" : "Off"}
-                        ariaLabel={`Toggle ${plugin.name} plugin`}
-                        onChange={(next) => void handleTogglePlugin(plugin, next)}
+                        aria-label={`Toggle ${plugin.name} plugin`}
+                        onCheckedChange={(next) => void handleTogglePlugin(plugin, next)}
                       />
                     </div>
                   </div>
@@ -574,6 +598,13 @@ export const SettingsExtensionsTab: React.FC<SettingsExtensionsTabProps> = ({
                           : plugin.pause_reason}
                       </span>
                     </div>
+                  )}
+
+                  {(plugin.settings_reset ?? []).length > 0 && (
+                    <Callout tone="warning">
+                      This version doesn&rsquo;t accept your saved value for{" "}
+                      {plugin.settings_reset!.join(", ")}, so the default is used. Check Settings.
+                    </Callout>
                   )}
 
                   <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -639,7 +670,7 @@ export const SettingsExtensionsTab: React.FC<SettingsExtensionsTabProps> = ({
                         icon={<Trash2 />}
                         className="ml-auto"
                         disabled={isBusy}
-                        onClick={() => void handleRemovePlugin(plugin)}
+                        onClick={() => setRemoving(plugin)}
                       >
                         Remove
                       </Button>
@@ -750,7 +781,7 @@ export const SettingsExtensionsTab: React.FC<SettingsExtensionsTabProps> = ({
                         <span>
                           Last run:{" "}
                           <strong className="text-ink">
-                            {plugin.last_run_at ?? "Never"}
+                            {plugin.last_run_at ? formatIst(plugin.last_run_at) : "Never"}
                           </strong>
                         </span>
                         {plugin.last_run_duration_ms != null && (
@@ -771,13 +802,13 @@ export const SettingsExtensionsTab: React.FC<SettingsExtensionsTabProps> = ({
                         )}
                       </div>
                       {plugin.last_error && (
-                        <div className="text-error font-mono-code text-xs">
+                        <div className="text-error font-mono-code text-xs wrap-anywhere">
                           Error: {plugin.last_error}
                         </div>
                       )}
                       {plugin.last_logs && plugin.last_logs.length > 0 ? (
-                        <pre className="p-2 rounded-box bg-surface-sunken text-xs font-mono-code overflow-x-auto whitespace-pre-wrap">
-                          {plugin.last_logs.join("\n")}
+                        <pre className="p-2 rounded-box bg-surface-sunken text-xs font-mono-code whitespace-pre-wrap wrap-anywhere">
+                          {privacy ? "Hidden in privacy mode." : plugin.last_logs.join("\n")}
                         </pre>
                       ) : (
                         <div className="text-xs text-ink-muted">
@@ -807,15 +838,15 @@ export const SettingsExtensionsTab: React.FC<SettingsExtensionsTabProps> = ({
             <p className="text-sm text-ink-muted leading-relaxed">
               Reads downloaded NSE corporate-action files and BSE-only bhavcopy data to propose
               splits, bonuses, ISIN changes, and &ldquo;Needs details&rdquo; notices in{" "}
-              <strong>Inbox → Review</strong>. Every proposal waits for your approval and never
+              <strong>Inbox → To review</strong>. Every proposal waits for your approval and never
               edits your ledger on its own.
             </p>
           </div>
-          <ToggleSwitch
+          <Switch
             checked={proposerEnabled}
             label={proposerEnabled ? "On" : "Off"}
-            ariaLabel="Built-in corporate-action proposer"
-            onChange={async (next) => {
+            aria-label="Built-in corporate-action proposer"
+            onCheckedChange={async (next) => {
               setErrMsg(null);
               setStatusMsg(null);
               try {
@@ -894,6 +925,40 @@ export const SettingsExtensionsTab: React.FC<SettingsExtensionsTabProps> = ({
       {/* 4. Broker Recipes */}
       <BrokerRecipesCard onMessage={(m) => { setErrMsg(null); setStatusMsg(m); }} />
 
+      {replaceUpload && (
+        <ConfirmDialog
+          open
+          onOpenChange={(next) => {
+            if (!next) setReplaceUpload(null);
+          }}
+          title="Replace this plugin?"
+          description={replaceUpload.question}
+          confirmLabel="Replace"
+          onConfirm={() => {
+            const { file } = replaceUpload;
+            setReplaceUpload(null);
+            void handleUploadZip(file, true);
+          }}
+        />
+      )}
+      {removing && (
+        <ConfirmDialog
+          open
+          onOpenChange={(next) => {
+            if (!next) setRemoving(null);
+          }}
+          title={`Remove ${removing.name}?`}
+          description="Its settings and cards are deleted, and its alerts are closed. To update a plugin, install the new .zip instead."
+          confirmLabel="Remove"
+          tone="danger"
+          onConfirm={() => {
+            const plugin = removing;
+            setRemoving(null);
+            void handleRemovePlugin(plugin);
+          }}
+        />
+      )}
+
       {/* Preview / Enable Consent Dialog */}
       {modalPlugin && (
         <Dialog
@@ -964,7 +1029,7 @@ export const SettingsExtensionsTab: React.FC<SettingsExtensionsTabProps> = ({
               </div>
             )}
             {previewErr && (
-              <Callout tone="error">
+              <Callout tone="error" className="whitespace-pre-wrap wrap-anywhere">
                 {previewErr}
               </Callout>
             )}
@@ -983,11 +1048,35 @@ export const SettingsExtensionsTab: React.FC<SettingsExtensionsTabProps> = ({
                     pluginSource={modalPlugin.source}
                   />
                 ))}
-                {previewData.alerts.length > 0 && (
-                  <div className="p-3 rounded-box border border-rule bg-surface text-sm">
-                    <strong>Sample alerts ({previewData.alerts.length}):</strong>{" "}
-                    {previewData.alerts.map((a) => String(a.title ?? "")).join("; ")}
-                  </div>
+                {previewData.cards.length + previewData.alerts.length + previewData.proposals.length === 0 && (
+                  <p className="text-sm text-ink-muted">
+                    It returned no card, alert or proposal for the sample data.
+                  </p>
+                )}
+                {[
+                  { heading: "Sample alerts", lines: previewData.alerts.map((a) => String(a.title ?? "")) },
+                  {
+                    heading: "Sample proposals",
+                    lines: previewData.proposals.map((p) => String(p.title ?? "")),
+                  },
+                  { heading: "Logs", lines: previewData.logs },
+                ].map(
+                  ({ heading, lines }) =>
+                    lines.length > 0 && (
+                      <div
+                        key={heading}
+                        className="p-3 rounded-box border border-rule bg-surface text-sm wrap-anywhere"
+                      >
+                        <strong>
+                          {heading} ({lines.length})
+                        </strong>
+                        <ul className="list-disc pl-4">
+                          {lines.map((line, idx) => (
+                            <li key={idx}>{line}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )
                 )}
               </div>
             )}

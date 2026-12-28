@@ -26,26 +26,18 @@ from fastapi.testclient import TestClient
 
 from chavanni.core import clock
 from chavanni.core.analytics.income import compute_income
-from chavanni.core.config import Config
 from chavanni.core.db.connect import connect_rw, write_tx
-from chavanni.core.db.migrate import migrate
 from chavanni.core.ingest.pipeline import commit_import, preview_import
 from chavanni.core.ledger.engine import load_ledger
 from chavanni.core.ledger.mutations import delete_events
 from chavanni.mcp.server import create_mcp_server
 from chavanni.web.app import create_app
 from chavanni.web.auth import create_session, session_cookie_name
+from tests.support.app import fresh_db as _db
 
 PAN_A = "ABCDE1234F"
 PAN_B = "FGHIJ5678K"
 ORIGIN = {"Origin": "https://localhost"}
-
-
-def _db(tmp_path: Path) -> tuple[Config, sqlite3.Connection]:
-    cfg = Config.load(data_dir=tmp_path / "data", config_dir=tmp_path / "cfg")
-    cfg.ensure_dirs()
-    migrate(cfg.db_path)
-    return cfg, connect_rw(cfg.db_path)
 
 
 def _pan(conn: sqlite3.Connection, pan: str, label: str = "Test Person") -> None:
@@ -94,19 +86,31 @@ def _event(
     amount: str,
     *,
     source_kind: str = "manual",
+    currency: str | None = None,
 ) -> int:
     global _ev_seq
     _ev_seq += 1
+    if currency is None:
+        row = conn.execute("SELECT currency FROM instruments WHERE id = ?", (inst,)).fetchone()
+        currency = str(row["currency"] or "INR") if row is not None else "INR"
     return int(
         conn.execute(
             """
             INSERT INTO ledger_events (
                 event_type, account_id, instrument_id, trade_date, quantity, price, amount, fees,
-                source_kind, dedup_key, occurrence_index, detail, created_at
-            ) VALUES (?, ?, ?, ?, '1', '1', ?, '0', ?, ?, 0, '{}', '2026-01-01')
+                currency, source_kind, dedup_key, occurrence_index, detail, created_at
+            ) VALUES (?, ?, ?, ?, '1', '1', ?, '0', ?, ?, ?, 0, '{}', '2026-01-01')
             """,
-            (event_type, acc, inst, day, amount, source_kind, f"div-{_ev_seq}"),
+            (event_type, acc, inst, day, amount, currency, source_kind, f"div-{_ev_seq}"),
         ).lastrowid
+    )
+
+
+def _fx_rate(conn: sqlite3.Connection, day: str, rate: str, *, base: str = "USD") -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO fx_rates (base, quote, as_of, source, rate) "
+        "VALUES (?, 'INR', ?, 'manual', ?)",
+        (base, day, rate),
     )
 
 
@@ -547,21 +551,21 @@ def test_refused_income_label_request_changes_nothing(tmp_path: Path) -> None:
 
 
 def test_foreign_company_dividend_before_2020_is_taxable(tmp_path: Path) -> None:
-    """s.10(34) only exempts dividends referred to in s.115-O (domestic companies)."""
+    """s.10(34) only exempts dividends referred to in s.115-O (domestic companies); INR-stored foreign dividends count as taxable."""
     _cfg, conn = _db(tmp_path)
     with write_tx(conn):
         acc = _account(conn, PAN_A)
-        foreign = _instrument(conn, "equity", "Foreign Co", isin="US0000000001", currency="USD")
-        _event(conn, acc, foreign, "DIVIDEND", "2019-08-10", "1000.00")
+        foreign = _instrument(conn, "equity", "Foreign Co", isin="US0000000001", currency="INR")
+        _event(conn, acc, foreign, "DIVIDEND", "2019-08-10", "7000.00")
     conn.close()
     conn = connect_rw(_cfg.db_path)
     ledger = load_ledger(conn, as_of=date(2020, 3, 31))
     conn.close()
     inc = compute_income(ledger, "2019-20", pan=PAN_A)
-    assert inc.taxable_dividend == Decimal("1000.00")
+    assert inc.taxable_dividend == Decimal("7000.00")
     assert inc.exempt_dividend == Decimal("0.00")
     assert inc.not_verified is False
-    assert inc.events[0].taxable_amount == Decimal("1000.00")
+    assert inc.events[0].taxable_amount == Decimal("7000.00")
     assert inc.events[0].exempt_amount == Decimal("0.00")
 
 
@@ -600,10 +604,9 @@ def test_year_picker_reaches_back_to_the_first_active_transaction(
 @pytest.mark.parametrize(
     ("kind", "isin", "currency", "name", "section", "taxable", "status"),
     [
-        # Manual entries and CSV rows store every instrument in INR, so only the ISIN tells.
+        # Foreign ISINs recorded in INR keep counting as taxable under IFOS (#330).
         ("equity", "US0378331005", "INR", "Foreign Co", "IFOS", "1200000.00", "verified"),
-        ("equity", "INE111A01017", "USD", "Foreign Listing", "IFOS", "1200000.00", "verified"),
-        ("etf", "US78462F1030", "USD", "Foreign ETF", "IFOS", "1200000.00", "verified"),
+        ("etf", "US78462F1030", "INR", "Foreign ETF", "IFOS", "1200000.00", "verified"),
         ("equity", None, "INR", "Unknown Co", "IFOS", "1200000.00", "not_verified"),
         ("mutual_fund", None, "INR", "Unknown Fund", "IFOS", "1200000.00", "not_verified"),
         ("equity", "INE111A01017", "INR", "Company Ltd", "10(34) / 115BBDA", "200000.00", "not_verified"),
@@ -620,7 +623,11 @@ def test_exemption_needs_an_indian_payer(
     with write_tx(conn):
         acc = _account(conn, PAN_A)
         inst = _instrument(conn, kind, name, isin=isin, currency=currency)
-        _event(conn, acc, inst, "DIVIDEND", "2019-08-10", "1200000.00")
+        if currency != "INR":
+            _fx_rate(conn, "2019-08-10", "60.00", base=currency)
+            _event(conn, acc, inst, "DIVIDEND", "2019-08-10", "20000.00", currency=currency)
+        else:
+            _event(conn, acc, inst, "DIVIDEND", "2019-08-10", "1200000.00")
     ledger = load_ledger(conn)
     conn.close()
     for bucket in (None, "etfs", "stocks", "mutual_funds"):
@@ -634,24 +641,25 @@ def test_exemption_needs_an_indian_payer(
         assert any(n.status == "not_verified" for n in inc.rule_notes) is inc.not_verified
 
 
-def test_foreign_currency_dividend_event_is_taxable(tmp_path: Path) -> None:
+def test_foreign_currency_dividend_event_is_left_out_for_manual_tax(tmp_path: Path) -> None:
+    """Dividends recorded in another currency stay out of tax totals until residency is answered."""
     cfg, conn = _db(tmp_path)
     with write_tx(conn):
         acc = _account(conn, PAN_A)
-        inst = _instrument(conn, "equity", "Company Ltd", isin="INE111A01017")
-        eid = _event(conn, acc, inst, "DIVIDEND", "2018-09-12", "10000")
-        row = dict(conn.execute("SELECT * FROM ledger_events WHERE id = ?", (eid,)).fetchone())
-        row.update(id=eid + 1, currency="USD", dedup_key="usd")
-        conn.execute(
-            f"INSERT INTO ledger_events ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
-            tuple(row.values()),
-        )
+        inst_inr = _instrument(conn, "equity", "Company Ltd", isin="INE111A01017", currency="INR")
+        inst_usd = _instrument(conn, "equity", "Foreign Co", isin="US0378331005", currency="USD")
+        _fx_rate(conn, "2018-09-12", "72.00")
+        eid_inr = _event(conn, acc, inst_inr, "DIVIDEND", "2018-09-12", "10000")
+        eid_usd = _event(conn, acc, inst_usd, "DIVIDEND", "2018-09-12", "100", currency="USD")
     inc = compute_income(load_ledger(conn), "2018-19")
     conn.close()
     assert {e.event_id: (e.tax_bucket, e.taxable_amount) for e in inc.events} == {
-        eid: ("exempt_s10_34", Decimal("0")),
-        eid + 1: ("taxable_ifos", Decimal("10000.00")),
+        eid_inr: ("exempt_s10_34", Decimal("0")),
+        eid_usd: ("manual_foreign_income", None),
     }
+    assert inc.exempt_dividend == Decimal("10000.00")
+    assert inc.taxable_dividend == Decimal("0.00")
+    assert inc.quality.state == "incomplete"
 
 
 @pytest.mark.parametrize(

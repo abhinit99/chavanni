@@ -28,6 +28,7 @@ from typing import Any
 from chavanni.core.account_labels import account_label
 from chavanni.core.clock import today_ist
 from chavanni.core.db.connect import SCHEMA_VERSION, write_tx
+from chavanni.core.db.connect import schema_version as schema_version_of
 from chavanni.core.export_format import (
     ARCHIVE_FILES,
     EVENT_COLUMNS,
@@ -76,13 +77,14 @@ from chavanni.core.settings import (
 )
 
 MAX_UNCOMPRESSED_BYTES = 200 * 1024 * 1024
-COMPATIBLE_ARCHIVE_SCHEMA_VERSIONS: frozenset[int] = frozenset({1, 2, 3, 4, 5, 6, 7, SCHEMA_VERSION})
+COMPATIBLE_ARCHIVE_SCHEMA_VERSIONS: frozenset[int] = frozenset(range(1, SCHEMA_VERSION + 1))
 EXPORT_MARKER_PREFIX = "imported_ledger_export:"
 _ARCHIVE_EVENT_TYPES = ALLOWED_EVENT_TYPES | {"REVERSAL"}
 _ARCHIVE_INSTRUMENT_KINDS = ALLOWED_KINDS | {"benchmark"}
 
 _TABLE_ORDER: dict[str, str] = {
     "pans": "pan",
+    "tax_residency": "pan, fy",
     "accounts": "id",
     "account_links": "account_id, target_kind, instrument_id, id",
     "instruments": "id",
@@ -94,6 +96,7 @@ _TABLE_ORDER: dict[str, str] = {
     "statement_snapshots": "id",
     "statement_account_lists": "id",
     "prices": "instrument_id, as_of, source",
+    "fx_rates": "base, quote, as_of, source",
     "corporate_actions": "id",
     "instrument_links": "id",
     "scheme_classification": "instrument_id, effective_from",
@@ -110,6 +113,7 @@ _TABLE_ORDER: dict[str, str] = {
 # its CSV also carries readable account/instrument columns for the shared importer list.
 _TABLES: dict[str, tuple[str, tuple[str, ...]]] = {
     "pans": ("pans.csv", TABLE_COLUMNS["pans.csv"]),
+    "tax_residency": ("tax_residency.csv", TABLE_COLUMNS["tax_residency.csv"]),
     "accounts": ("accounts.csv", TABLE_COLUMNS["accounts.csv"]),
     "account_links": ("account_links.csv", TABLE_COLUMNS["account_links.csv"]),
     "instruments": ("instruments.csv", TABLE_COLUMNS["instruments.csv"]),
@@ -139,6 +143,7 @@ _TABLES: dict[str, tuple[str, tuple[str, ...]]] = {
         TABLE_COLUMNS["statement_account_lists.csv"],
     ),
     "prices": ("prices.csv", TABLE_COLUMNS["prices.csv"]),
+    "fx_rates": ("fx_rates.csv", TABLE_COLUMNS["fx_rates.csv"]),
     "corporate_actions": ("corporate_actions.csv", TABLE_COLUMNS["corporate_actions.csv"]),
     "instrument_links": ("instrument_links.csv", TABLE_COLUMNS["instrument_links.csv"]),
     "scheme_classification": (
@@ -294,6 +299,7 @@ def _event_rows(conn: sqlite3.Connection, *, include_save_keys: bool = True) -> 
             wide["asset_class"] = wide["nps_tier"] = ""
         wide["nps_charge"] = "true" if detail.get("nps_charge") else ""
         wide["nps_scheme_change"] = "true" if detail.get("nps_scheme_change") else ""
+        wide["change_amount"] = scalar_text(detail.get("change_amount"))
         wide["change_id"] = (
             str(detail.get("change_id") or "")
             if detail.get("nps_scheme_change")
@@ -336,11 +342,17 @@ def export_ledger_archive(conn: sqlite3.Connection) -> bytes:
                 f"WHERE key IN ({placeholders}) ORDER BY {_TABLE_ORDER[table]}",
                 allowed,
             ).fetchall()
+            row_dicts = [dict(r) for r in rows]
+        elif table == "fx_rates":
+            from chavanni.core.fx import export_fx_rate_rows
+
+            row_dicts = export_fx_rate_rows(conn)
         else:
             rows = conn.execute(
                 f"SELECT {', '.join(columns)} FROM {table} ORDER BY {_TABLE_ORDER[table]}"
             ).fetchall()
-        files[filename] = _csv_text(columns, [dict(r) for r in rows])
+            row_dicts = [dict(r) for r in rows]
+        files[filename] = _csv_text(columns, row_dicts)
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -417,6 +429,11 @@ def _parse_archive_csv(
                 raise IngestionError(
                     f"{filename} could not be read ({exc}). Nothing was saved."
                 ) from exc
+            if filename == "ledger_events.csv" and tuple(header) == tuple(
+                c for c in columns if c != "change_amount"
+            ):
+                # Older archives have no amount column. The ledger detail is authoritative.
+                columns = tuple(header)
             if tuple(header) != columns:
                 missing = [c for c in columns if c not in header]
                 unknown = [c for c in header if c not in columns]
@@ -573,7 +590,7 @@ def _parse_manifest(zf: zipfile.ZipFile) -> tuple[int, str, str, int, int]:
     schema_text = row["schema_version"]
     if not schema_text.isascii() or not schema_text.lstrip("-").isdigit():
         raise IngestionError(f"The ledger archive manifest has an invalid schema_version '{schema_text}'.")
-    schema_version = int(schema_text)
+    schema_version = schema_version_of(int(schema_text))
     if schema_version > SCHEMA_VERSION:
         raise IngestionError(
             f"The ledger archive was written for schema version {schema_version}, which is newer "
@@ -588,7 +605,7 @@ def _parse_manifest(zf: zipfile.ZipFile) -> tuple[int, str, str, int, int]:
     action_seq = _need_int(MANIFEST_FILE, 2, "user_actions_seq", row["user_actions_seq"])
     if commit_seq < 0 or action_seq < 0:
         raise IngestionError("The ledger archive manifest has a negative sequence number.")
-    return int(version_text), row["exported_at"], schema_text, commit_seq, action_seq
+    return int(version_text), row["exported_at"], str(schema_version), commit_seq, action_seq
 
 
 def parse_ledger_export(raw_bytes: bytes) -> ExportArchive:
@@ -648,7 +665,13 @@ def parse_ledger_export(raw_bytes: bytes) -> ExportArchive:
         try:
             version, exported_at, schema_version, commit_seq, action_seq = _parse_manifest(zf)
             schema_version_int = int(schema_version)
-            optional_files = {"broker_recipes.csv"} if schema_version_int < 3 else set()
+            optional_files = set()
+            if schema_version_int < 3:
+                optional_files.add("broker_recipes.csv")
+            if schema_version_int < 10:
+                optional_files.add("fx_rates.csv")
+            if schema_version_int < 13:
+                optional_files.add("tax_residency.csv")
             missing_files = sorted((ARCHIVE_FILES - optional_files) - names)
             if missing_files:
                 raise IngestionError(
@@ -678,6 +701,7 @@ def parse_ledger_export(raw_bytes: bytes) -> ExportArchive:
             ) from exc
     _validate_archive_references(tables)
     _validate_archive_nps(tables)
+    _validate_archive_rsu(tables)
     _validate_archive_custom(tables)
     return ExportArchive(
         format_version=version,
@@ -720,6 +744,24 @@ def _convert_table(
                 "is_primary": is_primary,
                 "created_at": _need_timestamp(file, index, "created_at", row["created_at"]),
                 "pan_id": _opt(row["pan_id"]),
+            }
+        elif table == "tax_residency":
+            from chavanni.core.ledger.engine import fy_bounds
+
+            answer = i("resident_ordinarily")
+            if answer not in (0, 1):
+                raise IngestionError(
+                    f"{file} line {index}: resident_ordinarily must be 0 or 1."
+                )
+            try:
+                fy_bounds(row["fy"])
+            except ValueError as exc:
+                raise IngestionError(f"{file} line {index}: {exc}") from exc
+            rec = {
+                "pan": row["pan"],
+                "fy": row["fy"].strip(),
+                "resident_ordinarily": answer,
+                "updated_at": _need_timestamp(file, index, "updated_at", row["updated_at"]),
             }
         elif table == "accounts":
             rec = {
@@ -768,10 +810,21 @@ def _convert_table(
                 raise IngestionError(
                     f"{file} line {index}: kind is an unknown instrument kind '{kind}'."
                 )
-            from chavanni.core.ingest.instrument_kind import kind_for_isin
+            from chavanni.core.ingest.instrument_kind import is_mislabelled_gold_bond, kind_for_isin
 
             kind = kind_for_isin(kind, row["isin"])
+            if is_mislabelled_gold_bond(kind, row["isin"], row["name"], row["ticker"]):
+                kind = "custom"
             metadata = _need_json(file, index, "metadata", row["metadata"], kind=dict)
+            meta_parsed = json.loads(metadata or "{}")
+            if "indian_listed" in meta_parsed and not isinstance(meta_parsed["indian_listed"], bool):
+                raise IngestionError(
+                    f"{file} line {index}: metadata.indian_listed must be true or false."
+                )
+            if "company_share" in meta_parsed and not isinstance(meta_parsed["company_share"], bool):
+                raise IngestionError(
+                    f"{file} line {index}: metadata.company_share must be true or false."
+                )
             if kind == "nps":
                 from chavanni.core.nps import normalize_scheme_name, parse_nps_metadata
 
@@ -995,6 +1048,36 @@ def _convert_table(
                 "fmv": nonneg("fmv"),
                 "source": row["source"],
             }
+        elif table == "fx_rates":
+            from chavanni.core.fx import (
+                ALLOWED_DB_FX_SOURCES,
+                DEFAULT_QUOTE,
+                SUPPORTED_FX_BASES,
+            )
+
+            fx_base = row["base"].strip().upper()
+            fx_quote = row["quote"].strip().upper()
+            fx_source = row["source"].strip()
+            if fx_base not in SUPPORTED_FX_BASES:
+                raise IngestionError(
+                    f"{file} line {index}: unsupported currency {row['base']!r}."
+                )
+            if fx_quote != DEFAULT_QUOTE:
+                raise IngestionError(
+                    f"{file} line {index}: unsupported quote currency {row['quote']!r}."
+                )
+            if fx_source not in ALLOWED_DB_FX_SOURCES:
+                raise IngestionError(
+                    f"{file} line {index}: unsupported fx rate source {row['source']!r}."
+                )
+            rec = {
+                "base": fx_base,
+                "quote": fx_quote,
+                "as_of": d("as_of"),
+                "source": fx_source,
+                "rate": pos("rate"),
+                "source_ref": _opt(row["source_ref"]),
+            }
         elif table == "mf_portfolio_holdings":
             is_hedged = i("is_hedged")
             if is_hedged not in (0, 1):
@@ -1175,11 +1258,18 @@ def _convert_events(rows: list[dict[str, str]]) -> list[dict[str, Any]]:
                 number = Decimal(str(raw_value))
             except InvalidOperation as exc:
                 raise IngestionError(
-                    f"{file} line {index}: detail_json.{key} must be a non-negative decimal number."
+                    f"{file} line {index}: detail_json.{key} must be a decimal number."
                 ) from exc
-            if not number.is_finite() or number < 0 or number > Decimal("1000000000000000"):
+            # A broker's STT credit is stored as a negative charge, as fees are.
+            can_be_negative = key == "stt"
+            if (
+                not number.is_finite()
+                or abs(number) > Decimal("1000000000000000")
+                or (number < 0 and not can_be_negative)
+            ):
+                wanted = "decimal" if can_be_negative else "non-negative decimal"
                 raise IngestionError(
-                    f"{file} line {index}: detail_json.{key} must be a non-negative decimal number."
+                    f"{file} line {index}: detail_json.{key} must be a {wanted} number."
                 )
         _need_date(file, index, "original_acq_date", row["original_acq_date"], nullable=True)
         qty = _need_nonnegative_decimal(file, index, "quantity", row["quantity"])
@@ -1312,7 +1402,6 @@ def _validate_archive_custom(tables: dict[str, list[dict[str, Any]]]) -> None:
                 event_type=event_type,
                 instrument_kind="custom",
                 quantity=qty,
-                amount=amt,
             )
             if str(event_type).strip().upper() == "VALUATION":
                 expected = custom_valuation_price(amt, qty)
@@ -1345,6 +1434,7 @@ def _validate_archive_nps(tables: dict[str, list[dict[str, Any]]]) -> None:
             inst_tier[int(r["id"])] = str(meta["tier"]).upper()
     acc_kind = {int(r["id"]): str(r["kind"]) for r in tables["accounts"]}
     acc_owner = {int(r["id"]): r["owner_pan"] for r in tables["accounts"]}
+    acc_pran = {int(r["id"]): r["external_id"] for r in tables["accounts"]}
     today = today_ist()
     for row in tables["prices"]:
         if inst_kind.get(int(row["instrument_id"])) != "nps":
@@ -1390,6 +1480,7 @@ def _validate_archive_nps(tables: dict[str, list[dict[str, Any]]]) -> None:
                 "account_id": aid,
                 "instrument_id": iid,
                 "owner_pan": acc_owner.get(aid),
+                "pran": acc_pran.get(aid),
                 "kind": "nps",
                 "tier": inst_tier.get(iid),
             }
@@ -1400,12 +1491,63 @@ def _validate_archive_nps(tables: dict[str, list[dict[str, Any]]]) -> None:
         raise IngestionError(f"ledger_events.csv: {exc}") from exc
 
 
+def _validate_archive_rsu(tables: dict[str, list[dict[str, Any]]]) -> None:
+    """Validate RSU vest and cover-sale detail fields on active rows (missing vests allowed)."""
+    from chavanni.core.rsu import RSU_ALL_DETAIL_KEYS, validate_rsu_detail
+
+    reversed_ids = {
+        int(row["related_event_id"])
+        for row in tables["ledger_events"]
+        if str(row.get("event_type") or "") == "REVERSAL"
+        and row.get("related_event_id") is not None
+    }
+    for row in tables["ledger_events"]:
+        ev_type = str(row.get("event_type") or "")
+        if ev_type == "REVERSAL" or int(row["id"]) in reversed_ids:
+            continue
+        raw_det = row.get("detail")
+        if not raw_det:
+            continue
+        try:
+            det = json.loads(str(raw_det)) if isinstance(raw_det, str) else raw_det
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(det, dict) or not any(
+            det.get(k) not in (None, "") for k in RSU_ALL_DETAIL_KEYS
+        ):
+            continue
+        try:
+            qty = Decimal(str(row["quantity"]))
+            validate_rsu_detail(
+                event_type=ev_type,
+                quantity=qty,
+                detail=det,
+                currency=str(row.get("currency") or "INR"),
+            )
+        except (ValueError, InvalidOperation) as exc:
+            raise IngestionError(
+                f"ledger_events.csv: RSU row #{row['id']} ({ev_type}): {exc}"
+            ) from exc
+
+
 def _validate_archive_references(tables: dict[str, list[dict[str, Any]]]) -> None:
     pans = {r["pan"] for r in tables["pans"]}
     accounts = {r["id"] for r in tables["accounts"]}
     instruments = {r["id"] for r in tables["instruments"]}
     import_files = {r["id"] for r in tables["import_files"]}
     events = {r["id"] for r in tables["ledger_events"]}
+    answered_years: set[tuple[str, str]] = set()
+    for answer in tables["tax_residency"]:
+        if answer["pan"] not in pans:
+            raise IngestionError(
+                "The ledger archive is damaged: a tax residency answer names an unknown PAN."
+            )
+        answered = (answer["pan"], answer["fy"])
+        if answered in answered_years:
+            raise IngestionError(
+                "The ledger archive is damaged: a tax residency answer is repeated for one tax year."
+            )
+        answered_years.add(answered)
     for acc in tables["accounts"]:
         if acc["owner_pan"] is not None and acc["owner_pan"] not in pans:
             raise IngestionError(
@@ -1519,6 +1661,12 @@ def _validate_archive_references(tables: dict[str, list[dict[str, Any]]]) -> Non
             raise IngestionError(
                 "The ledger archive is damaged: an account link must join accounts of the same holder."
             )
+    instrument_rows = {int(row["id"]): row for row in tables["instruments"]}
+    reversed_event_ids = {
+        int(ev["related_event_id"])
+        for ev in tables["ledger_events"]
+        if str(ev.get("event_type") or "") == "REVERSAL" and ev.get("related_event_id") is not None
+    }
     for ev in tables["ledger_events"]:
         if ev["account_id"] not in accounts:
             raise IngestionError(
@@ -1545,6 +1693,35 @@ def _validate_archive_references(tables: dict[str, list[dict[str, Any]]]) -> Non
             )
         except (TypeError, ValueError):
             detail_obj = {}
+        if (
+            str(ev.get("event_type") or "") != "REVERSAL"
+            and int(ev["id"]) not in reversed_event_ids
+        ):
+            from chavanni.core.ledger.models import validate_event_currency_and_detail
+            from chavanni.core.ledger.mutations import validate_foreign_dividend_fields
+
+            inst_row = instrument_rows[int(ev["instrument_id"])]
+            try:
+                validate_event_currency_and_detail(
+                    event_currency=str(ev.get("currency") or "INR"),
+                    instrument_currency=str(inst_row.get("currency") or "INR"),
+                    instrument_kind=str(inst_row.get("kind") or ""),
+                    detail=detail_obj if isinstance(detail_obj, dict) else None,
+                )
+                if isinstance(detail_obj, dict) and any(
+                    k in detail_obj
+                    for k in ("foreign_tax_withheld", "dividend_tax_date", "dividend_tax_country")
+                ):
+                    validate_foreign_dividend_fields(
+                        event_type=str(ev.get("event_type") or ""),
+                        gross_amount=Decimal(str(ev.get("amount") or "0")),
+                        foreign_tax_withheld=detail_obj.get("foreign_tax_withheld"),
+                        dividend_tax_date=detail_obj.get("dividend_tax_date"),
+                        dividend_tax_country=detail_obj.get("dividend_tax_country"),
+                        allow_future_date=True,
+                    )
+            except (ValueError, InvalidOperation) as exc:
+                raise IngestionError(f"The ledger archive is damaged: {exc}") from exc
         if isinstance(detail_obj, dict):
             for key in ("_row_index", "row_index"):
                 if key in detail_obj:
@@ -1961,6 +2138,7 @@ def build_export_preview(
                 dedup_key=parsed_event.dedup_key,
                 occurrence_index=parsed_event.occurrence_index,
                 event=parsed_event,
+                instrument_kind=inst["kind"],
                 row_index=row_index,
                 conflicting_event_id=None,
             )
@@ -2041,13 +2219,14 @@ def build_export_preview(
     )
 
 
-_FEED_METADATA_KEYS = frozenset({"amfi_name"})
+_FEED_METADATA_KEYS = frozenset({"amfi_name", "amfi_plan"})
 
 
 def _is_empty_database(conn: sqlite3.Connection) -> bool:
     """No user-entered or imported data; feed instruments/prices, jobs and settings do not count."""
     checks = (
         ("pans", ""),
+        ("tax_residency", ""),
         ("accounts", ""),
         ("account_links", ""),
         ("ledger_events", ""),
@@ -2066,11 +2245,12 @@ def _is_empty_database(conn: sqlite3.Connection) -> bool:
         ("user_actions", ""),
         ("saved_records", ""),
         ("nav_2018_01_31", "WHERE source = 'user'"),
+        ("fx_rates", "WHERE source = 'manual'"),
     )
     for table, where in checks:
         if conn.execute(f"SELECT 1 FROM {table} {where} LIMIT 1").fetchone() is not None:
             return False
-    # `sync-nav` saves AMFI's name on every fund in its list. Any other detail was entered.
+    # `sync-nav` saves AMFI's name and plan on funds in its list. Any other detail was entered.
     for (raw,) in conn.execute(
         "SELECT DISTINCT metadata FROM instruments WHERE metadata NOT IN ('{}', '', 'null')"
     ):
@@ -2134,10 +2314,13 @@ def commit_ledger_export(
             ).fetchall()
             # Settings from the archive win, and feed-only rows are cleared so the archive's ids fit.
             conn.execute("DELETE FROM prices")
+            conn.execute("DELETE FROM fx_rates")
             conn.execute("DELETE FROM nav_2018_01_31")
             conn.execute("DELETE FROM mf_portfolio_holdings")
             conn.execute("DELETE FROM price_feed_candidates")
             conn.execute("DELETE FROM corporate_action_feed")
+            conn.execute("DELETE FROM dividend_announcements")
+            conn.execute("DELETE FROM dividend_announcement_files")
             conn.execute("DELETE FROM bse_scrip_registry")
             conn.execute("DELETE FROM nse_bhavcopy_isins")
             conn.execute("DELETE FROM scheme_classification")
@@ -2153,6 +2336,12 @@ def commit_ledger_export(
             conn.execute("DELETE FROM plugin_state")
             conn.execute("DELETE FROM user_plugins")
             _insert_rows(conn, "pans", TABLE_COLUMNS["pans.csv"], tables["pans"])
+            _insert_rows(
+                conn,
+                "tax_residency",
+                TABLE_COLUMNS["tax_residency.csv"],
+                tables["tax_residency"],
+            )
             accounts = [dict(r) for r in tables["accounts"]]
             for row in accounts:
                 row["superseded_by"] = None
@@ -2196,7 +2385,32 @@ def commit_ledger_export(
                 TABLE_COLUMNS["broker_recipes.csv"],
                 tables["broker_recipes"],
             )
+            # All live events passed currency validation above; only already-reversed legacy
+            # mismatched rows can still differ from their instrument's currency in append-only
+            # history. Temporarily lift and restore the insert trigger inside this atomic tx only
+            # when such reversed legacy rows are present.
+            inst_ccy_by_id = {
+                int(r["id"]): (str(r.get("currency") or "INR").strip().upper() or "INR")
+                for r in tables["instruments"]
+            }
+            has_reversed_legacy_mismatch = any(
+                str(ev.get("event_type") or "") != "REVERSAL"
+                and (str(ev.get("currency") or "INR").strip().upper() or "INR")
+                != inst_ccy_by_id.get(int(ev["instrument_id"]), "INR")
+                for ev in tables["ledger_events"]
+            )
+            saved_trigger_sql: str | None = None
+            if has_reversed_legacy_mismatch:
+                trg_row = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'trigger' "
+                    "AND name = 'trg_ledger_events_currency_match'"
+                ).fetchone()
+                if trg_row is not None and trg_row["sql"]:
+                    saved_trigger_sql = str(trg_row["sql"])
+                    conn.execute("DROP TRIGGER trg_ledger_events_currency_match")
             _insert_rows(conn, "ledger_events", _DB_COLUMNS_EVENTS, tables["ledger_events"])
+            if saved_trigger_sql is not None:
+                conn.execute(saved_trigger_sql)
             _insert_rows(
                 conn,
                 "statement_snapshots",
@@ -2210,6 +2424,7 @@ def commit_ledger_export(
                 tables["statement_account_lists"],
             )
             _insert_rows(conn, "prices", TABLE_COLUMNS["prices.csv"], tables["prices"])
+            _insert_rows(conn, "fx_rates", TABLE_COLUMNS["fx_rates.csv"], tables["fx_rates"])
             _insert_rows(
                 conn,
                 "corporate_actions",

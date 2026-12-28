@@ -7,9 +7,16 @@ import hashlib
 import json
 import sqlite3
 from collections import defaultdict
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from datetime import UTC, date, datetime
-from decimal import Decimal
+from decimal import (
+    ROUND_HALF_UP,
+    Decimal,
+    DecimalException,
+    InvalidOperation,
+    Underflow,
+    localcontext,
+)
 
 from chavanni.core.account_labels import account_label as format_account_label
 from chavanni.core.clock import today_ist
@@ -38,7 +45,6 @@ from chavanni.core.ingest.depository import (
     own_demat_credit_sources,
     own_demat_held_units,
     own_demat_question_reason,
-    qty_text,
     snapshot_without_rows,
     trade_text,
 )
@@ -63,6 +69,7 @@ from chavanni.core.ingest.models import (
     compute_dedup_key,
 )
 from chavanni.core.ingest.parsers import mapped
+from chavanni.core.ingest.parsers.schwab import SCHWAB_SOURCE_KINDS
 from chavanni.core.ingest.pipeline.commit import (
     _import_transaction,
 )
@@ -104,10 +111,17 @@ from chavanni.core.ledger.fixed_deposits import (
 )
 from chavanni.core.ledger.fmv_2018 import listed_fmv_for_isin
 from chavanni.core.ledger.isin_history import link_resolution
-from chavanni.core.ledger.models import Ledger, MatchedMove, ReplayResult, is_etf_instrument
+from chavanni.core.ledger.models import (
+    Ledger,
+    MatchedMove,
+    ReplayResult,
+    is_etf_instrument,
+    moves_by_credit,
+)
 from chavanni.core.ledger.mutations import (
     list_ignored_instruments,
     match_ignored_instrument,
+    number_range_problem,
 )
 from chavanni.core.ledger.quality import (
     statement_display_amount,
@@ -121,9 +135,9 @@ from chavanni.core.ledger_export import (
     parse_ledger_export,
 )
 from chavanni.core.log_redaction import redact_text
+from chavanni.core.number_format import format_inr, format_units
 from chavanni.core.secrets import get_secret, list_secret_names
 from chavanni.core.tax.bonus_stripping import statement_bonus_preview_messages
-from chavanni.core.tax.rules import format_inr as format_inr_text
 
 
 def _with_corporate_action_counterparts(conn: sqlite3.Connection, ids: set[int]) -> set[int]:
@@ -187,6 +201,106 @@ def _refuse_long_names(stmt: ParsedStatement) -> None:
                 )
 
 
+def _refuse_out_of_range_numbers(stmt: ParsedStatement) -> None:
+    """Refuse a number the ledger export can't read back; once saved, undo can't remove its row."""
+
+    def check(label: str, value: Decimal, instrument_key: str, on: date) -> None:
+        problem = number_range_problem(value)
+        if problem is None:
+            return
+        inst = stmt.instruments.get(instrument_key)
+        raise IngestionError(
+            f"The {label} for {inst.name if inst else instrument_key} on {on.isoformat()} "
+            f"{problem}. Check that row in the file and try again. Nothing was saved."
+        )
+
+    for ev in (*stmt.events, *stmt.cancelled):
+        numbers = [
+            ("quantity", ev.quantity),
+            ("price", ev.price),
+            ("amount", ev.amount),
+            ("fees", ev.fees),
+        ]
+        # CAS keeps STT apart from fees.
+        if ev.detail.get("stt"):
+            numbers.append(("STT", Decimal(str(ev.detail["stt"]))))
+        for label, value in numbers:
+            check(label, value, ev.instrument_key, ev.trade_date)
+    for snap in stmt.snapshots:
+        check("reported units", snap.reported_units, snap.instrument_key, snap.as_of)
+        if snap.reported_value is not None:
+            check("reported value", snap.reported_value, snap.instrument_key, snap.as_of)
+
+
+def _refuse_blank_isin_beside_isin(
+    conn: sqlite3.Connection,
+    instruments: Mapping[str, ParsedInstrument],
+    unsettled: Iterable[str],
+) -> None:
+    """Refuse rows that would become a second share beside rows of the same symbol with an ISIN.
+
+    The ISIN is not filled in for them: one match in a file is no proof, as a split changes it.
+    """
+    from chavanni.core.ledger.isin_history import stored_instrument_row_by_isin
+    from chavanni.core.ledger.listing import _normalize_ticker
+    from chavanni.core.ledger.models import normalize_currency
+
+    def _shares(inst: ParsedInstrument) -> list[tuple[str, str, str]]:
+        kind = "equity" if inst.kind == "etf" else inst.kind
+        currency = normalize_currency(inst.currency)
+        symbols = map(_normalize_ticker, (inst.ticker, *inst.other_tickers))
+        return [(symbol, kind, currency) for symbol in symbols if symbol]
+
+    isins: dict[tuple[str, str, str], set[str]] = defaultdict(set)
+    codes_with_isin: set[str] = set()
+    for inst in instruments.values():
+        if not inst.isin:
+            continue
+        for share in _shares(inst):
+            isins[share].add(inst.isin.strip().upper())
+        if inst.amfi_code:
+            # A saved share never gains a code, so it must have this one already.
+            stored = stored_instrument_row_by_isin(conn, inst.isin)
+            if stored is None or stored["amfi_code"] == inst.amfi_code:
+                codes_with_isin.add(inst.amfi_code)
+    refused: dict[str, set[str]] = defaultdict(set)
+    for key in unsettled:
+        inst = instruments[key]
+        if inst.isin or inst.different_share:
+            continue
+        beside = {share[0]: isins[share] for share in _shares(inst) if share in isins}
+        if not beside:
+            continue
+        saved = _find_existing_instrument(conn, inst)
+        # An AMFI code that a share with an ISIN has puts these rows on that share.
+        if inst.amfi_code and (
+            inst.amfi_code in codes_with_isin or (saved is not None and saved["isin"])
+        ):
+            continue
+        # Rows that go to a saved share without an ISIN split off nothing new, as long as every
+        # ISIN beside them has its own share already.
+        if (
+            saved is not None
+            and not saved["isin"]
+            and all(
+                stored_instrument_row_by_isin(conn, isin) is not None
+                for found in beside.values()
+                for isin in found
+            )
+        ):
+            continue
+        for symbol, found in beside.items():
+            refused[symbol] |= found
+    if refused:
+        named = "; ".join(f"{t} ({', '.join(sorted(v))})" for t, v in sorted(refused.items()))
+        raise IngestionError(
+            f"Rows without an ISIN have the same symbol as rows with one: {named}. Nothing was "
+            "saved. Fill in the ISIN on those rows (the one that applied on the trade date) and "
+            "import the file again. If you already imported these trades, undo that import first, "
+            "or they will be counted twice."
+        )
+
+
 def detect_and_parse(
     raw_bytes: bytes,
     filename: str,
@@ -196,20 +310,30 @@ def detect_and_parse(
     mapping: Mapping[str, object] | None = None,
     recipe_id: str | None = None,
     conn: sqlite3.Connection | None = None,
-    from_saved_mapping: bool = False,
 ) -> ParsedStatement:
     """Detect statement format from explicit override or extension/content and parse."""
-    stmt = _detect_and_parse(
-        raw_bytes,
-        filename,
-        password=password,
-        source_kind=source_kind,
-        mapping=mapping,
-        recipe_id=recipe_id,
-        conn=conn,
-        from_saved_mapping=from_saved_mapping,
-    )
+    try:
+        with localcontext() as ctx:
+            # Fail at the first sum on a number such as 1e999999, before it is written out in full
+            # for a dedup key, and never let a tiny one quietly become zero.
+            ctx.Emax, ctx.Emin = 1024, -1024
+            ctx.traps[Underflow] = True
+            stmt = _detect_and_parse(
+                raw_bytes,
+                filename,
+                password=password,
+                source_kind=source_kind,
+                mapping=mapping,
+                recipe_id=recipe_id,
+                conn=conn,
+            )
+    except DecimalException as exc:
+        raise IngestionError(
+            "A number in this file can't be read or is out of range. Check its quantities, prices "
+            "and amounts and try again. Nothing was saved."
+        ) from exc
     _refuse_long_names(stmt)
+    _refuse_out_of_range_numbers(stmt)
     return stmt
 
 
@@ -222,7 +346,6 @@ def _detect_and_parse(
     mapping: Mapping[str, object] | None,
     recipe_id: str | None,
     conn: sqlite3.Connection | None,
-    from_saved_mapping: bool,
 ) -> ParsedStatement:
     if len(raw_bytes) > MAX_UPLOAD_BYTES:
         raise IngestionError(f"File exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB upload cap.")
@@ -235,7 +358,6 @@ def _detect_and_parse(
         context = mapped.MappingParseContext(
             conn=conn,
             mapping=mapping,
-            saved_mapping=from_saved_mapping,
         )
         return parser_registry.parse(
             detection,
@@ -290,7 +412,7 @@ def _detect_and_parse(
 def _same_decimal(a: object, b: object) -> bool:
     try:
         return Decimal(str(a)) == Decimal(str(b))
-    except Exception:  # noqa: BLE001
+    except InvalidOperation:
         return str(a).strip() == str(b).strip()
 
 
@@ -305,7 +427,33 @@ def _epf_duplicate_reason(
         if str(detail.get(key) or "").strip()
     ]
     has_taxable = str(detail.get("taxable_corpus") or "").strip() != ""
-    if not split_keys and not has_taxable:
+    foreign_div_keys = (
+        [
+            key
+            for key in ("foreign_tax_withheld", "dividend_tax_date", "dividend_tax_country")
+            if str(detail.get(key) or "").strip()
+        ]
+        if ev.event_type == "DIVIDEND"
+        else []
+    )
+    rsu_detail_keys = (
+        [
+            key
+            for key in (
+                "vested_shares",
+                "withheld_shares",
+                "salary_tax_withheld",
+                "employer_tax_inr_per_share",
+                "grant_number",
+                "vest_date",
+                "vest_period",
+            )
+            if str(detail.get(key) or "").strip()
+        ]
+        if ev.event_type == "RSU_VEST"
+        else []
+    )
+    if not split_keys and not has_taxable and not foreign_div_keys and not rsu_detail_keys:
         return base_reason
     row = conn.execute("SELECT detail FROM ledger_events WHERE id = ?", (held_id,)).fetchone()
     try:
@@ -341,6 +489,69 @@ def _epf_duplicate_reason(
                 "The taxable-corpus part in this file won't be saved because this opening "
                 "balance is already in your ledger. Edit the opening balance under "
                 f"Holdings → Ledger events to {verb} it."
+            )
+    if foreign_div_keys:
+        same_div = True
+        for key in foreign_div_keys:
+            if key not in existing:
+                same_div = False
+                break
+            if key == "foreign_tax_withheld":
+                if not _same_decimal(existing.get(key), detail.get(key)):
+                    same_div = False
+                    break
+            else:
+                if str(existing.get(key) or "").strip() != str(detail.get(key) or "").strip():
+                    same_div = False
+                    break
+        if same_div:
+            notes.append("The foreign tax withheld details match the saved dividend.")
+        else:
+            verb = (
+                "change"
+                if any(
+                    k in existing
+                    for k in ("foreign_tax_withheld", "dividend_tax_date", "dividend_tax_country")
+                )
+                else "add"
+            )
+            notes.append(
+                "The foreign tax withheld details in this file won't be saved because this "
+                "dividend is already in your ledger. Edit the dividend under "
+                f"Holdings → Ledger events to {verb} them."
+            )
+    if rsu_detail_keys:
+        rsu_decimal_keys = {
+            "vested_shares",
+            "withheld_shares",
+            "salary_tax_withheld",
+            "employer_tax_inr_per_share",
+        }
+        same_rsu = True
+        for key in rsu_detail_keys:
+            if key not in existing:
+                same_rsu = False
+                break
+            if key in rsu_decimal_keys:
+                if not _same_decimal(existing.get(key), detail.get(key)):
+                    same_rsu = False
+                    break
+            else:
+                if str(existing.get(key) or "").strip() != str(detail.get(key) or "").strip():
+                    same_rsu = False
+                    break
+        if same_rsu:
+            notes.append("The RSU vest details match the saved vest.")
+        else:
+            verb = (
+                "change"
+                if any(k in existing for k in rsu_detail_keys)
+                else "add"
+            )
+            notes.append(
+                "The RSU vest details in this file won't be saved because this vest is already "
+                "in your ledger. Edit the vest under Holdings → Ledger events to "
+                f"{verb} them."
             )
     return f"Duplicate: {base_reason[0].lower() + base_reason[1:]} {' '.join(notes)}"
 
@@ -392,6 +603,14 @@ _KIND_LABELS = {
 }
 
 
+def _saved_amount(row: sqlite3.Row) -> str:
+    """A saved row's amount in its own currency, with paise or cents."""
+    amount = Decimal(str(row["amount"]))
+    if row["currency"] == "INR":
+        return format_inr(amount, 2)
+    return f"${amount.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):,}"
+
+
 def _kind_label(kind: str) -> str:
     return _KIND_LABELS.get(str(kind or "").strip().lower(), str(kind or ""))
 
@@ -405,27 +624,14 @@ def _known_app_kind(conn: sqlite3.Connection, inst: object) -> str | None:
     ticker = str(getattr(inst, "ticker", "") or "")
     etf_like = "ETF" in name.upper() or "BEES" in name.upper()
     if not etf_like:
-        try:
-            etf_like = bool(
-                is_etf_instrument(
-                    kind="mutual_fund",
-                    name=name,
-                    ticker=ticker,
-                    isin=isin,
-                )
-            )
-        except Exception:
-            etf_like = False
+        etf_like = is_etf_instrument(kind="mutual_fund", name=name, ticker=ticker, isin=isin)
     if listed_fmv_for_isin(isin) is not None:
         # The 2018 list holds shares and exchange-traded units; an INF ISIN is never a share.
         return "etf" if etf_like or isin.startswith("INF") else "equity"
-    try:
-        found = conn.execute(
-            "SELECT kind FROM price_feed_candidates WHERE upper(isin) = ? ORDER BY trade_date DESC LIMIT 1",
-            (isin,),
-        ).fetchone()
-    except sqlite3.Error:
-        found = None
+    found = conn.execute(
+        "SELECT kind FROM price_feed_candidates WHERE upper(isin) = ? ORDER BY trade_date DESC LIMIT 1",
+        (isin,),
+    ).fetchone()
     if found is not None and str(found["kind"] or "").lower() in (
         "equity",
         "etf",
@@ -439,7 +645,7 @@ def _known_app_kind(conn: sqlite3.Connection, inst: object) -> str | None:
             with MFISINDb() as isin_db:
                 if isin_db.direct_isin_lookup(isin):
                     return "etf" if etf_like else "mutual_fund"
-        except Exception:
+        except Exception:  # the bundled fund list is only a hint
             pass
     return None
 
@@ -550,6 +756,9 @@ def preview_import(
     recipe_id: str | None = None,
     account_pins: Mapping[str, int] | None = None,
     fd_instrument_pins: Mapping[str, int] | None = None,
+    instrument_pins: Mapping[str, int] | None = None,
+    instrument_answers: Mapping[str, str] | None = None,
+    is_reread: bool = False,
 ) -> ImportPreview:
     """Pure read-only preview: classifies +New, =Duplicate, !Conflict and PAN confirmations."""
     confirmations = clean_confirmations(pan_confirmations)
@@ -582,6 +791,9 @@ def preview_import(
         account_overrides=account_overrides,
         account_pins=account_pins,
         fd_instrument_pins=fd_instrument_pins,
+        instrument_pins=instrument_pins,
+        instrument_answers=instrument_answers,
+        is_reread=is_reread,
     )
 
 
@@ -597,6 +809,9 @@ def preview_statement(
     account_overrides: Mapping[str, int] | None = None,
     account_pins: Mapping[str, int] | None = None,
     fd_instrument_pins: Mapping[str, int] | None = None,
+    instrument_pins: Mapping[str, int] | None = None,
+    instrument_answers: Mapping[str, str] | None = None,
+    is_reread: bool = False,
     joint_primary_account_ids: Collection[int] | None = None,
 ) -> ImportPreview:
     """Preview an already parsed statement. Undo replays stored statements through this.
@@ -622,7 +837,131 @@ def preview_statement(
 
     overrides = clean_account_overrides(conn, account_overrides)
     pins = clean_account_overrides(conn, account_pins)
+    inst_pins: dict[str, int] = {
+        str(k): int(v) for k, v in (instrument_pins or {}).items() if v is not None
+    }
+    inst_answered_different: set[str] = set()
+    _MAX_SQLITE_INT = (1 << 63) - 1
+    for raw_k, raw_ans in (instrument_answers or {}).items():
+        key = str(raw_k)
+        ans = str(raw_ans or "").strip()
+        if ans == "different_share":
+            inst_answered_different.add(key)
+        elif ans.startswith("use_existing:"):
+            try:
+                target_id = int(ans.split(":", 1)[1])
+            except ValueError as exc:
+                raise IngestionError(f"Invalid instrument answer '{raw_ans}' for {key}.") from exc
+            if target_id < 1 or target_id > _MAX_SQLITE_INT:
+                raise IngestionError(f"Invalid instrument id in answer '{raw_ans}' for {key}.")
+            inst = parsed.instruments.get(key)
+            if inst is None:
+                continue
+            cand = conn.execute(
+                "SELECT id, kind, isin, ticker, currency FROM instruments WHERE id = ?",
+                (target_id,),
+            ).fetchone()
+            if cand is None or str(cand["kind"] or "") == "benchmark":
+                raise IngestionError(f"Chosen instrument #{target_id} is not a valid match for {key}.")
+            from chavanni.core.ledger.listing import _normalize_ticker
+
+            cand_ccy = str(cand["currency"] or "INR").strip().upper() or "INR"
+            inst_ccy = str(inst.currency or "INR").strip().upper() or "INR"
+            if cand_ccy != inst_ccy:
+                raise IngestionError(
+                    f"Chosen instrument #{target_id} is in {cand_ccy}, "
+                    f"which does not match {inst.name or key} ({inst_ccy})."
+                )
+
+            cand_kind = str(cand["kind"] or "")
+            kind_ok = cand_kind == inst.kind or (
+                cand_kind in ("equity", "etf") and inst.kind in ("equity", "etf")
+            )
+            ticker_ok = (
+                bool(inst.ticker)
+                and bool(cand["ticker"])
+                and _normalize_ticker(cand["ticker"]) == _normalize_ticker(inst.ticker)
+            )
+            isin_ok = bool(inst.isin) and str(cand["isin"] or "").strip().upper() == inst.isin.strip().upper()
+            is_etrade_cash_company = (
+                parsed.source_kind == "etrade_cash_transactions"
+                and not inst.isin
+                and not inst.ticker
+                and inst_ccy != "INR"
+            )
+            is_ticker_to_tickerless_usd = (
+                inst_ccy != "INR"
+                and not inst.isin
+                and bool(inst.ticker)
+                and not str(cand["isin"] or "").strip()
+                and not str(cand["ticker"] or "").strip()
+            )
+            if not kind_ok or not (
+                ticker_ok
+                or isin_ok
+                or is_etrade_cash_company
+                or is_ticker_to_tickerless_usd
+            ):
+                raise IngestionError(
+                    f"Chosen instrument #{target_id} does not match {inst.name or key}."
+                )
+            inst_pins[key] = target_id
+        else:
+            raise IngestionError(f"Unsupported instrument answer '{raw_ans}' for {key}.")
     acc_by_key = {a.account_key: a for a in parsed.accounts}
+
+    # Refuse currency mismatches early in preview (covers mixed parsers, mapped files targeting
+    # a foreign holding, re-reads of old CSVs whose `currency` column was previously ignored, and
+    # files whose ISIN already has live rows in another currency).
+    from chavanni.core.ingest.pipeline.common import check_or_release_isin_currency_conflict
+    from chavanni.core.ledger.models import normalize_currency, validate_instrument_currency_rules
+
+    seen_isins_ccy: dict[str, tuple[str, str]] = {}
+    for ikey, inst in parsed.instruments.items():
+        try:
+            inst_ccy = validate_instrument_currency_rules(
+                currency=inst.currency,
+                kind=inst.kind,
+                isin=inst.isin,
+                amfi_code=inst.amfi_code,
+            )
+        except ValueError as exc:
+            raise IngestionError(str(exc)) from exc
+        if inst.isin:
+            clean_isin = inst.isin.strip().upper()
+            prev = seen_isins_ccy.get(clean_isin)
+            if prev is not None and prev[0] != inst_ccy:
+                raise IngestionError(
+                    f"{inst.name} ({clean_isin}) mixes {prev[0]} and {inst_ccy} in the same file. "
+                    "Keep one currency per share."
+                )
+            seen_isins_ccy[clean_isin] = (inst_ccy, inst.name)
+        pinned_id = inst_pins.get(ikey)
+        if pinned_id is not None:
+            pinned_row = conn.execute(
+                "SELECT id, name, currency FROM instruments WHERE id = ?",
+                (int(pinned_id),),
+            ).fetchone()
+            if pinned_row is not None:
+                pinned_ccy = normalize_currency(pinned_row["currency"])
+                if pinned_ccy != inst_ccy:
+                    raise IngestionError(
+                        f"{inst.name} was previously saved in {pinned_ccy}, but reading this file "
+                        f"now gives {inst_ccy}. Undo the original import first, then import the "
+                        f"file again in {inst_ccy}."
+                    )
+        elif inst.isin:
+            check_or_release_isin_currency_conflict(conn, inst.isin, inst_ccy, release=False)
+    for ev in parsed.events:
+        inst = parsed.instruments.get(ev.instrument_key)
+        if inst is not None:
+            ev_ccy = normalize_currency(ev.currency)
+            inst_ccy = normalize_currency(inst.currency)
+            if ev_ccy != inst_ccy:
+                raise IngestionError(
+                    f"{inst.name} is recorded in {inst_ccy}, but this file does not supply "
+                    f"{inst_ccy} amounts. Use Chavanni CSV or statement-v1 with currency={inst_ccy}."
+                )
 
     def _match_accounts() -> parser_registry.AccountMatching:
         return parser_registry.match_accounts(
@@ -635,7 +974,51 @@ def preview_statement(
         )
 
     matching = _match_accounts()
-    info_notes: list[str] = []
+    info_notes: list[str] = list(parsed.info_notes)
+    if parsed.source_kind == "etrade_cash_transactions" and not is_reread:
+        from chavanni.core.ingest.pipeline.common import find_prior_cash_company_pin
+
+        cash_pan: str | None = None
+        for pan_val in matching.effective_pan_by_key.values():
+            if pan_val:
+                cash_pan = pan_val
+                break
+        if cash_pan is None:
+            cash_pan = matching.assumed_pan
+        for ikey, inst in parsed.instruments.items():
+            if ikey in inst_pins or ikey in inst_answered_different or inst.different_share:
+                continue
+            comp_key = str((inst.metadata or {}).get("etrade_company_name") or "").strip()
+            if not comp_key:
+                continue
+            prior_id = find_prior_cash_company_pin(conn, company_key=comp_key, owner_pan=cash_pan)
+            if prior_id is not None:
+                inst_pins[ikey] = prior_id
+    elif not is_reread:
+        from chavanni.core.ingest.pipeline.common import find_prior_usd_ticker_isin_pin
+
+        non_inr_pan = (
+            next((p for p in matching.effective_pan_by_key.values() if p), None)
+            or matching.assumed_pan
+        )
+        for ikey, inst in parsed.instruments.items():
+            if (
+                ikey in inst_pins
+                or ikey in inst_answered_different
+                or inst.different_share
+                or inst.isin
+                or not inst.ticker
+                or normalize_currency(inst.currency) == "INR"
+                or inst.kind not in ("equity", "etf")
+            ):
+                continue
+            # Check this owner's remembered ISIN link BEFORE falling back to any ISIN-less row
+            # (which could belong to another household member with the same employer ticker).
+            prior_id = find_prior_usd_ticker_isin_pin(
+                conn, ticker=inst.ticker, currency=inst.currency, owner_pan=non_inr_pan
+            )
+            if prior_id is not None:
+                inst_pins[ikey] = prior_id
     if parsed.source_kind == "zerodha_tradebook":
         found_pins, account_note = _accounts_with_these_trades(
             conn, parsed, matching, chosen={*overrides, *pins}, confirmations=confirmations
@@ -719,7 +1102,12 @@ def preview_statement(
                 for ev in parsed.events
             ],
         )
-    if parsed.source_kind in (CHAVANNI_CSV_SOURCE, STATEMENT_V1_SOURCE, MAPPED_SOURCE):
+    if parsed.source_kind in (
+        CHAVANNI_CSV_SOURCE,
+        STATEMENT_V1_SOURCE,
+        MAPPED_SOURCE,
+        *SCHWAB_SOURCE_KINDS,
+    ):
         parsed = dataclasses.replace(
             parsed,
             events=number_repeated_rows(parsed.events, {**account_identities, **existing_acc_ids}),
@@ -800,6 +1188,12 @@ def preview_statement(
     inst_row_cache: dict[tuple[object, ...], sqlite3.Row | None] = {}
 
     def _cached_inst_row(inst: ParsedInstrument) -> sqlite3.Row | None:
+        pinned = inst_pins.get(inst.instrument_key)
+        if pinned is not None:
+            key = ("pin", pinned)
+            if key not in inst_row_cache:
+                inst_row_cache[key] = _find_existing_instrument(conn, inst, pinned_id=pinned)
+            return inst_row_cache[key]
         if inst.fd_account_key is not None:
             key = (inst.instrument_key,)
             if key not in inst_row_cache:
@@ -817,6 +1211,10 @@ def preview_statement(
         if key not in inst_row_cache:
             inst_row_cache[key] = _find_existing_instrument(conn, inst)
         return inst_row_cache[key]
+
+    def _row_kind(inst: ParsedInstrument) -> str:
+        row = _cached_inst_row(inst)
+        return str(row["kind"]) if row is not None else inst.kind
 
     event_partners = parsed_event_partners(parsed.events)
     same_day_conflict_cache: dict[tuple[object, ...], list[sqlite3.Row]] = {}
@@ -1008,7 +1406,7 @@ def preview_statement(
         if inst_row is None or is_opening_only or ev.detail.get("cdsl_depository_txn"):
             continue
         linked_dup = _linked_isin_duplicate_row(
-            ev, acc_id, inst_group, int(inst_row["id"]) if inst_row is not None else None
+            ev, acc_id, inst_group, int(inst_row["id"])
         )
         if linked_dup is not None:
             linked_duplicate_rows[row_idx] = int(linked_dup["id"])
@@ -1052,10 +1450,6 @@ def preview_statement(
                 ev.event_type,
                 abs(ev.quantity),
                 abs(ev.amount),
-                bool(
-                    ev.detail.get("opening_balance_only")
-                    or ev.detail.get("demat_opening_balance")
-                ),
             )
             other_rows = cross_source_conflict_cache.get(cross_key)
             if other_rows is None:
@@ -1089,7 +1483,7 @@ def preview_statement(
             for row_idx in clash_rows:
                 ev = parsed.events[row_idx]
                 fp_by_row[
-                    incoming_fingerprint(ev, partner=event_partners.get(id(ev)))
+                    incoming_fingerprint(ev, partners=event_partners.get(id(ev), ()))
                 ].append(row_idx)
             ledger_fps: dict[int, str | None] = {}
             fixed_stored: set[int] = set()
@@ -1152,6 +1546,7 @@ def preview_statement(
                     event=ev,
                     row_index=row_idx,
                     conflicting_event_id=None,
+                    instrument_kind=_row_kind(inst),
                 )
             )
             continue
@@ -1173,7 +1568,7 @@ def preview_statement(
             diff_events.append(
                 DiffEvent(
                     status="duplicate",
-                    reason="Ignored instrument (manage in Settings → System & Backups)",
+                    reason="Ignored instrument (manage in Settings → Sync & Backups)",
                     account_key=ev.account_key,
                     account_label=acc_label,
                     instrument_key=ev.instrument_key,
@@ -1190,6 +1585,7 @@ def preview_statement(
                     event=ev,
                     row_index=row_idx,
                     conflicting_event_id=None,
+                    instrument_kind=_row_kind(inst),
                 )
             )
             continue
@@ -1289,18 +1685,21 @@ def preview_statement(
                 )
             )
             if from_own_account and inst.kind == FIXED_DEPOSIT_KIND:
-                reason = f"Same-day {ev.event_type} exists for this deposit (#{named['id']}: ₹{named['amount']})."
-            elif from_own_account:
-                reason = (
-                    f"Same-day {ev.event_type} exists (#{named['id']}: "
-                    f"{named['quantity']} units, ₹{named['amount']})"
-                )
+                reason = f"Same-day {ev.event_type} exists for this deposit (#{named['id']}: {format_inr(Decimal(str(named['amount'])), 2)})."
             else:
-                other_lbl = redact_text(f"{named['institution']} · {named['external_id']}")
-                reason = (
-                    f"Cross-source match in {other_lbl} (#{named['id']} on {named['trade_date']}: "
-                    f"{named['quantity']} units, ₹{named['amount']})"
-                )
+                # A balance's quantity can be the rupee amount, which privacy mode only masks
+                # when it is written as money.
+                saved = _saved_amount(named)
+                if _row_kind(inst) not in CASH_LEDGER_KINDS:
+                    saved = f"{format_units(Decimal(str(named['quantity'])))} units, {saved}"
+                if from_own_account:
+                    reason = f"Same-day {ev.event_type} exists (#{named['id']}: {saved})"
+                else:
+                    other_lbl = redact_text(f"{named['institution']} · {named['external_id']}")
+                    reason = (
+                        f"Cross-source match in {other_lbl} "
+                        f"(#{named['id']} on {named['trade_date']}: {saved})"
+                    )
 
         if status == "conflict" and clashing:
             decision_pan = account_pans.get(ev.account_key) or ""
@@ -1312,7 +1711,7 @@ def preview_statement(
                 conn,
                 pan=decision_pan,
                 account_identity=decision_identity,
-                incoming_fp=incoming_fingerprint(ev, partner=event_partners.get(id(ev))),
+                incoming_fp=incoming_fingerprint(ev, partners=event_partners.get(id(ev), ())),
                 clashing_ids=checked_ids,
             ):
                 skipped_before_flag = True
@@ -1346,6 +1745,7 @@ def preview_statement(
                 linked_duplicate=row_idx in linked_duplicate_rows,
                 held_event_id=held_id,
                 skipped_before=skipped_before_flag,
+                instrument_kind=_row_kind(inst),
             )
         )
         if status == "new":
@@ -1395,8 +1795,83 @@ def preview_statement(
         names = sorted(set(ignored_ev_counts.keys()) | ignored_snap_names)
         warnings.append(
             f"Skipped {tot_ev} event(s) and {ignored_snap_count} snapshot(s) for ignored instrument(s): "
-            f"{', '.join(names)} (manage in Settings → System & Backups)."
+            f"{', '.join(names)} (manage in Settings → Sync & Backups)."
         )
+
+    # Cross-file RSU integrity checks for new/conflict rows against active ledger entries:
+    # refuse combining withheld shares with linked cover sales, cover sales dated before their
+    # vest, or reusing the same vest key on a different date for the same owner & instrument group.
+    # Marked before the trial import, which leaves problem rows out of the holding changes.
+    # For E*TRADE files, also run during re-read so per-row problem marks stay consistent across
+    # re-read and undo replay.
+    run_rsu_cross_file = (not already_imported and not is_reread) or (
+        is_reread and parsed.source_kind in ("etrade_gl", "etrade_benefit_history")
+    )
+    if run_rsu_cross_file:
+        from chavanni.core.rsu import (
+            rsu_linked_vest_key,
+            rsu_vest_key,
+            validate_rsu_cross_file_event,
+        )
+
+        parsed_acc_by_key = {a.account_key: a for a in parsed.accounts}
+        for idx, diff in enumerate(diff_events):
+            if diff.status not in ("new", "conflict"):
+                continue
+            ev = diff.event
+            if ev.event_type == "SELL":
+                if not rsu_linked_vest_key(ev.detail):
+                    continue
+            elif ev.event_type == "RSU_VEST":
+                if not rsu_vest_key(ev.detail):
+                    continue
+            else:
+                continue
+            inst_obj = parsed.instruments.get(ev.instrument_key)
+            if inst_obj is None:
+                continue
+            inst_row_chk = _find_existing_instrument(
+                conn,
+                inst_obj,
+                pinned_id=inst_pins.get(ev.instrument_key),
+            )
+            if inst_row_chk is None:
+                continue
+            inst_id_chk = int(inst_row_chk["id"])
+            acc_obj = parsed_acc_by_key.get(ev.account_key)
+            eff_pan_chk = (
+                effective_pan_by_key.get(ev.account_key)
+                or (acc_obj.holder_pans[0] if acc_obj and acc_obj.holder_pans else None)
+                or assumed_pan
+            )
+            try:
+                validate_rsu_cross_file_event(
+                    conn,
+                    instrument_id=inst_id_chk,
+                    owner_pan=eff_pan_chk,
+                    event_type=ev.event_type,
+                    trade_date=ev.trade_date,
+                    detail=ev.detail,
+                )
+            except ValueError as exc:
+                # For E*TRADE G&L and BenefitHistory, mark a clashing cover/vest row as a per-row
+                # problem instead of aborting unrelated rows in the same workbook.
+                if (parsed.source_kind == "etrade_gl" and ev.event_type == "SELL") or (
+                    parsed.source_kind == "etrade_benefit_history" and ev.event_type == "RSU_VEST"
+                ):
+                    msg = redact_text(str(exc))
+                    diff_events[idx] = dataclasses.replace(
+                        diff,
+                        status="problem",
+                        reason=msg,
+                    )
+                    label = "cover sale" if ev.event_type == "SELL" else "RSU vest"
+                    warnings.append(
+                        f"Skipped {label} on {ev.trade_date.isoformat()} for "
+                        f"{inst_obj.name}: {msg}"
+                    )
+                    continue
+                raise IngestionError(str(exc)) from exc
 
     settled_depository, depository_groups, diff_events = _preview_depository_groups(
         conn,
@@ -1444,11 +1919,69 @@ def preview_statement(
         return redacted[text]
 
     safe_diff_events: list[DiffEvent] = []
+    has_foreign_diff = any(
+        normalize_currency(d.event.currency) != "INR" for d in diff_events
+    )
+    fx_store = None
+    has_synced_fx = False
+    latest_fx_date: date | None = None
+    if has_foreign_diff:
+        from chavanni.core.fx import load_fx_store
+
+        fx_store = load_fx_store(conn)
+        has_synced_fx = (
+            conn.execute(
+                "SELECT 1 FROM fx_rates WHERE source = 'sbi_tt_buy' LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+        latest_fx_date = fx_store.latest_date("USD")
     for d in diff_events:
         safe = (_redacted(d.reason), _redacted(d.instrument_name), _redacted(d.account_label))
-        if safe != (d.reason, d.instrument_name, d.account_label):
+        ev_ccy = normalize_currency(d.event.currency)
+        fx_fields: dict[str, object] = {"currency": ev_ccy}
+        if ev_ccy != "INR" and fx_store is not None:
+            from chavanni.core.ledger.engine import ACQUISITION_EVENTS, acquisition_facts
+            from chavanni.core.rounding import to_paisa
+
+            ev = d.event
+            ev_detail = ev.detail if isinstance(ev.detail, dict) else {}
+            lookup_date: date | None = ev.trade_date
+            if ev.event_type in ACQUISITION_EVENTS:
+                base_facts = acquisition_facts(ev.event_type, ev_detail, ev.amount)
+                if not base_facts.acquired_known:
+                    lookup_date = None
+                else:
+                    raw_acq = ev_detail.get("acquired_on") or ev_detail.get("original_acq_date")
+                    if raw_acq:
+                        try:
+                            lookup_date = date.fromisoformat(str(raw_acq))
+                        except ValueError:
+                            lookup_date = ev.trade_date
+            if lookup_date is not None:
+                hit = fx_store.lookup(ev_ccy, lookup_date)
+                if hit is not None:
+                    fx_fields.update(
+                        fx_rate=hit.rate,
+                        fx_date=hit.as_of,
+                        fx_source=hit.source_label,
+                        inr_amount=to_paisa(d.amount * hit.rate),
+                    )
+                else:
+                    fx_fields.update(
+                        fx_missing_date=lookup_date,
+                        fx_not_fetched=(
+                            not has_synced_fx
+                            and (latest_fx_date is None or lookup_date > latest_fx_date)
+                        ),
+                    )
+        if safe != (d.reason, d.instrument_name, d.account_label) or ev_ccy != "INR":
             d = dataclasses.replace(
-                d, reason=safe[0], instrument_name=safe[1], account_label=safe[2]
+                d,
+                reason=safe[0],
+                instrument_name=safe[1],
+                account_label=safe[2],
+                **fx_fields,
             )
         safe_diff_events.append(d)
     safe_groups = [
@@ -1467,6 +2000,453 @@ def preview_statement(
         )
         for st in settled_depository
     ]
+    from chavanni.core.ingest.models import InstrumentMatchCandidate, InstrumentMatchQuestion
+    from chavanni.core.ingest.pipeline.common import (
+        company_tokens_match_candidate,
+        find_tickerless_usd_company_matches,
+        usd_equity_candidates_for_owner,
+    )
+    from chavanni.core.ledger.isin_history import stored_instrument_row_by_isin
+    from chavanni.core.ledger.listing import indian_ticker_matches
+    from chavanni.core.tax.fund_class import (
+        indian_listed_answer,
+        is_foreign_isin,
+        is_indian_isin,
+    )
+
+    instrument_questions: list[InstrumentMatchQuestion] = []
+    foreign_isin_names: set[str] = set()
+    if not already_imported and not is_reread:
+        internal_pins = {str(k) for k in (instrument_pins or {})}
+        row_counts_by_inst: dict[str, int] = defaultdict(int)
+        owner_pan_by_inst: dict[str, str | None] = {}
+        for d in safe_diff_events:
+            row_counts_by_inst[d.instrument_key] += 1
+            if d.instrument_key not in owner_pan_by_inst:
+                owner_pan_by_inst[d.instrument_key] = (
+                    effective_pan_by_key.get(d.account_key) or assumed_pan
+                )
+        for snap in filtered_snapshots:
+            row_counts_by_inst[snap.instrument_key] += 1
+            if snap.instrument_key not in owner_pan_by_inst:
+                owner_pan_by_inst[snap.instrument_key] = (
+                    effective_pan_by_key.get(snap.account_key) or assumed_pan
+                )
+
+        for ikey, count in sorted(row_counts_by_inst.items()):
+            inst = parsed.instruments.get(ikey)
+            if inst is None:
+                continue
+            inst_ccy = normalize_currency(inst.currency)
+            if is_foreign_isin(inst.isin) and inst_ccy == "INR":
+                foreign_isin_names.add(f"{inst.name} ({inst.isin})")
+            if ikey in internal_pins or inst.different_share:
+                continue
+            if inst.kind not in ("equity", "etf"):
+                continue
+
+            # E*TRADE Cash Transactions names companies without tickers: match against existing
+            # USD holdings (or ask to import BenefitHistory first / save separately).
+            if (
+                parsed.source_kind == "etrade_cash_transactions"
+                and inst_ccy != "INR"
+                and not inst.ticker
+                and not inst.isin
+            ):
+                if ikey in inst_pins or ikey in inst_answered_different:
+                    continue
+                cands = usd_equity_candidates_for_owner(
+                    conn,
+                    owner_pan=owner_pan_by_inst.get(ikey),
+                    company_name=inst.name,
+                )
+                if cands:
+                    first_c = cands[0]
+                    has_token_hit = any(
+                        company_tokens_match_candidate(
+                            inst.name, cand_ticker=c.ticker, cand_name=c.name
+                        )
+                        for c in cands
+                    )
+                    instrument_questions.append(
+                        InstrumentMatchQuestion(
+                            instrument_key=ikey,
+                            ticker=None,
+                            incoming_name=inst.name,
+                            incoming_isin=None,
+                            kind=inst.kind,
+                            question_kind="company_name_matches_foreign_share",
+                            prompt=(
+                                f"Cash Transactions names '{inst.name}' without a ticker. "
+                                "Choose which USD holding it belongs to, or save it as a separate "
+                                "share."
+                            ),
+                            candidate_instrument_id=first_c.instrument_id,
+                            candidate_name=first_c.name,
+                            candidate_isin=first_c.isin,
+                            candidate_exchange=first_c.exchange,
+                            row_count=count,
+                            candidates=tuple(cands),
+                            blocking=has_token_hit,
+                        )
+                    )
+                else:
+                    instrument_questions.append(
+                        InstrumentMatchQuestion(
+                            instrument_key=ikey,
+                            ticker=None,
+                            incoming_name=inst.name,
+                            incoming_isin=None,
+                            kind=inst.kind,
+                            question_kind="company_name_needs_holding",
+                            prompt=(
+                                f"Cash Transactions names '{inst.name}' without a ticker, and no "
+                                "USD holding is in the ledger yet. Import BenefitHistory.xlsx "
+                                "first (or drop it in the same batch), or choose 'Save as a "
+                                "separate share'."
+                            ),
+                            candidate_instrument_id=None,
+                            candidate_name=None,
+                            candidate_isin=None,
+                            candidate_exchange=None,
+                            row_count=count,
+                            candidates=(),
+                            blocking=False,
+                        )
+                    )
+                continue
+
+            if not inst.ticker:
+                continue
+            # Non-INR ticker without ISIN: check (1) an existing non-INR row with the same ticker
+            # and an ISIN whenever no ISIN-less row exists OR the existing ISIN-less row has no
+            # active events for this owner (e.g. another household member created it), and (2) any
+            # tickerless USD company saved earlier (only when no ISIN-less ticker row exists yet).
+            if inst_ccy != "INR":
+                if (
+                    not inst.isin
+                    and ikey not in inst_pins
+                    and ikey not in inst_answered_different
+                ):
+                    inst_owner = owner_pan_by_inst.get(ikey)
+                    existing_no_isin = _find_existing_instrument(conn, inst)
+                    owner_holds_no_isin = False
+                    if existing_no_isin is not None and inst_owner:
+                        owner_holds_no_isin = (
+                            conn.execute(
+                                """
+                                SELECT 1 FROM ledger_events le
+                                JOIN accounts a ON a.id = le.account_id
+                                WHERE le.instrument_id = ?
+                                  AND a.status = 'active'
+                                  AND upper(trim(coalesce(a.owner_pan, ''))) = ?
+                                  AND le.event_type != 'REVERSAL'
+                                  AND NOT EXISTS (
+                                      SELECT 1 FROM ledger_events rev
+                                      WHERE rev.event_type = 'REVERSAL'
+                                        AND rev.related_event_id = le.id
+                                  )
+                                LIMIT 1
+                                """,
+                                (int(existing_no_isin["id"]), inst_owner),
+                            ).fetchone()
+                            is not None
+                        )
+                    if existing_no_isin is None or (inst_owner is not None and not owner_holds_no_isin):
+                        from chavanni.core.ledger.listing import _normalize_ticker
+
+                        want_t = _normalize_ticker(inst.ticker)
+                        # Instruments are shared across owners in the ledger: ask whoever owns the
+                        # ISIN-bearing share so another owner's ISIN-less row never hijacks sales.
+                        isin_query_rows = conn.execute(
+                            """
+                            SELECT DISTINCT i.id, i.name, i.ticker, i.isin, i.exchange, i.currency
+                            FROM instruments i
+                            WHERE i.kind IN ('equity', 'etf')
+                              AND upper(trim(coalesce(i.currency, 'INR'))) = ?
+                              AND trim(coalesce(i.isin, '')) != ''
+                              AND trim(coalesce(i.ticker, '')) != ''
+                            ORDER BY i.id
+                            """,
+                            (inst_ccy,),
+                        ).fetchall()
+                        isin_rows = [
+                            r for r in isin_query_rows if _normalize_ticker(r["ticker"]) == want_t
+                        ]
+                        if isin_rows:
+                            owner_holds_first = False
+                            if inst_owner:
+                                owner_holds_first = (
+                                    conn.execute(
+                                        """
+                                        SELECT 1 FROM ledger_events le
+                                        JOIN accounts a ON a.id = le.account_id
+                                        WHERE le.instrument_id = ?
+                                          AND a.status = 'active'
+                                          AND upper(trim(coalesce(a.owner_pan, ''))) = ?
+                                          AND le.event_type != 'REVERSAL'
+                                          AND NOT EXISTS (
+                                              SELECT 1 FROM ledger_events rev
+                                              WHERE rev.event_type = 'REVERSAL'
+                                                AND rev.related_event_id = le.id
+                                          )
+                                        LIMIT 1
+                                        """,
+                                        (int(isin_rows[0]["id"]), inst_owner),
+                                    ).fetchone()
+                                    is not None
+                                )
+                            isin_cands = tuple(
+                                InstrumentMatchCandidate(
+                                    instrument_id=int(r["id"]),
+                                    name=str(r["name"]),
+                                    ticker=str(r["ticker"]).strip(),
+                                    isin=str(r["isin"]).strip(),
+                                    exchange=str(r["exchange"]).strip() if r["exchange"] else None,
+                                    currency=inst_ccy,
+                                )
+                                for r in isin_rows
+                            )
+                            first_ic = isin_cands[0]
+                            where_phrase = (
+                                "your existing holding"
+                                if owner_holds_first
+                                else "a share already in this ledger"
+                            )
+                            instrument_questions.append(
+                                InstrumentMatchQuestion(
+                                    instrument_key=ikey,
+                                    ticker=inst.ticker,
+                                    incoming_name=inst.name,
+                                    incoming_isin=None,
+                                    kind=inst.kind,
+                                    question_kind="company_name_matches_foreign_share",
+                                    prompt=(
+                                        f"Ticker {inst.ticker} ({inst_ccy}) has no ISIN and matches "
+                                        f"{where_phrase} {first_ic.name} ({first_ic.isin}). "
+                                        "Are they the same share?"
+                                    ),
+                                    candidate_instrument_id=first_ic.instrument_id,
+                                    candidate_name=first_ic.name,
+                                    candidate_isin=first_ic.isin,
+                                    candidate_exchange=first_ic.exchange,
+                                    row_count=count,
+                                    candidates=isin_cands,
+                                    blocking=True,
+                                )
+                            )
+                            continue
+                    if existing_no_isin is None:
+                        tl_cands = find_tickerless_usd_company_matches(
+                            conn, owner_pan=inst_owner
+                        )
+                        if tl_cands:
+                            first_tl = tl_cands[0]
+                            instrument_questions.append(
+                                InstrumentMatchQuestion(
+                                    instrument_key=ikey,
+                                    ticker=inst.ticker,
+                                    incoming_name=inst.name,
+                                    incoming_isin=None,
+                                    kind=inst.kind,
+                                    question_kind="company_name_matches_foreign_share",
+                                    prompt=(
+                                        f"This file gives {inst.ticker} ({inst_ccy}), and your ledger "
+                                        f"has a USD holding without a ticker ({first_tl.name}). "
+                                        "Link them or save as a separate share."
+                                    ),
+                                    candidate_instrument_id=first_tl.instrument_id,
+                                    candidate_name=first_tl.name,
+                                    candidate_isin=first_tl.isin,
+                                    candidate_exchange=first_tl.exchange,
+                                    row_count=count,
+                                    candidates=tuple(tl_cands),
+                                    blocking=True,
+                                )
+                            )
+                continue
+            if not inst.isin:
+                # If the user already has an ISIN-less holding for this ticker marked not listed
+                # in India ("different share"), reuse it without re-asking about the Indian share.
+                existing_not_indian = conn.execute(
+                    """
+                    SELECT metadata FROM instruments
+                    WHERE upper(trim(coalesce(ticker, ''))) = ?
+                      AND kind = ?
+                      AND coalesce(trim(isin), '') = ''
+                      AND upper(trim(coalesce(currency, 'INR'))) = ?
+                    ORDER BY id LIMIT 1
+                    """,
+                    (inst.ticker.strip().upper(), inst.kind, inst_ccy),
+                ).fetchone()
+                if existing_not_indian is not None:
+                    try:
+                        ex_meta = json.loads(existing_not_indian["metadata"] or "{}")
+                    except (TypeError, ValueError):
+                        ex_meta = {}
+                    if indian_listed_answer(ex_meta if isinstance(ex_meta, dict) else {}) is False:
+                        continue
+                matches = indian_ticker_matches(conn, inst.ticker, kind=inst.kind)
+                if matches:
+                    first = matches[0]
+                    cand_obj = InstrumentMatchCandidate(
+                        instrument_id=int(first["id"]),
+                        name=str(first["name"]),
+                        ticker=str(first["ticker"]) if first.get("ticker") else inst.ticker,
+                        isin=str(first["isin"]),
+                        exchange=str(first["exchange"]),
+                        currency="INR",
+                    )
+                    instrument_questions.append(
+                        InstrumentMatchQuestion(
+                            instrument_key=ikey,
+                            ticker=inst.ticker,
+                            incoming_name=inst.name,
+                            incoming_isin=None,
+                            kind=inst.kind,
+                            question_kind="ticker_matches_indian_share",
+                            prompt=(
+                                f"Ticker {inst.ticker} has no ISIN and matches {first['name']} "
+                                f"({first['isin']}) on {first['exchange']}. Is this {first['name']}?"
+                            ),
+                            candidate_instrument_id=int(first["id"]),
+                            candidate_name=str(first["name"]),
+                            candidate_isin=str(first["isin"]),
+                            candidate_exchange=str(first["exchange"]),
+                            row_count=count,
+                            candidates=(cand_obj,),
+                            blocking=True,
+                        )
+                    )
+            elif (
+                (is_indian_isin(inst.isin) or is_foreign_isin(inst.isin))
+                and stored_instrument_row_by_isin(conn, inst.isin) is None
+            ):
+                existing_unlisted = conn.execute(
+                    """
+                    SELECT id, name, ticker, exchange, metadata
+                    FROM instruments
+                    WHERE upper(trim(coalesce(ticker, ''))) = ?
+                      AND kind = ?
+                      AND coalesce(trim(isin), '') = ''
+                      AND upper(trim(coalesce(currency, 'INR'))) = ?
+                    ORDER BY id LIMIT 1
+                    """,
+                    (inst.ticker.strip().upper(), inst.kind, inst_ccy),
+                ).fetchone()
+                if existing_unlisted is not None:
+                    try:
+                        ex_meta = json.loads(existing_unlisted["metadata"] or "{}")
+                    except (TypeError, ValueError):
+                        ex_meta = {}
+                    if indian_listed_answer(ex_meta if isinstance(ex_meta, dict) else {}) is None:
+                        cand_obj = InstrumentMatchCandidate(
+                            instrument_id=int(existing_unlisted["id"]),
+                            name=str(existing_unlisted["name"]),
+                            ticker=str(existing_unlisted["ticker"]) if existing_unlisted["ticker"] else inst.ticker,
+                            isin=None,
+                            exchange=existing_unlisted["exchange"],
+                            currency=inst_ccy,
+                        )
+                        instrument_questions.append(
+                            InstrumentMatchQuestion(
+                                instrument_key=ikey,
+                                ticker=inst.ticker,
+                                incoming_name=inst.name,
+                                incoming_isin=inst.isin,
+                                kind=inst.kind,
+                                question_kind="isin_matches_unlisted_ticker",
+                                prompt=(
+                                    f"This file gives {inst.name} ({inst.isin}) with ticker "
+                                    f"{inst.ticker}, which matches your existing holding "
+                                    f"{existing_unlisted['name']} (no ISIN). Are they the same share?"
+                                ),
+                                candidate_instrument_id=int(existing_unlisted["id"]),
+                                candidate_name=str(existing_unlisted["name"]),
+                                candidate_isin=None,
+                                candidate_exchange=existing_unlisted["exchange"],
+                                row_count=count,
+                                candidates=(cand_obj,),
+                                blocking=True,
+                            )
+                        )
+
+        adds_something = {d.instrument_key for d in safe_diff_events if d.status != "duplicate"}
+        adds_something |= {s.instrument_key for s in filtered_snapshots}
+        asked = {q.instrument_key for q in instrument_questions}
+        # A share the user picked for rows without an ISIN stays theirs when rows with one give it
+        # an ISIN, after which the symbol alone would no longer find it.
+        for ikey, inst in parsed.instruments.items():
+            if inst.chosen_existing and ikey not in asked:
+                if (row := _find_existing_instrument(conn, inst)) is not None:
+                    inst_pins.setdefault(ikey, int(row["id"]))
+        answered = {*inst_pins, *inst_answered_different}
+        _refuse_blank_isin_beside_isin(conn, parsed.instruments, adds_something - answered - asked)
+
+    if run_rsu_cross_file:
+        from chavanni.core.rsu import active_vests_for_key
+
+        # Informational FMV cross-check for E*TRADE G&L against existing RSU vests (never modifies
+        # stored vest cost).
+        gl_fmv_checks = parsed.source_facts.get("etrade_gl_fmv_checks")
+        if parsed.source_kind == "etrade_gl" and isinstance(gl_fmv_checks, list):
+            default_pan = (
+                next((p for p in effective_pan_by_key.values() if p), None) or assumed_pan
+            )
+            for chk in gl_fmv_checks:
+                if not isinstance(chk, dict):
+                    continue
+                sym = str(chk.get("symbol") or "").strip().upper()
+                rsu_key = str(chk.get("rsu_vest_key") or "").strip()
+                fmv_text = str(chk.get("fmv") or "").strip()
+                if not sym or not rsu_key or not fmv_text:
+                    continue
+                inst_obj = parsed.instruments.get(f"EQUITY:{sym}")
+                if inst_obj is None:
+                    continue
+                inst_row_chk = _find_existing_instrument(
+                    conn, inst_obj, pinned_id=inst_pins.get(inst_obj.instrument_key)
+                )
+                if inst_row_chk is None:
+                    continue
+                try:
+                    gl_fmv = Decimal(fmv_text)
+                except InvalidOperation:
+                    continue
+                vests = active_vests_for_key(
+                    conn,
+                    instrument_id=int(inst_row_chk["id"]),
+                    vest_key=rsu_key,
+                    owner_pan=default_pan,
+                )
+                for vrow in vests:
+                    try:
+                        stored_price = Decimal(str(vrow["price"]))
+                    except InvalidOperation:
+                        continue
+                    if stored_price <= Decimal("0"):
+                        continue
+                    tol = max(Decimal("0.05"), gl_fmv * Decimal("0.01"))
+                    if abs(stored_price - gl_fmv) > tol:
+                        note = (
+                            f"{sym} vest on {chk.get('vest_date', vrow['trade_date'])}: "
+                            f"G&L reports Vest Date FMV ${gl_fmv:.2f}, while BenefitHistory "
+                            f"recorded ${stored_price:.2f} (existing vest cost was kept)."
+                        )
+                        if note not in warnings:
+                            warnings.append(note)
+                            info_notes.append(note)
+                        break
+
+    foreign_isin_list = sorted(foreign_isin_names)
+    if foreign_isin_list:
+        warnings.append(
+            "Amounts for non-Indian ISIN holding(s) ("
+            + ", ".join(foreign_isin_list)
+            + ") have no foreign currency set and will be read as rupees (₹). "
+            "Confirm before committing, or set the currency column to USD."
+        )
+
     return ImportPreview(
         last_event_id=last_event_id,
         fd_matches=fd_matches,
@@ -1495,9 +2475,14 @@ def preview_statement(
         ),
         recipe=parsed.recipe,
         account_pins=dict(pins),
+        instrument_pins=dict(inst_pins),
+        instrument_questions=instrument_questions,
+        foreign_isin_rupee_confirmation_needed=bool(foreign_isin_list),
+        foreign_isin_instruments=foreign_isin_list,
         transcribed_by_agent=parsed.transcribed_by_agent,
         cancelled=cancelled,
         cancelled_event_ids=tuple(int(row["id"]) for row in cancelled_rows),
+        source_facts=dict(parsed.source_facts),
     )
 
 def _dry_run_import(
@@ -1548,7 +2533,7 @@ def _delta_words(change: Decimal, kind: str | None = None) -> str:
     if kind in CASH_LEDGER_KINDS:
         def money(v: Decimal) -> str:
             places = 0 if v == v.to_integral_value() else 2
-            return format_inr_text(v, places)
+            return format_inr(v, places)
 
         if change > Decimal("0"):
             return f"adds {money(change)}"
@@ -1556,9 +2541,9 @@ def _delta_words(change: Decimal, kind: str | None = None) -> str:
             return f"removes {money(abs(change))}"
         return "leaves the balance unchanged"
     if change > Decimal("0"):
-        return f"adds {qty_text(change)} units"
+        return f"adds {format_units(change)} units"
     if change < Decimal("0"):
-        return f"removes {qty_text(abs(change))} units"
+        return f"removes {format_units(abs(change))} units"
     return "leaves holdings unchanged"
 
 
@@ -1577,7 +2562,7 @@ def _statement_note(units: Decimal, explained: Decimal) -> str:
     # The records are compared on the last settled day, before any later debit on the statement, so
     # they can hold more than the statement. No more than the statement's own units are explained.
     known = min(units, explained)
-    return f"Statement says {qty_text(units)} units, {qty_text(known)} already in your records."
+    return f"Statement says {format_units(units)} units, {format_units(known)} already in your records."
 
 
 def _outcome_row_state(
@@ -1772,7 +2757,7 @@ def _preview_depository_groups(
                 replays[id(ledger_obj)] = (ledger_obj, replay_lots(ledger_obj))
             return replays[id(ledger_obj)][1]
 
-        moves_in: dict[int, MatchedMove] | None = None
+        moves_in: dict[int, list[MatchedMove]] | None = None
 
         def _recorded_cost_source(event_ids: list[int | None]) -> str | None:
             """The own accounts whose recorded transfers out give every credit its cost, if they do."""
@@ -1781,17 +2766,20 @@ def _preview_depository_groups(
             if ledger_after is None or not event_ids:
                 return None
             if moves_in is None:
-                moves_in = {m.in_event_id: m for m in _replay_of(ledger_after).matched_moves}
+                moves_in = moves_by_credit(_replay_of(ledger_after).matched_moves)
             sources: list[str] = []
             events = {ev.id: ev for ev in ledger_after.events}
             for event_id in event_ids:
-                move = moves_in.get(event_id) if event_id is not None else None
-                if move is None or not move.cost_known:
+                moves = moves_in.get(event_id) if event_id is not None else None
+                if not moves:
                     return None
-                acc = ledger_after.accounts[events[move.out_event_id].account_id]
-                label = format_account_label(acc.institution, acc.external_id, acc.kind)
-                if label not in sources:
-                    sources.append(label)
+                for move in moves:
+                    if not move.cost_known:
+                        return None
+                    acc = ledger_after.accounts[events[move.out_event_id].account_id]
+                    label = format_account_label(acc.institution, acc.external_id, acc.kind)
+                    if label not in sources:
+                        sources.append(label)
             return ", ".join(sources)
 
         groups_by_key: dict[str, DepositoryGroupPreview] = {}
@@ -2016,15 +3004,15 @@ def _preview_depository_groups(
                             if removed > 0:
                                 line = (
                                     f"Opening balance in {label} for {name} on {ev.trade_date.isoformat()}: "
-                                    f"removes {qty_text(removed)} units it added before, because your "
-                                    f"other records now explain them ({_statement_note(q, explained)} It now adds {qty_text(added)} units.)"
+                                    f"removes {format_units(removed)} units it added before, because your "
+                                    f"other records now explain them ({_statement_note(q, explained)} It now adds {format_units(added)} units.)"
                                 )
                                 lines.append((None, line, "lowered", removed))
                             else:
                                 line = (
                                     f"Opening balance in {label} for {name} on {ev.trade_date.isoformat()}: "
-                                    f"adds {qty_text(-removed)} more units ({_statement_note(q, explained)} "
-                                    f"It now adds {qty_text(added)} units.)"
+                                    f"adds {format_units(-removed)} more units ({_statement_note(q, explained)} "
+                                    f"It now adds {format_units(added)} units.)"
                                 )
                                 lines.append((None, line, "raised", -removed))
                     else:
@@ -2043,12 +3031,12 @@ def _preview_depository_groups(
                         elif explained > 0:
                             line = (
                                 f"Opening balance in {label} for {name} on {ev.trade_date.isoformat()}: "
-                                f"{_statement_note(q, explained)} Adds {qty_text(added)} units."
+                                f"{_statement_note(q, explained)} Adds {format_units(added)} units."
                             )
                         else:
                             line = (
                                 f"Opening balance in {label} for {name} on {ev.trade_date.isoformat()}: "
-                                f"adds {qty_text(added)} units."
+                                f"adds {format_units(added)} units."
                             )
                         lines.append((row_index, line, "added" if added > ZERO_DEC else "unchanged", added))
                 return lines
@@ -2204,12 +3192,13 @@ def _preview_depository_groups(
                     if text not in before_messages:
                         warnings.append(text)
             before_share_notes = (
-                set(share_action_statement_notes(before_ledger, _replay_of(before_ledger)))
+                set(share_action_statement_notes(before_ledger, _replay_of(before_ledger)).values())
                 if before_ledger is not None
                 else set()
             )
             if add_ledger is not None:
-                for text in share_action_statement_notes(add_ledger, _replay_of(add_ledger)):
+                add_share_notes = share_action_statement_notes(add_ledger, _replay_of(add_ledger))
+                for text in dict.fromkeys(add_share_notes.values()):
                     if text not in before_share_notes:
                         warnings.append(text)
 
@@ -2232,6 +3221,35 @@ def _preview_depository_groups(
             conn.execute("ROLLBACK")
 
 
+def _run_with_saved_pdf_passwords(
+    conn: sqlite3.Connection,
+    config: Config,
+    raw_bytes: bytes,
+    filename: str,
+    password: str | None,
+    fn,
+):
+    """Run ``fn(pw)`` and, on PasswordRequiredError for a PDF without a password, retry cas_password* secrets."""
+    try:
+        return fn(password), None
+    except PasswordRequiredError as first_exc:
+        if password or not (filename.lower().endswith(".pdf") or raw_bytes.lstrip()[:5] == b"%PDF-"):
+            raise
+        secret_names = [n for n in list_secret_names(conn) if n.startswith("cas_password")]
+        for sname in secret_names:
+            try:
+                cand_pw = get_secret(conn, config, sname)
+            except Exception:  # try the other saved passwords
+                cand_pw = None
+            if not cand_pw:
+                continue
+            try:
+                return fn(cand_pw), sname
+            except PasswordRequiredError:
+                continue
+        raise first_exc
+
+
 def preview_import_with_auto_unlock(
     conn: sqlite3.Connection,
     config: Config,
@@ -2247,14 +3265,22 @@ def preview_import_with_auto_unlock(
     recipe_id: str | None = None,
     account_pins: Mapping[str, int] | None = None,
     fd_instrument_pins: Mapping[str, int] | None = None,
+    instrument_pins: Mapping[str, int] | None = None,
+    instrument_answers: Mapping[str, str] | None = None,
+    is_reread: bool = False,
 ) -> ImportPreview:
     """Run preview_import, automatically trying saved cas_password* secrets on PasswordRequiredError."""
-    try:
-        return preview_import(
+    prev, unlocked_name = _run_with_saved_pdf_passwords(
+        conn,
+        config,
+        raw_bytes,
+        filename,
+        password,
+        lambda pw: preview_import(
             conn,
             raw_bytes,
             filename,
-            password=password,
+            password=pw,
             source_kind=source_kind,
             force_reparse=force_reparse,
             pan_confirmations=pan_confirmations,
@@ -2263,41 +3289,17 @@ def preview_import_with_auto_unlock(
             recipe_id=recipe_id,
             account_pins=account_pins,
             fd_instrument_pins=fd_instrument_pins,
-        )
-    except PasswordRequiredError as first_exc:
-        if password or not (filename.lower().endswith(".pdf") or raw_bytes.lstrip()[:5] == b"%PDF-"):
-            raise
-        secret_names = [n for n in list_secret_names(conn) if n.startswith("cas_password")]
-        for sname in secret_names:
-            try:
-                cand_pw = get_secret(conn, config, sname)
-            except Exception:
-                cand_pw = None
-            if not cand_pw:
-                continue
-            try:
-                prev_unlocked = preview_import(
-                    conn,
-                    raw_bytes,
-                    filename,
-                    password=cand_pw,
-                    source_kind=source_kind,
-                    force_reparse=force_reparse,
-                    pan_confirmations=pan_confirmations,
-                    account_overrides=account_overrides,
-                    mapping=mapping,
-                    recipe_id=recipe_id,
-                    account_pins=account_pins,
-                    fd_instrument_pins=fd_instrument_pins,
-                )
-                prev_unlocked.unlocked_by_saved_secret = True
-                unlock_note = f"Unlocked using saved secret '{sname}'."
-                prev_unlocked.warnings.append(unlock_note)
-                prev_unlocked.info_notes.append(unlock_note)
-                return prev_unlocked
-            except PasswordRequiredError:
-                continue
-        raise first_exc
+            instrument_pins=instrument_pins,
+            instrument_answers=instrument_answers,
+            is_reread=is_reread,
+        ),
+    )
+    if unlocked_name is not None:
+        prev.unlocked_by_saved_secret = True
+        unlock_note = f"Unlocked using saved secret '{unlocked_name}'."
+        prev.warnings.append(unlock_note)
+        prev.info_notes.append(unlock_note)
+    return prev
 
 
 def parse_import_with_auto_unlock(
@@ -2316,41 +3318,22 @@ def parse_import_with_auto_unlock(
     Preserves `detect_and_parse` field-length validation and returns
     `(parsed, unlocked_by_saved_secret, unlocked_secret_name)`.
     """
-    try:
-        parsed = detect_and_parse(
+    parsed, unlocked_name = _run_with_saved_pdf_passwords(
+        conn,
+        config,
+        raw_bytes,
+        filename,
+        password,
+        lambda pw: detect_and_parse(
             raw_bytes,
             filename,
-            password=password,
+            password=pw,
             source_kind=source_kind,
             mapping=mapping,
             recipe_id=recipe_id,
             conn=conn,
-        )
-        return parsed, False, None
-    except PasswordRequiredError as first_exc:
-        if password or not (filename.lower().endswith(".pdf") or raw_bytes.lstrip()[:5] == b"%PDF-"):
-            raise
-        secret_names = [n for n in list_secret_names(conn) if n.startswith("cas_password")]
-        for sname in secret_names:
-            try:
-                cand_pw = get_secret(conn, config, sname)
-            except Exception:
-                cand_pw = None
-            if not cand_pw:
-                continue
-            try:
-                parsed = detect_and_parse(
-                    raw_bytes,
-                    filename,
-                    password=cand_pw,
-                    source_kind=source_kind,
-                    mapping=mapping,
-                    recipe_id=recipe_id,
-                    conn=conn,
-                )
-                return parsed, True, sname
-            except PasswordRequiredError:
-                continue
-        raise first_exc
+        ),
+    )
+    return parsed, unlocked_name is not None, unlocked_name
 
 

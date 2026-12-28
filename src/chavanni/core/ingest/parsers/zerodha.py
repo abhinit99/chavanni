@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import re
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any
 
 import openpyxl
@@ -26,6 +28,9 @@ from chavanni.core.ingest.models import (
 from chavanni.core.ingest.parsers.csv_guard import (
     CSV_FIX_HELP,
     CsvRecord,
+    cell_decimal,
+    decode_head_text,
+    decode_statement_text,
     heading_column_is_strict,
     normalize_heading_cells,
     read_csv_strict,
@@ -102,17 +107,6 @@ def _parse_date(val: object) -> date:
     if parsed < date(1900, 1, 1):
         raise ValueError("Trade date is before 1900")
     return parsed
-
-
-def _clean_decimal(val: object) -> Decimal | None:
-    s = str(val if val is not None else "").replace(",", "").strip()
-    if not s:
-        return None
-    try:
-        dec = Decimal(s)
-    except InvalidOperation:
-        return None
-    return dec if dec.is_finite() else None
 
 
 def _normalize_symbol(symbol: str) -> str:
@@ -244,7 +238,7 @@ def _rows_from_csv(
     bool,
     list[str],
 ]:
-    text = data.decode("utf-8-sig", errors="replace")
+    text = decode_statement_text(data, "Zerodha tradebook")
     records = read_csv_strict(text, ",", "Zerodha tradebook")
     sections: list[tuple[list[str], list[Any]]] = []
     detected_client_id: str | None = None
@@ -489,8 +483,8 @@ def _is_trade_candidate(row: dict[str, Any]) -> bool:
     trade_type = str(row.get("trade_type") or row.get("type") or "").strip().lower()
     if trade_type not in ("buy", "b", "sell", "s"):
         return False
-    qty = _clean_decimal(row.get("quantity"))
-    price = _clean_decimal(row.get("price"))
+    qty = cell_decimal(row.get("quantity"))
+    price = cell_decimal(row.get("price"))
     if qty is None or price is None or qty <= Decimal("0") or price < Decimal("0"):
         return False
     try:
@@ -731,8 +725,8 @@ def parse_zerodha_tradebook(
             )
             continue
 
-        qty_dec = _clean_decimal(row.get("quantity"))
-        price_dec = _clean_decimal(row.get("price"))
+        qty_dec = cell_decimal(row.get("quantity"))
+        price_dec = cell_decimal(row.get("price"))
         if qty_dec is None or price_dec is None or qty_dec <= Decimal("0") or price_dec < Decimal("0"):
             malformed_rows += 1
             warnings.append(
@@ -797,6 +791,8 @@ def parse_zerodha_tradebook(
                 exchange=inst_exch,
                 name=symbol,
             )
+        else:
+            instruments[inst_key] = instruments[inst_key].also_listed_as(symbol)
 
         dkey = compute_dedup_key(
             event_type=event_type,
@@ -900,7 +896,9 @@ def parse_zerodha_tradebook(
         warnings.append(f"{zero_price_rows} row(s) had zero execution price; verify cost basis.")
     if missing_isin_symbols:
         warnings.append(
-            f"Missing ISIN for symbol(s): {', '.join(sorted(missing_isin_symbols))}; matched by exchange ticker."
+            f"No ISIN for symbol(s): {', '.join(sorted(missing_isin_symbols))}. These rows are saved "
+            "as a share without an ISIN, separate from one with an ISIN, unless you confirm they're "
+            "the same."
         )
 
     accounts = [
@@ -959,8 +957,11 @@ def detect(data: bytes, filename: str, source_kind: str | None = None) -> Detect
     if lower.endswith(".xls"):
         return Detection(NAME, "filename ends with .xls", 0.8)
     if lower.endswith(".csv") or lower.endswith(".txt"):
-        head = data[:32768].decode("utf-8-sig", errors="replace").lower()
-        if _is_tradebook_csv_head(head):
+        head = decode_head_text(data, 32768).lower()
+        if any(
+            len(row) >= 4 and _is_tradebook_csv_head(",".join(row))
+            for row in list(csv.reader(io.StringIO(head, newline="")))[:40]
+        ):
             return Detection(NAME, "tradebook CSV header found", 0.6)
     return None
 

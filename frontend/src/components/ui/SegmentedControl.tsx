@@ -45,7 +45,7 @@ function OwnSegmentedControl<V extends string>({
       }}
       aria-label={label}
       className={cx(
-        "inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-track border border-rule bg-surface-track p-0.5 [scrollbar-width:none]",
+        "cv-more-sideways inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-track border border-rule bg-surface-track p-0.5 [scrollbar-width:none]",
         fill && "flex w-full *:flex-1",
         className,
       )}
@@ -61,6 +61,7 @@ function OwnSegmentedControl<V extends string>({
             "motion-colors hover:text-ink",
             "data-pressed:bg-surface-raised data-pressed:text-ink data-pressed:font-semibold",
             "data-pressed:shadow-ring",
+            "forced-colors:data-pressed:[forced-color-adjust:none] forced-colors:data-pressed:bg-[Highlight] forced-colors:data-pressed:text-[HighlightText]",
             "data-disabled:cursor-not-allowed data-disabled:opacity-50",
           )}
         >

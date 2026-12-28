@@ -2,16 +2,18 @@
 
 A broker recipe maps an exact broker CSV or Excel export to Chavanni's import fields. It is data only — no Python, no WASM, no network. Load a recipe and matching files import directly in **Inbox → Import**.
 
-Three recipes ship bundled (disabled or enabled from **Settings → Extensions → Broker Recipes**):
+Five recipes ship bundled (disabled or enabled from **Settings → Extensions → Broker Recipes**):
 
+- [INDmoney — US Stocks Transaction Report](../../src/chavanni/core/ingest/recipes/bundled/indmoney_us_trades.toml)
 - [Groww — Stocks Order History](../../src/chavanni/core/ingest/recipes/bundled/groww_stocks_order_history.toml)
+- [Kotak Neo — Transaction Statement](../../src/chavanni/core/ingest/recipes/bundled/kotak_neo_transaction_statement.toml)
 - [Kuvera — Mutual Fund Trades](../../src/chavanni/core/ingest/recipes/bundled/kuvera_mf_trades.toml)
 - [Upstox — Equity Tradebook](../../src/chavanni/core/ingest/recipes/bundled/upstox_equity_tradebook.toml)
 
 ## Make a recipe from a file
 
-1. Upload the broker export in **Inbox → Import** until the preview shows unmapped columns.
-2. Open **Contribute this format**. Chavanni generates a local `.toml` recipe and a 100% made-up sample file from the column headings and the broker's words for purchases, sales and order states. Other words in rows you left out, such as "Transfer to" a person, aren't copied. Nothing is uploaded.
+1. Upload the broker export in **Inbox → Import**, match its columns by hand and commit the import.
+2. Click **Contribute this format**, which then appears on the same page. It is gone once you leave Inbox. Chavanni generates a local `.toml` recipe and a 100% made-up sample file from the column headings and the broker's words for purchases, sales and order states. Other words in rows you left out, such as "Transfer to" a person, aren't copied. Nothing is uploaded.
 3. Inspect and edit the TOML if needed, then save it in your own repo.
 4. Load it via **Settings → Extensions → Broker Recipes → Load .toml recipe**.
 
@@ -50,6 +52,10 @@ Executed = "use"
 Cancelled = "leave_out"
 ```
 
+### Files in US dollars
+
+Add `currency = "USD"` when the file's amounts are in dollars. Without it, amounts are read as rupees. Such a recipe needs `kind = "shares_etf"` and a `ticker` column, and can't map `isin` or `stt`. Each ticker is saved as a US share, so no instrument questions are asked. Amounts and fees are rounded to cents; quantities are kept as the broker printed them. Stock splits aren't in trade files: record them yourself. Matching columns by hand reads rupees only, so it refuses a money column, including STT, whose heading says the amounts are in `$` or `USD`.
+
 ### Fields
 
 `columns` and `fields` must have the same length, position by position. Supported field meanings:
@@ -60,7 +66,7 @@ Required mappings: one `date`; at least one of `name` / `isin` / `ticker`; at le
 
 `status_words` values are only `use` or `leave_out`; `words` values are only `buy`, `sell`, or `leave_out`. Type words like `switch`, `dividend`, `bonus`, and `split` are restricted and can only be `leave_out`.
 
-Recipe files are limited to 64 KiB. `id` must be 2–64 lowercase letters, digits, hyphens, or underscores. Recipes may not contain PAN-shaped text or control characters.
+Recipe files are limited to 64 KiB. `id` must be 2–64 lowercase letters, digits, hyphens, or underscores. A recipe is refused if a PAN-shaped text is anywhere in the file, comments too, or if it has control characters or marks that reverse text.
 
 ## Test and use it
 

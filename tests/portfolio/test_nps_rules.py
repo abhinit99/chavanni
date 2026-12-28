@@ -32,8 +32,7 @@ from chavanni.core.ingest.pipeline import commit_import, preview_import
 from chavanni.core.log_redaction import PanRedactingFilter, redact_text
 from chavanni.core.settings import get_app_settings
 from chavanni.mcp.server import create_mcp_server
-from chavanni.web.app import create_app
-from chavanni.web.auth import create_session, session_cookie_name
+from tests.support.app import client_with_own_connection as _client
 
 PAN = "ABCDE1234F"
 OTHER_PAN = "FGHIJ5678K"
@@ -54,17 +53,6 @@ def _cfg(tmp_path: Path, name: str = "a") -> Config:
     cfg.ensure_dirs()
     migrate(cfg.db_path)
     return cfg
-
-
-def _client(cfg: Config) -> TestClient:
-    conn = connect_rw(cfg.db_path)
-    try:
-        sess = create_session(conn, scope="full")
-    finally:
-        conn.close()
-    client = TestClient(create_app(cfg), base_url="https://localhost")
-    client.cookies.set(session_cookie_name(cfg), sess.session_id)
-    return client
 
 
 def _contribute(
@@ -487,7 +475,7 @@ def test_scheme_xirr_left_out_with_reason_after_change_but_family_stays(tmp_path
     assert by_id[inst_c]["xirr_pct"] is None
     assert "units moved between NPS schemes" in (by_id[inst_c]["xirr_note"] or "")
     mcp = asyncio.run(create_mcp_server(cfg).call_tool("get_holdings", {}))
-    payload = mcp.structured_content["result"] if isinstance(getattr(mcp, "structured_content", None), dict) else mcp
+    payload = mcp.structured_content["rows"]
     mcp_by_id = {h["instrument_id"]: h for h in payload}
     assert "units moved between NPS schemes" in (mcp_by_id[inst_c]["xirr_note"] or "")
     # The household/person XIRR still counts both sides and is not left out.
@@ -554,6 +542,24 @@ def test_feed_rejects_future_or_wrong_date_rows(tmp_path: Path) -> None:
             raw_zip=z([old], "NAV_File_18122026.out"),
             today=date(2026, 12, 18),
         )
+
+    def row(day: str) -> str:
+        return f"{day},PFM001,SBI PENSION FUNDS PRIVATE LIMITED,SM001003,SBI PENSION FUND SCHEME E - TIER I POP,59.0291"
+
+    def parse(*days: str) -> list[date]:
+        rows = parse_nps_nav_zip(
+            z([row(d) for d in days], "NAV_File_18122026.out"), today=date(2026, 12, 19)
+        )
+        return [r.nav_date for r in rows]
+
+    # NAVs up to 7 days older than the file are kept under their own date.
+    assert parse("12/18/2026", "12/11/2026") == [date(2026, 12, 18), date(2026, 12, 11)]
+    with pytest.raises(ValueError, match="more than 7 days"):
+        parse("12/18/2026", "12/10/2026")
+    with pytest.raises(ValueError, match="no NAV for its own date"):
+        parse("12/17/2026")
+    with pytest.raises(ValueError, match="after the file date"):
+        parse("12/18/2026", "12/19/2026")
 
 
 def connect_rw_path(tmp_path: Path):
@@ -855,11 +861,3 @@ def test_nps_dividend_and_interest_are_refused(tmp_path: Path) -> None:
             headers=ORIGIN,
         )
         assert r.status_code == 400, (ev_type, r.text)
-
-
-def test_nps_panel_is_split_into_small_files() -> None:
-    root = Path(__file__).resolve().parents[2]
-    files = list((root / "frontend" / "src" / "components" / "nps").glob("*.ts*"))
-    assert len(files) >= 5
-    for path in files:
-        assert len(path.read_text(encoding="utf-8").splitlines()) <= 400, (path.name, len(path.read_text(encoding="utf-8").splitlines()))

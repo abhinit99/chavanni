@@ -1,9 +1,12 @@
 import React from "react";
 import type { components } from "../../api/schema";
+import { EnterRateButton } from "../common/EnterRateButton";
 import { QualityBadge } from "../common/QualityBadge";
 import { Money } from "../money/Money";
 import { accountNameWithOwner } from "../../lib/pan";
 import { Badge, Button } from "../ui";
+import { formatUnits } from "../../lib/units";
+import { needsCostOrDate } from "../../lib/holdingsPanel";
 
 type HoldingDetailResponse = components["schemas"]["HoldingDetailResponse"];
 
@@ -18,7 +21,7 @@ export const HoldingDetailLots: React.FC<{
   return (
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
-              <h4 className="font-semibold text-base">Open FIFO lots ({detail.lots.length})</h4>
+              <h3 className="font-semibold text-base">Open FIFO lots ({detail.lots.length})</h3>
             </div>
 
             <div className="border border-rule rounded-box overflow-x-auto" tabIndex={0}>
@@ -49,9 +52,7 @@ export const HoldingDetailLots: React.FC<{
                         {accountNameWithOwner(l.account_label, l.owner_pan)}
                       </td>
                       <td className="num">
-                        {Number.isFinite(Number(l.remaining_units))
-                          ? Number(l.remaining_units).toFixed(3)
-                          : l.remaining_units}
+                        {formatUnits(l.remaining_units, 3)}
                       </td>
                       <td className="num">
                         {!l.cost_with_fees ? (
@@ -71,7 +72,9 @@ export const HoldingDetailLots: React.FC<{
                         {l.event_id !== null &&
                           !schemeChangeEventIds.has(String(l.event_id)) &&
                           !l.cost_unknown_from_charge &&
-                          (!l.cost_known || !l.acquired_known) && (
+                          needsCostOrDate({
+                            quality_reasons: (l.quality.reasons ?? []).map((r) => r.code),
+                          }) && (
                           <div className="mt-0.5 text-right">
                             <Button
                               variant="link"
@@ -84,6 +87,11 @@ export const HoldingDetailLots: React.FC<{
                             </Button>
                           </div>
                         )}
+                        {!l.cost_known && (
+                          <div className="mt-0.5 text-right">
+                            <EnterRateButton quality={l.quality} />
+                          </div>
+                        )}
                       </td>
                       <td>
                         <div className="flex flex-wrap items-center gap-1">
@@ -91,6 +99,10 @@ export const HoldingDetailLots: React.FC<{
                             <Badge mono tone={l.term_status === "LTCG" ? "gain" : "neutral"}>
                               {l.term_status}
                             </Badge>
+                          ) : l.term_unknown_reason ? (
+                            <span className="text-xs text-ink-muted">
+                              Unknown. {l.term_unknown_reason}
+                            </span>
                           ) : (
                             <span
                               className="text-xs text-ink-muted"

@@ -1,4 +1,5 @@
 import type { Page } from "@playwright/test";
+import { THEMES } from "../src/theme/themes";
 import {
   disposeServer,
   expect,
@@ -258,11 +259,11 @@ for (const width of [390, 1280]) test(`Transactions fit at ${width}px for every 
   }
 });
 
-test("resizing across 1500px keeps focus, even in a form field, and Esc returns it to the row", async ({
+test("resizing across 1440px keeps focus, even in a form field, and Esc returns it to the row", async ({
   page,
 }) => {
   test.setTimeout(120_000);
-  await page.setViewportSize({ width: 1500, height: 900 });
+  await page.setViewportSize({ width: 1440, height: 900 });
   await openApp(page, "/holdings");
   await expect(page.getByRole("tab", { name: /Positions \(/ })).toBeVisible();
   const table = page
@@ -283,7 +284,7 @@ test("resizing across 1500px keeps focus, even in a form field, and Esc returns 
   await expect(field).toBeFocused();
   await page.setViewportSize({ width: 1200, height: 900 });
   await expect(field).toBeFocused();
-  await page.setViewportSize({ width: 1500, height: 900 });
+  await page.setViewportSize({ width: 1440, height: 900 });
   await expect(field).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(panel).toHaveCount(0);
@@ -306,8 +307,7 @@ test("opening a second row with the keyboard and pressing Esc returns focus to t
   const first = rows.nth(0);
   const second = rows.nth(1);
   const secondName =
-    (await second.locator("td").first().locator("span.truncate").first().textContent())?.trim() ||
-    "";
+    (await second.locator("td").first().locator("span").first().textContent())?.trim() || "";
   await first.focus();
   await page.keyboard.press("Enter");
   const panel = page.getByRole("complementary", { name: secondName });
@@ -497,4 +497,95 @@ test("imports an FD snapshot from the shared template and opens it in Fixed/Gold
   await expect(fd.getByRole("button", { name: /Edit FD details|Record FD transaction/ })).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Balance snapshots (1)" })).toBeVisible();
   await expect(page.getByRole("button", { name: /Edit transaction/ })).toBeDisabled();
+});
+
+test("a foreign dividend's whole tax date shows in its field in every theme", async ({ page }) => {
+  test.setTimeout(120_000);
+  await openApp(page, "/holdings");
+  for (const { id } of THEMES) {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.evaluate((look) => localStorage.setItem("chavanni_look", look), id);
+    await page.reload();
+    await expect(page.locator("html")).toHaveAttribute("data-look", id);
+    await page.getByRole("button", { name: "Add transaction / asset" }).click();
+    const panel = page.getByRole("complementary", { name: "Add manual transaction or asset" });
+    await panel.getByLabel("Currency").selectOption("USD");
+    await panel.getByLabel("Event type").selectOption("DIVIDEND");
+    const date = panel.getByLabel("Tax date");
+    await date.fill("2026-06-15");
+    // The side panel stays narrow on a wide screen, so the columns that return there matter too.
+    for (const width of [360, 390, 640, 1280]) {
+      await page.setViewportSize({ width, height: 844 });
+      // A cut date field doesn't widen the page: compare it with the width its own content takes.
+      const short = await date.evaluate((el: HTMLInputElement) => {
+        const copy = el.cloneNode() as HTMLInputElement;
+        copy.value = el.value;
+        Object.assign(copy.style, { position: "absolute", width: "max-content", minWidth: "0" });
+        el.parentElement!.append(copy);
+        const needed = copy.getBoundingClientRect().width;
+        copy.remove();
+        return needed - el.getBoundingClientRect().width;
+      });
+      expect(short, `${id} at ${width}px`).toBeLessThanOrEqual(2);
+    }
+  }
+});
+
+test("a long share name left out of TWR wraps in its own column in every theme", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.route("**/api/overview*", async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    body.twr_split_date_shares = [
+      { instrument_id: 1, name: "International Business Machines Corporation" },
+    ];
+    await route.fulfill({ response, json: body });
+  });
+  await openApp(page, "/");
+  for (const { id } of THEMES) {
+    await page.evaluate((look) => localStorage.setItem("chavanni_look", look), id);
+    await page.reload();
+    const share = page.getByRole("button", { name: "International Business Machines Corporation" });
+    await expect(share).toBeVisible();
+    const spill = await share.evaluate((button) => {
+      const text = document.createRange();
+      text.selectNodeContents(button);
+      const note = button.parentElement!.getBoundingClientRect();
+      return text.getBoundingClientRect().right - note.right;
+    });
+    expect(spill, id).toBeLessThanOrEqual(1);
+  }
+});
+
+test("the exchange rate link in a transaction row is never cut off", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.route(/\/api\/holdings\/\d+(\?|$)/, async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    const event = body.events[0];
+    event.quality_reasons = ["fx_rate_missing"];
+    event.quality.reasons = [
+      {
+        code: "fx_rate_missing",
+        label: "Exchange rate missing",
+        link_path: "/settings?tab=system&fx_date=2024-06-14",
+        link_label: "Enter exchange rate",
+      },
+    ];
+    await route.fulfill({ response, json: body });
+  });
+  await openApp(page, "/holdings?instrument=1");
+  for (const { id } of THEMES) {
+    await page.evaluate((look) => localStorage.setItem("chavanni_look", look), id);
+    await page.goto(`${server.url}/holdings?instrument=1`);
+    const link = page.getByRole("button", { name: "Enter exchange rate" });
+    await link.scrollIntoViewIfNeeded();
+    const cut = await link.evaluate((button) =>
+      [button, ...button.querySelectorAll("*")].some((el) => {
+        const style = getComputedStyle(el);
+        return style.overflowX !== "visible" && el.scrollWidth > el.clientWidth;
+      })
+    );
+    expect(cut, id).toBe(false);
+  }
 });

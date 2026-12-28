@@ -46,10 +46,6 @@ def _report(ledger, fy=FY):
     return rep, realized_gains(ledger, fy, PAN, replay=rep)
 
 
-def _rows(ledger, fy=FY):
-    return _report(ledger, fy)[1].rows
-
-
 @pytest.mark.parametrize("old_first", [True, False])
 def test_known_link_sale_uses_own_demat_queue_not_another_demat(old_first: bool):
     b = Book()
@@ -480,7 +476,7 @@ def test_proven_link_same_answer_tax_page_mcp_stdio_http_and_after_class_change(
             limited_pans = _rpc_call(client, one_token, "list_pans", {})
             assert len(limited_pans) == 1
             assert limited_pans[0]["masked_pan"].endswith("111Q")
-            limited_holdings = _rpc_call(client, one_token, "get_holdings", {})
+            limited_holdings = _rpc_call(client, one_token, "get_holdings", {})["rows"]
             assert all(h["name"] != "Secret B Ltd" for h in limited_holdings)
             limited_gains = _rpc_call(
                 client, one_token, "get_realized_gains", {"fy": "2025-26", "include_rows": True}
@@ -814,6 +810,8 @@ def test_one_demat_two_brokers_is_unknown_and_outside_choice_answers_it(tmp_path
             assert row["settles_into_label"] == "A demat that isn't in Chavanni"
             assert row["stored_link_account_id"] is None
             assert row["stored_link_outside_demat"] is True
+            non_broker = next(a for a in meta["accounts"] if a["kind"] == "demat")
+            assert non_broker["stored_link_outside_demat"] is False
             # With Groww outside and Zerodha outside as well, figures are main's verified ones.
             r = client.put(
                 f"/api/settings/accounts/{z}/link",

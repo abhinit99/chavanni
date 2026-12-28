@@ -253,7 +253,7 @@ def test_holding_says_why_its_xirr_is_missing(tmp_path: Path) -> None:
         assert infy["xirr_left_out_reasons"] == ["unmatched_disposal"]
         assert infy["xirr_note"] == "Left out of returns: a sale has no matching earlier purchase."
 
-        mcp = {h["isin"]: h for h in env.mcp("get_holdings", {"pan": PAN1})}
+        mcp = {h["isin"]: h for h in env.mcp("get_holdings", {"pan": PAN1})["rows"]}
         assert mcp[INFY]["xirr_pct"] is None
         assert mcp[INFY]["xirr_left_out_reasons"] == ["unmatched_disposal"]
         assert mcp[INFY]["xirr_note"] == infy["xirr_note"]
@@ -760,21 +760,6 @@ def _commit(env: Env, raw: bytes, name: str, *, answer: str | None = "add") -> i
     return int(res.import_file_id)
 
 
-def _live_depository_ids(env: Env) -> list[int]:
-    return [
-        int(r["id"])
-        for r in env.conn.execute(
-            """
-            SELECT le.id FROM ledger_events le
-            WHERE json_extract(le.detail, '$.cdsl_depository_txn') = 1
-              AND le.event_type != 'REVERSAL'
-              AND NOT EXISTS (SELECT 1 FROM ledger_events r WHERE r.event_type = 'REVERSAL' AND r.related_event_id = le.id)
-            ORDER BY le.id
-            """
-        )
-    ]
-
-
 def _depository_row(env: Env, event_type: str, qty: str) -> int:
     ids = [
         int(r["id"])
@@ -827,7 +812,7 @@ def _portfolio_view(env: Env) -> dict[str, Any]:
         ]
         # Event ids differ between import orders; nothing else may.
         d["recent_events"] = sorted(
-            ({k: v for k, v in e.items() if k not in ("id", "instrument_name")} for e in d["recent_events"]), key=repr
+            ({k: v for k, v in e.items() if k not in ("id", "account_id", "instrument_name")} for e in d["recent_events"]), key=repr
         )
         return d
 
