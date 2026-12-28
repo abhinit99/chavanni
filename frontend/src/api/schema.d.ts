@@ -11611,7 +11611,7 @@ export interface components {
              * @description How this copy was installed, which decides how it is updated.
              * @enum {string}
              */
-            kind: "docker" | "source" | "mac" | "deb" | "tar";
+            kind: "docker" | "source" | "mac" | "deb" | "tar" | "windows";
             /**
              * Download Url
              * @description The file to install; null where commands do the update.

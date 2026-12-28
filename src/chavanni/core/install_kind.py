@@ -13,7 +13,7 @@ from typing import Literal
 from chavanni import __version__
 
 InstallKind = Literal["docker", "source", "app"]
-UpdateKind = Literal["docker", "source", "mac", "deb", "tar"]
+UpdateKind = Literal["docker", "source", "mac", "deb", "tar", "windows"]
 
 GITHUB_URL = "https://github.com/shantanugoel/chavanni"
 # desktop/linux/install.sh leaves this file beside the app; a .deb doesn't have it.
@@ -87,11 +87,13 @@ def update_kind() -> UpdateKind:
         return kind
     if sys.platform == "darwin":
         return "mac"
+    if sys.platform == "win32":
+        return "windows"
     return "tar" if (Path(sys.prefix).parent / TAR_INSTALL_MARKER).is_file() else "deb"
 
 
 def update_download_url(version: str) -> str | None:
-    """The file that updates this copy, or None where commands do it."""
+    """The file that updates this copy, or None where commands do it or no release has one."""
     name = {
         "mac": f"Chavanni-{version}-macos-arm64.dmg",
         "deb": f"Chavanni-{version}-linux-x86_64.deb",
@@ -163,7 +165,9 @@ def update_commands(version: str) -> list[str]:
 
 
 def update_guide_url() -> str:
-    section = {"docker": "update-docker", "source": "update-a-source-install"}.get(
-        update_kind(), "update-the-mac-or-linux-app"
-    )
+    section = {
+        "docker": "update-docker",
+        "source": "update-a-source-install",
+        "windows": "update-the-windows-app",
+    }.get(update_kind(), "update-the-mac-or-linux-app")
     return f"{GITHUB_URL}/blob/main/docs/updating.md#{section}"

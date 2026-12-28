@@ -19,13 +19,14 @@ function savedLater(): string | null {
   }
 }
 
-const INSTALL_STEP: Record<"deb" | "tar", React.ReactNode> = {
+const INSTALL_STEP: Record<"deb" | "tar" | "windows", React.ReactNode> = {
   deb: <>Double-click the downloaded file to install it.</>,
   tar: (
     <>
       Extract the downloaded file and run <code className="font-mono-code">./install.sh</code> in it.
     </>
   ),
+  windows: <>Delete the old program folder and extract the new ZIP in its place.</>,
 };
 
 function MacSteps({ update }: { update: Update }) {
@@ -51,11 +52,13 @@ function MacSteps({ update }: { update: Update }) {
   );
 }
 
-function AppSteps({ update, kind }: { update: Update; kind: "deb" | "tar" }) {
+function AppSteps({ update, kind }: { update: Update; kind: "deb" | "tar" | "windows" }) {
+  // Windows builds aren't on GitHub Releases yet; the guide says where to get one.
+  const download = update.download_url ?? (kind === "windows" ? update.guide_url : update.release_url);
   return (
     <ol className="list-decimal space-y-3 pl-5">
       <li>
-        <a className={buttonClass("primary", "sm")} href={update.download_url ?? update.release_url}>
+        <a className={buttonClass("primary", "sm")} href={download}>
           Download {update.version}
         </a>
       </li>
@@ -64,7 +67,7 @@ function AppSteps({ update, kind }: { update: Update; kind: "deb" | "tar" }) {
         Closing this page isn't enough.
       </li>
       <li>{INSTALL_STEP[kind]}</li>
-      <li>Open Chavanni.</li>
+      <li>Open {kind === "windows" ? <code className="font-mono-code">Chavanni.exe</code> : "Chavanni"}.</li>
     </ol>
   );
 }

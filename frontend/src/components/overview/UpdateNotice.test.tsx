@@ -59,6 +59,15 @@ describe("UpdateNotice", () => {
     expect(within(dialog).queryByLabelText("Update commands")).toBeNull();
   });
 
+  it("sends the Windows app to the guide for its ZIP", async () => {
+    answer({ update: { ...MAC, kind: "windows", download_url: null } });
+    render(<UpdateNotice />);
+    fireEvent.click(await screen.findByRole("button", { name: "How to update" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByRole("link", { name: /Download/ }).getAttribute("href")).toBe(MAC.guide_url);
+    expect(dialog.textContent).toContain("old program folder");
+  });
+
   it("gives Docker the commands", async () => {
     answer({ update: DOCKER });
     render(<UpdateNotice />);

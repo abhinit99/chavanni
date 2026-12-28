@@ -147,6 +147,17 @@ def test_each_desktop_package_gets_its_own_file(
     assert f'MARKER_FILE="{install_kind.TAR_INSTALL_MARKER}"' in install_script
 
 
+def test_the_windows_app_is_sent_to_its_guide(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _as_app(monkeypatch, tmp_path, "win32")
+    assert install_kind.update_kind() == "windows"
+    # Windows builds aren't attached to releases yet, so there is no file to link.
+    assert install_kind.update_download_url("9.8.7") is None
+    assert install_kind.update_commands("9.8.7") == []
+    guide = (ROOT / "docs" / "updating.md").read_text(encoding="utf-8")
+    assert install_kind.update_guide_url().endswith("#update-the-windows-app")
+    assert "\n## Update the Windows app\n" in guide
+
+
 @pytest.mark.parametrize(
     ("kind", "git_head", "expected", "not_expected"),
     [

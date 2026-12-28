@@ -146,7 +146,7 @@ class AuthStatusResponse(BaseModel):
 
 class UpdateDto(BaseModel):
     version: str
-    kind: Literal["docker", "source", "mac", "deb", "tar"] = Field(
+    kind: Literal["docker", "source", "mac", "deb", "tar", "windows"] = Field(
         description="How this copy was installed, which decides how it is updated."
     )
     download_url: str | None = Field(
