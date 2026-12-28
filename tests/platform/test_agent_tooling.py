@@ -8,10 +8,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 WORKTREE_SCRIPT = ROOT / "scripts" / "worktree.sh"
 CHECK_SCRIPT = ROOT / "scripts" / "check.sh"
 THROWAWAY_SCRIPT = ROOT / "scripts" / "throwaway.sh"
+# The developer scripts are for macOS and Linux; on Windows `bash` may even be WSL's.
+UNIX_SCRIPTS = pytest.mark.skipif(os.name == "nt", reason="the developer scripts are for macOS and Linux")
 
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -91,6 +95,7 @@ def test_gitattributes_merges_parallel_changelog_additions_without_conflict(tmp_
     assert "<<<<<<<" not in merged
 
 
+@UNIX_SCRIPTS
 def test_worktree_clean_is_preview_by_default_and_protects_active_worktrees(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
     wt_script = repo / "scripts" / "worktree.sh"
@@ -198,6 +203,7 @@ def test_worktree_clean_is_preview_by_default_and_protects_active_worktrees(tmp_
     assert repo.exists()
 
 
+@UNIX_SCRIPTS
 def test_worktree_create_and_pr_handle_relative_dirs_and_safe_pr_checkout(tmp_path: Path) -> None:
     origin = tmp_path / "origin.git"
     _git(tmp_path, "init", "-q", "--bare", str(origin))
@@ -247,6 +253,7 @@ def test_worktree_create_and_pr_handle_relative_dirs_and_safe_pr_checkout(tmp_pa
     assert refs == ""
 
 
+@UNIX_SCRIPTS
 def test_throwaway_script_isolates_env_disables_scheduler_and_cleans_up(tmp_path: Path) -> None:
     marker_cmd = [
         sys.executable,
@@ -291,6 +298,7 @@ def test_throwaway_script_isolates_env_disables_scheduler_and_cleans_up(tmp_path
     assert not Path(data_dir_str).exists(), "throwaway temp data dir must be removed on exit"
 
 
+@UNIX_SCRIPTS
 def test_check_script_propagates_build_failure_inside_parallel_lane(tmp_path: Path) -> None:
     """Regression: a failing frontend build must fail `check.sh static` even if old static/ exists."""
     fake_repo = tmp_path / "repo"
@@ -339,6 +347,7 @@ def test_check_script_propagates_build_failure_inside_parallel_lane(tmp_path: Pa
     assert "simulated build failure" in res.stderr
 
 
+@UNIX_SCRIPTS
 def test_check_script_rejects_unknown_part_and_reports_missing_frontend_deps(tmp_path: Path) -> None:
     bad = subprocess.run(
         ["bash", str(CHECK_SCRIPT), "bogus"], capture_output=True, text=True, check=False

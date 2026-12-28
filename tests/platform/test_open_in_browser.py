@@ -6,6 +6,7 @@ the default web browser. These tests fake the desktop tools and check which comm
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +15,8 @@ from typing import Any
 import pytest
 
 from chavanni.cli import start as start_cli
+
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="these fake the Linux desktop tools")
 
 FILE_URI = "file:///tmp/Chavanni-sign-in-0123456789abcdef01234567.html"
 HTTP_URI = "http://chavanni.localhost:8765/"

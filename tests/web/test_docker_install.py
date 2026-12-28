@@ -32,6 +32,7 @@ from chavanni.web.auth import (
     session_cookie_name,
 )
 from chavanni.web.runtime_state import RuntimeRecord, write_runtime_record
+from tests.support.permissions import assert_private
 
 BASE = "https://localhost"
 
@@ -260,7 +261,7 @@ def test_diagnostics_show_a_separate_scheduler(
 
     streams = capsys.readouterr()
     assert (streams.out + streams.err).count("[scheduler] started") == 1
-    assert scheduler_log_path(cfg).stat().st_mode & 0o777 == 0o600
+    assert_private(scheduler_log_path(cfg))
 
     text = build_diagnostics_text(cfg, launch_mode="web", data_mode="real")
     logs = text.split("=== Recent Scheduler Logs")[1]

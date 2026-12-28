@@ -85,7 +85,7 @@ def main() -> int:
     parser.add_argument("--root", type=Path, default=ROOT)
     root = parser.parse_args().root
     found = [
-        f"{path.relative_to(root)}:{line}: error caught and lost"
+        f"{path.relative_to(root).as_posix()}:{line}: error caught and lost"
         for path in sorted((root / "src").rglob("*.py"))
         for line in hidden_errors(path)
     ]

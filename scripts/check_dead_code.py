@@ -33,13 +33,13 @@ def unused_code(source: Path) -> list[str]:
         # Other variables are mostly fields, which `asdict` and Pydantic read without naming them.
         if item.typ in KINDS or (item.typ == "variable" and item.name.isupper()):
             code = ERROR_CODES[item.typ]
-            found.append(f"{item.filename}:{item.first_lineno}: {item.message} [{code}]")
+            found.append(f"{Path(item.filename).as_posix()}:{item.first_lineno}: {item.message} [{code}]")
     return found
 
 
 def exceptions_without_reason(source: Path) -> list[str]:
     return [
-        f"{path}:{number}: name the code and the reason: `# noqa: V103 -- why`"
+        f"{path.as_posix()}:{number}: name the code and the reason: `# noqa: V103 -- why`"
         for path in sorted(source.rglob("*.py"))
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
         if _NOQA.search(line) and not _NOQA_WITH_REASON.search(line)
@@ -53,7 +53,7 @@ def main() -> int:
     source = root / "src"
     problems = unused_code(source) + exceptions_without_reason(source)
     for problem in problems:
-        print(problem.replace(f"{root}/", ""))
+        print(problem.replace(f"{root.as_posix()}/", ""))
     if problems:
         print(f"\n{len(problems)} to fix. Delete what nothing uses; scripts/check_dead_code.py says how to keep the rest.")
     return 1 if problems else 0

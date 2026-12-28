@@ -75,7 +75,7 @@ def copied_functions(root: Path, folder: str) -> dict[str, list[str]]:
     for path in sorted((root / folder).rglob("*.py")):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, FunctionDef) and (outline := _outline(node)):
-                alike[outline].append((f"{path.relative_to(root)}:{node.lineno} {node.name}", node))
+                alike[outline].append((f"{path.relative_to(root).as_posix()}:{node.lineno} {node.name}", node))
     places: dict[str, list[str]] = defaultdict(list)
     for functions in alike.values():
         if len(functions) > 1:
