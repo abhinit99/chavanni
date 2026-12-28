@@ -7,18 +7,18 @@ import json
 import logging
 import signal
 import sqlite3
-import sys
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from typing import Literal
 
 from chavanni.core import clock
 from chavanni.core.clock import IST
 from chavanni.core.config import Config
 from chavanni.core.db.connect import connect_rw
-from chavanni.core.jobs import run_job
+from chavanni.core.jobs import FEED_JOBS, JobAlreadyRunning, latest_feed_check, run_job
 
 log = logging.getLogger("chavanni.scheduler")
 
@@ -73,6 +73,30 @@ SCHEDULED_JOBS: tuple[ScheduledJobSpec, ...] = (
         description="Daily exchange corporate actions (NSE PR) and BSE-only bhavcopy",
         default_enabled="true",
         default_cron="15 19 * * 1-5",
+    ),
+    ScheduledJobSpec(
+        job_name="sync-fx-rates",
+        slug="sync_fx_rates",
+        label="SBI Exchange Rates (USD → INR)",
+        description="Daily SBI TT buying rates (only fetches when you have a foreign trade)",
+        default_enabled="true",
+        default_cron="0 20 * * 1-6",
+    ),
+    ScheduledJobSpec(
+        job_name="sync-us-prices",
+        slug="sync_us_prices",
+        label="US Share Prices (Yahoo Finance)",
+        description="Daily US closing prices after market close (requires per-holding lookups and a held US share)",
+        default_enabled="true",
+        default_cron="0 5 * * 2-6",
+    ),
+    ScheduledJobSpec(
+        job_name="sync-fund-costs",
+        slug="sync_fund_costs",
+        label="Fund expense ratios (TigZig)",
+        description="Weekly published expense ratios for every mutual fund, for the plan audit",
+        default_enabled="true",
+        default_cron="0 7 * * 0",
     ),
     ScheduledJobSpec(
         job_name="evaluate-alerts",
@@ -189,17 +213,6 @@ def _day_matches(dt: datetime, doms: set[int], dom_wild: bool, dows: set[int], d
     if not dom_wild and not dow_wild:
         return dom_ok or dow_ok
     return dom_ok and dow_ok
-
-
-def cron_matches(expr: str, dt: datetime) -> bool:
-    """Return True if a 5-field cron expression matches `dt`."""
-    mins, hours, doms, dom_wild, months, dows, dow_wild = _compile_cron(expr)
-    return (
-        dt.minute in mins
-        and dt.hour in hours
-        and dt.month in months
-        and _day_matches(dt, doms, dom_wild, dows, dow_wild)
-    )
 
 
 def next_run_ist(expr: str, after: datetime | None = None) -> datetime | None:
@@ -389,38 +402,29 @@ def update_job_schedule(
     raise RuntimeError(f"Schedule missing after update for '{job_name}'.")
 
 
-def _emit(msg: str, *, emit_stdout: bool, is_error: bool = False) -> None:
-    if is_error:
-        log.warning("%s", msg)
-        if emit_stdout:
-            print(msg, file=sys.stderr, flush=True)
-    else:
-        log.info("%s", msg)
-        if emit_stdout:
-            print(msg, file=sys.stdout, flush=True)
+def _emit(msg: str, *, is_error: bool = False) -> None:
+    log.log(logging.WARNING if is_error else logging.INFO, "%s", msg)
 
 
 def _run_one(
     config: Config,
     job_name: str,
     runner: Callable[[Config, str], object],
-    *,
-    emit_stdout: bool = True,
-) -> None:
+) -> Literal["ok", "failed", "busy"]:
     try:
         res = runner(config, job_name)
         status = getattr(res, "status", "?")
-        _emit(f"[scheduler] job={job_name} status={status}", emit_stdout=emit_stdout)
+        _emit(f"[scheduler] job={job_name} status={status}")
+        return "ok"
+    except JobAlreadyRunning as exc:
+        _emit(f"[scheduler] {exc}")
+        return "busy"
     except Exception as exc:
         _emit(
             f"[scheduler] job={job_name} error={type(exc).__name__}: {exc}",
-            emit_stdout=emit_stdout,
             is_error=True,
         )
-
-
-def _spawn_thread(name: str, fn: Callable[[], None]) -> None:
-    threading.Thread(target=fn, name=name, daemon=True).start()
+        return "failed"
 
 
 def _last_ok_starts(conn: sqlite3.Connection) -> dict[str, datetime]:
@@ -441,6 +445,28 @@ def _last_ok_starts(conn: sqlite3.Connection) -> dict[str, datetime]:
     return out
 
 
+# When a failed feed sync is tried again, in minutes after each failure (about five hours in all).
+RETRY_MINUTES = (2, 5, 15, 30, 60, 60, 60, 60)
+
+
+@dataclass(frozen=True, slots=True)
+class _Retry:
+    scheduled: datetime  # the scheduled time the failed run was for
+    failures: int
+    at: datetime
+
+
+def _ran_since(conn: sqlite3.Connection, job_name: str, scheduled: datetime) -> bool:
+    """Whether the job, or its part of "Sync feeds", has succeeded since `scheduled`."""
+    ok_at = _last_ok_starts(conn).get(job_name)
+    if ok_at is not None and ok_at >= scheduled:
+        return True
+    if job_name not in FEED_JOBS:
+        return False
+    checked = latest_feed_check(conn, job_name).last_checked_at
+    return checked is not None and datetime.fromisoformat(checked) >= scheduled
+
+
 class SchedulerLoop:
     """The one scheduler: runs each enabled job when its IST cron time passes.
 
@@ -449,6 +475,9 @@ class SchedulerLoop:
     last successful run in `job_runs` (or it never succeeded). Either way a job runs at most once per
     tick however many scheduled times were missed: downtime, a suspended laptop or a long poll gap
     gives one catch-up run, not one per missed time.
+
+    A feed sync that fails is tried again after the times in `RETRY_MINUTES`, until it succeeds, is
+    turned off, or its next scheduled time comes.
     """
 
     def __init__(
@@ -458,13 +487,13 @@ class SchedulerLoop:
         runner: Callable[[Config, str], object] | None = None,
         spawn: Callable[[str, Callable[[], None]], None] | None = None,
         stop_event: threading.Event | None = None,
-        emit_stdout: bool = True,
+        retry: bool = True,
     ) -> None:
         self.config = config
+        self._retry = retry
         self._runner = runner or run_job
         self._custom_spawn = spawn
         self._stop_event = stop_event
-        self._emit_stdout = emit_stdout
         self._threads_lock = threading.Lock()
         self._threads: set[threading.Thread] = set()
         self._last_tick: datetime | None = None
@@ -472,6 +501,7 @@ class SchedulerLoop:
         # Per-job time a startup catch-up run finished, and jobs currently queued/running.
         self._job_done_at: dict[str, datetime] = {}
         self._active_jobs: set[str] = set()
+        self._retries: dict[str, _Retry] = {}
 
     def _spawn(self, name: str, fn: Callable[[], None]) -> None:
         if self._custom_spawn is not None:
@@ -519,7 +549,6 @@ class SchedulerLoop:
             except ValueError as exc:
                 _emit(
                     f"[scheduler] invalid cron for {spec.job_name} ({cron_expr!r}): {exc}",
-                    emit_stdout=self._emit_stdout,
                     is_error=True,
                 )
                 continue
@@ -541,8 +570,40 @@ class SchedulerLoop:
                 due.append((spec.job_name, prev))
         return due
 
+    def _due_retries(self, conn: sqlite3.Connection, now: datetime) -> list[tuple[str, datetime]]:
+        from chavanni.core.settings import get_app_settings
+
+        prefs = get_app_settings(conn) if self._retries else {}
+        due: list[tuple[str, datetime]] = []
+        for job_name, retry in list(self._retries.items()):
+            spec = SCHEDULED_JOBS_BY_NAME[job_name]
+            if prefs.get(scheduler_setting_keys(spec)[0], spec.default_enabled) != "true":
+                self._retries.pop(job_name, None)
+            elif retry.at <= now and job_name not in self._active_jobs:
+                due.append((job_name, retry.scheduled))
+        return due
+
+    def _run_due(self, job_name: str, scheduled: datetime) -> None:
+        """Run a due job, and note when to try again if a feed sync fails."""
+        outcome = _run_one(self.config, job_name, self._runner)
+        previous = self._retries.pop(job_name, None)
+        if outcome == "ok" or not self._retry or not job_name.startswith("sync-"):
+            return
+        failures = previous.failures if previous and previous.scheduled == scheduled else 0
+        if outcome == "failed":
+            failures += 1
+        if failures > len(RETRY_MINUTES):
+            return
+        # A run that is going on elsewhere isn't a failure; look again soon, in case that one fails.
+        wait = timedelta(minutes=RETRY_MINUTES[max(0, failures - 1)])
+        at = clock.now_ist().astimezone(IST) + wait
+        self._retries[job_name] = _Retry(scheduled=scheduled, failures=failures, at=at)
+        _emit(
+            f"[scheduler] job={job_name} will be tried again at {at:%H:%M}",
+        )
+
     def tick(self, now: datetime | None = None) -> list[str]:
-        """Start every due job and return their names. The first tick runs catch-ups one by one."""
+        """Start every due job and return their names. Catch-ups and retries run one by one."""
         from chavanni.core.data_mode import read_active_mode
 
         if read_active_mode(self.config) == "sample":
@@ -552,6 +613,9 @@ class SchedulerLoop:
         conn = connect_rw(self.config.db_path)
         try:
             due = self.due_jobs(conn, now_ist)
+            for job_name, _ in due:
+                self._retries.pop(job_name, None)  # the new scheduled time takes over
+            retries = self._due_retries(conn, now_ist)
             from chavanni.core.alerts import has_due_alert_deliveries
 
             has_due_deliveries = has_due_alert_deliveries(conn)
@@ -570,7 +634,6 @@ class SchedulerLoop:
                 except Exception:
                     _emit(
                         "[scheduler] alert delivery sweep failed.",
-                        emit_stdout=self._emit_stdout,
                         is_error=True,
                     )
                 finally:
@@ -583,61 +646,57 @@ class SchedulerLoop:
         for job_name, scheduled in due:
             self._triggered[job_name] = scheduled
         names = [job_name for job_name, _ in due]
-        if not names:
-            return names
-        if first:
-            self._active_jobs.update(names)
+        if first and names:
             _emit(
                 f"[scheduler] catching up missed runs: {', '.join(names)}",
-                emit_stdout=self._emit_stdout,
             )
-
-            def _catch_up() -> None:
-                try:
-                    for job_name, scheduled in due:
-                        if self._stop_event is not None and self._stop_event.is_set():
-                            break
-                        try:
-                            check_conn = connect_rw(self.config.db_path)
-                            try:
-                                ok_at = _last_ok_starts(check_conn).get(job_name)
-                            finally:
-                                check_conn.close()
-                            if ok_at is not None and ok_at >= scheduled:
-                                # Another process or a manual run already covered this due time.
-                                continue
-                            _run_one(
-                                self.config,
-                                job_name,
-                                self._runner,
-                                emit_stdout=self._emit_stdout,
-                            )
-                        finally:
-                            finished = clock.now_ist().astimezone(IST)
-                            self._job_done_at[job_name] = max(finished, now_ist)
-                            self._active_jobs.discard(job_name)
-                finally:
-                    for job_name, _ in due:
-                        self._active_jobs.discard(job_name)
-
-            self._spawn("sched-catch-up", _catch_up)
+            self._run_in_order("sched-catch-up", due, now_ist)
         else:
-            for job_name in names:
+            for job_name, scheduled in due:
                 self._active_jobs.add(job_name)
 
-                def _run(jn: str = job_name) -> None:
+                def _run(jn: str = job_name, at: datetime = scheduled) -> None:
                     try:
-                        _run_one(
-                            self.config,
-                            jn,
-                            self._runner,
-                            emit_stdout=self._emit_stdout,
-                        )
+                        self._run_due(jn, at)
                     finally:
                         self._active_jobs.discard(jn)
 
                 self._spawn(f"sched-{job_name}", _run)
-        return names
+        if retries:
+            self._run_in_order("sched-retry", retries, now_ist)
+        return names + [job_name for job_name, _ in retries]
+
+    def _run_in_order(
+        self, thread_name: str, jobs: list[tuple[str, datetime]], now_ist: datetime
+    ) -> None:
+        """Run jobs one after another, except those that something else has run since."""
+        self._active_jobs.update(job_name for job_name, _ in jobs)
+
+        def _run_all() -> None:
+            try:
+                for job_name, scheduled in jobs:
+                    if self._stop_event is not None and self._stop_event.is_set():
+                        break
+                    try:
+                        conn = connect_rw(self.config.db_path)
+                        try:
+                            done = _ran_since(conn, job_name, scheduled)
+                        finally:
+                            conn.close()
+                        if done:
+                            # Another process or a manual run already covered this due time.
+                            self._retries.pop(job_name, None)
+                            continue
+                        self._run_due(job_name, scheduled)
+                    finally:
+                        finished = clock.now_ist().astimezone(IST)
+                        self._job_done_at[job_name] = max(finished, now_ist)
+                        self._active_jobs.discard(job_name)
+            finally:
+                for job_name, _ in jobs:
+                    self._active_jobs.discard(job_name)
+
+        self._spawn(thread_name, _run_all)
 
 
 _startup_sync_lock = threading.Lock()
@@ -710,7 +769,8 @@ def start_startup_sync(
             clear_interrupted_job_runs(conn, config)
         finally:
             conn.close()
-        loop = SchedulerLoop(config, runner=runner, spawn=spawn)
+        # Only this one tick runs, so nothing would be there to try again.
+        loop = SchedulerLoop(config, runner=runner, spawn=spawn, retry=False)
         with _startup_sync_lock:
             _startup_sync_loops.add(loop)
         return loop.tick()
@@ -738,13 +798,11 @@ class ManagedScheduler:
         *,
         poll_seconds: float = 20.0,
         shutdown_timeout: float = 15.0,
-        emit_stdout: bool = False,
         runner: Callable[[Config, str], object] | None = None,
     ) -> None:
         self._config_getter = config_getter
         self._poll_seconds = poll_seconds
         self._shutdown_timeout = shutdown_timeout
-        self._emit_stdout = emit_stdout
         self._runner = runner
         self._cond = threading.Condition()
         self._stop_requested = False
@@ -790,13 +848,11 @@ class ManagedScheduler:
             cfg,
             runner=self._runner,
             stop_event=stop_proxy,
-            emit_stdout=self._emit_stdout,
         )
         with self._cond:
             self._loop = loop
         _emit(
             f"[scheduler] started (poll={self._poll_seconds:.1f}s, tz=Asia/Kolkata)",
-            emit_stdout=self._emit_stdout,
         )
 
         try:
@@ -821,7 +877,6 @@ class ManagedScheduler:
                 except Exception as exc:
                     _emit(
                         f"[scheduler] tick error: {type(exc).__name__}: {exc}",
-                        emit_stdout=self._emit_stdout,
                         is_error=True,
                     )
                 finally:
@@ -905,7 +960,6 @@ def run_scheduler_loop(
     poll_seconds: float = 20.0,
     stop_event: threading.Event | None = None,
     shutdown_timeout: float = 15.0,
-    emit_stdout: bool = True,
 ) -> None:
     """Poll DB schedules in IST and execute due jobs until stopped."""
     from chavanni.core.config import Config
@@ -928,10 +982,9 @@ def run_scheduler_loop(
         clear_interrupted_job_runs(cleanup_conn, config)
     finally:
         cleanup_conn.close()
-    loop = SchedulerLoop(config, stop_event=ev, emit_stdout=emit_stdout)
+    loop = SchedulerLoop(config, stop_event=ev)
     _emit(
         f"[scheduler] started (poll={poll_seconds:.1f}s, tz=Asia/Kolkata)",
-        emit_stdout=emit_stdout,
     )
 
     while not ev.is_set():
@@ -940,7 +993,6 @@ def run_scheduler_loop(
         except Exception as exc:
             _emit(
                 f"[scheduler] tick error: {type(exc).__name__}: {exc}",
-                emit_stdout=emit_stdout,
                 is_error=True,
             )
 

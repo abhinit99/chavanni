@@ -16,13 +16,33 @@ import httpx
 
 from chavanni.core.clock import today_ist
 from chavanni.core.db.connect import write_tx
-from chavanni.core.ledger.isin_history import instrument_group_ids, isin_map
-from chavanni.core.ledger.models import is_etf_instrument
+from chavanni.core.ingest.instrument_names import fuller_name
+from chavanni.core.ledger.isin_history import clean_isin, instrument_group_ids, isin_map
+from chavanni.core.ledger.listing import _normalize_ticker
+from chavanni.core.ledger.models import effective_instrument_kind, is_etf_instrument
 from chavanni.core.ledger.scope import instruments_that_matter
+from chavanni.core.tax.fund_class import (
+    LISTING_STATUS_NOT_INDIAN,
+    automatic_class,
+    listing_status,
+)
 
 NSE_BHAVCOPY_URL = (
     "https://nsearchives.nseindia.com/content/cm/BhavCopy_NSE_CM_0_0_0_{ymd}_F_0000.csv.zip"
 )
+# Before 2024 NSE has only its older file, with other column names.
+_FIRST_UDIFF_DAY = date(2024, 1, 1)
+OLD_BHAVCOPY_URL = (
+    "https://nsearchives.nseindia.com/content/historical/EQUITIES/{y}/{mon}/cm{d}{mon}{y}bhav.csv.zip"
+)
+_OLD_COLUMNS = {
+    "SYMBOL": "TckrSymb",
+    "SERIES": "SctySrs",
+    "CLOSE": "ClsPric",
+    "PREVCLOSE": "PrvsClsgPric",
+    "TIMESTAMP": "TradDt",
+}
+_MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
 BROWSER_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -33,6 +53,9 @@ BROWSER_HEADERS = {
 }
 MAX_ZIP_UNCOMPRESSED = 150 * 1024 * 1024  # 150 MB cap
 DEFAULT_GAP_FILL_DAYS = 14
+# Series that price a held share or ETF. Government securities are stored as shares too:
+# GS (central government), SG (state government) and TB (Treasury bills).
+HELD_PRICE_SERIES = frozenset({"EQ", "BE", "SM", "ST", "BZ", "GS", "SG", "TB"})
 # app_settings row holding market days with no Bhavcopy (holidays), so they are not fetched again.
 NO_DATA_DAYS_KEY = "feed_state_nse_bhavcopy_no_data_days"
 # app_settings row holding how many times a given day returned a valid but empty Bhavcopy.
@@ -49,13 +72,19 @@ class BhavcopyRow:
     isin: str
     close_price: Decimal
     prev_close: Decimal | None
+    # The company's name, cut to 25 characters by NSE.
+    company: str = ""
 
 
 def parse_bhavcopy_csv(
     text: str, *, stats: dict[str, int] | None = None
 ) -> list[BhavcopyRow]:
-    """Parse NSE UDiFF CM Bhavcopy CSV text."""
+    """Parse NSE CM Bhavcopy CSV text, in the UDiFF layout or the one before 2024."""
     reader = csv.DictReader(io.StringIO(text))
+    date_format = "%Y-%m-%d"
+    if "TIMESTAMP" in (reader.fieldnames or ()):
+        date_format = "%d-%b-%Y"
+        reader.fieldnames = [_OLD_COLUMNS.get(name, name) for name in reader.fieldnames or ()]
     out: list[BhavcopyRow] = []
     for raw in reader:
         isin = str(raw.get("ISIN") or "").strip().upper()
@@ -78,7 +107,7 @@ def parse_bhavcopy_csv(
         if prv is not None and prv <= Decimal("0"):
             prv = None
         try:
-            td = datetime.strptime(dt_str[:10], "%Y-%m-%d").date()
+            td = datetime.strptime(dt_str[:11].strip(), date_format).date()
         except ValueError:
             continue
         if td > today_ist():
@@ -95,6 +124,7 @@ def parse_bhavcopy_csv(
                 isin=isin,
                 close_price=cls,
                 prev_close=prv,
+                company=" ".join(str(raw.get("FinInstrmNm") or "").split()),
             )
         )
     return out
@@ -142,6 +172,8 @@ def _upsert_price(conn: sqlite3.Connection, inst_id: int, r: BhavcopyRow) -> Non
 
 
 def _fetch_day(client: httpx.Client, d: date) -> httpx.Response:
+    if d < _FIRST_UDIFF_DAY:
+        return client.get(OLD_BHAVCOPY_URL.format(y=d.year, mon=_MONTHS[d.month - 1], d=f"{d:%d}"))
     return client.get(NSE_BHAVCOPY_URL.format(ymd=d.strftime("%Y%m%d")))
 
 
@@ -326,7 +358,7 @@ def fill_bhavcopy_gaps(
         with write_tx(conn):
             for r in ours:
                 inst_row = held[r.isin]
-                if inst_row["kind"] in ("equity", "etf") and r.series not in ("EQ", "BE", "SM", "ST", "BZ"):
+                if inst_row["kind"] in ("equity", "etf") and r.series not in HELD_PRICE_SERIES:
                     continue
                 _upsert_price(conn, int(inst_row["id"]), r)
         out["gaps_filled"].append(key)
@@ -416,26 +448,39 @@ def sync_nse_bhavcopy(
     }
 
 
-_NAME_STOPWORDS = frozenset(
-    {"ltd", "limited", "the", "co", "company", "india", "inc", "plc", "corp", "corporation"}
-)
+def _company_name(inst_row: sqlite3.Row, r: BhavcopyRow) -> str | None:
+    """The company name for a share stored under its ticker, as a Zerodha tradebook does.
 
+    None when the stored name is a real one, or when the new name would change how the share or
+    ETF is classified and so taxed.
+    """
+    if clean_isin(inst_row["isin"]) != r.isin:
+        return None  # The file lists an old ISIN of this share.
+    name = fuller_name(
+        inst_row["kind"], inst_row["name"], r.company, (inst_row["ticker"], r.symbol, r.isin)
+    )
+    if name is None or inst_row["kind"] == "sgb":
+        return None
 
-def _name_tokens(value: str | None) -> set[str]:
-    text = (value or "").replace("-", " ").replace("_", " ")
-    return {
-        token
-        for token in "".join(ch.lower() if ch.isalnum() else " " for ch in text).split()
-        if token not in _NAME_STOPWORDS
-    }
+    def classified(as_name: str) -> tuple[object, ...]:
+        meta = json.loads(inst_row["metadata"] or "{}")
+        fields = {
+            "isin": inst_row["isin"],
+            "ticker": inst_row["ticker"] or r.symbol,
+            "name": as_name,
+            "category": inst_row["category"],
+            "sub_category": inst_row["sub_category"],
+        }
+        kind = effective_instrument_kind(kind=inst_row["kind"], metadata=meta, **fields)
+        found = automatic_class(
+            kind=kind,
+            metadata=meta if isinstance(meta, dict) else {},
+            amfi_code=inst_row["amfi_code"],
+            **fields,
+        )
+        return kind, found.before, found.from_fy2025, found.before_source, found.from_fy2025_source
 
-
-def _normalize_ticker(value: str | None) -> str:
-    text = (value or "").strip().upper()
-    for suffix in ("-EQ", "-BE", ".NS", ".BO"):
-        if text.endswith(suffix):
-            text = text[: -len(suffix)]
-    return text
+    return name if classified(name) == classified(str(inst_row["name"] or "")) else None
 
 
 def _upsert_latest(conn: sqlite3.Connection, rows: list[BhavcopyRow]) -> int:
@@ -445,7 +490,7 @@ def _upsert_latest(conn: sqlite3.Connection, rows: list[BhavcopyRow]) -> int:
     # ticker fits a share still held (net units > 0). No price is stored for a share nobody holds.
     held_rows = conn.execute(
         """
-        SELECT i.id, i.isin, i.ticker, i.name, i.kind,
+        SELECT i.id, i.isin, i.amfi_code, i.ticker, i.name, i.kind, i.currency, i.metadata,
                COALESCE(SUM(
                    CASE
                        WHEN le.event_type IN ('BUY', 'TRANSFER_IN', 'SWITCH_IN_MERGER',
@@ -479,9 +524,21 @@ def _upsert_latest(conn: sqlite3.Connection, rows: list[BhavcopyRow]) -> int:
         if hr["kind"] not in ("equity", "etf"):
             continue
         try:
-            row_group = set(instrument_group_ids(conn, int(hr["id"])))
-        except Exception:
-            row_group = {int(hr["id"])}
+            hr_meta = json.loads(hr["metadata"] or "{}")
+        except (TypeError, ValueError):
+            hr_meta = {}
+        if (
+            listing_status(
+                hr["kind"],
+                hr["isin"],
+                metadata=hr_meta if isinstance(hr_meta, dict) else {},
+                amfi_code=hr["amfi_code"],
+                currency=hr["currency"],
+            )
+            == LISTING_STATUS_NOT_INDIAN
+        ):
+            continue
+        row_group = set(instrument_group_ids(conn, int(hr["id"])))
         if len(row_group) > 1:
             # An already linked share needs no hint for another ISIN.
             continue
@@ -504,21 +561,15 @@ def _upsert_latest(conn: sqlite3.Connection, rows: list[BhavcopyRow]) -> int:
             return False
         return any(full == held_name for held_name, _hr in held_names)
 
-    def record_candidate(r: BhavcopyRow, inst_id: int | None) -> None:
-        if inst_id is not None and inst_id in in_use_ids:
+    def record_candidate(r: BhavcopyRow, inst_id: int) -> None:
+        if inst_id in in_use_ids:
             return
-        if inst_id is not None:
-            try:
-                if set(instrument_group_ids(conn, int(inst_id))) & held_group_ids:
-                    return
-            except Exception:
-                pass
+        if set(instrument_group_ids(conn, inst_id)) & held_group_ids:
+            return
         code = r.isin.strip().upper()
         if not code or code in held_isins:
             return
         if not feed_name_fits(r.symbol):
-            return
-        if inst_id is None:
             return
         conn.execute(
             """
@@ -551,7 +602,7 @@ def _upsert_latest(conn: sqlite3.Connection, rows: list[BhavcopyRow]) -> int:
                     ON CONFLICT(isin) DO UPDATE SET
                         ticker = COALESCE(instruments.ticker, excluded.ticker)
                     """,
-                    (kind, r.isin, r.symbol, r.symbol),
+                    (kind, r.isin, r.symbol, r.company or r.symbol),
                 )
                 inst_id = int(cur.lastrowid) if cur.lastrowid else int(
                     isin_map(conn)[r.isin]["id"]
@@ -564,13 +615,16 @@ def _upsert_latest(conn: sqlite3.Connection, rows: list[BhavcopyRow]) -> int:
                     existing_by_isin[r.isin] = inserted_row
                     inst_row = inserted_row
             else:
-                if inst_row["kind"] in ("equity", "etf") and r.series not in ("EQ", "BE", "SM", "ST", "BZ"):
+                if inst_row["kind"] in ("equity", "etf") and r.series not in HELD_PRICE_SERIES:
                     continue
                 inst_id = int(inst_row["id"])
                 conn.execute(
                     "UPDATE instruments SET ticker = COALESCE(ticker, ?) WHERE id = ?",
                     (r.symbol, inst_id),
                 )
+                name = _company_name(inst_row, r)
+                if name is not None:
+                    conn.execute("UPDATE instruments SET name = ? WHERE id = ?", (name, inst_id))
 
             if inst_id in matter:
                 _upsert_price(conn, inst_id, r)

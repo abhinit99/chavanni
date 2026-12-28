@@ -14,8 +14,6 @@ tests/feeds/test_corporate_actions_nse.py
 tests/feeds/test_historical_equity.py
 tests/frontend/test_event_edit_helpers.py
 tests/frontend/test_first_page_size.py
-tests/frontend/test_pan_url_helpers.py
-tests/frontend/test_ui_helpers.py
 tests/ingest/test_account_and_balance_edges.py
 tests/ingest/test_account_matching_edges.py
 tests/ingest/test_account_ownership.py

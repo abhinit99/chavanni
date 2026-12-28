@@ -28,6 +28,7 @@ from chavanni.core.db.connect import connect_rw, write_tx
 from chavanni.core.feeds.amfi import sync_amfi_nav
 from chavanni.core.feeds.historical_equity import sync_historical_equity_prices
 from chavanni.core.feeds.historical_mf import sync_historical_mf_navs
+from chavanni.core.feeds.missed_isin_changes import find_missed_isin_changes
 from chavanni.core.feeds.nps import sync_nps_nav
 from chavanni.core.feeds.nse_bhavcopy import sync_nse_bhavcopy
 from chavanni.core.ledger.scope import instruments_that_matter
@@ -51,6 +52,7 @@ _CA_MAX_LOCK_RETRIES = 10
 # (database key) -> (IST date, instrument ids already asked successfully that day)
 _attempted_lock = threading.Lock()
 _attempted: dict[str, tuple[date, set[int]]] = {}
+_fx_attempted: dict[str, date] = {}
 
 
 def _has_text(value: object) -> bool:
@@ -58,14 +60,11 @@ def _has_text(value: object) -> bool:
 
 
 def _db_key(conn: sqlite3.Connection) -> str:
-    try:
-        row = conn.execute("PRAGMA database_list").fetchone()
-        if row is not None:
-            file = row["file"] if isinstance(row, sqlite3.Row) else row[2]
-            if file:
-                return str(Path(str(file)).resolve())
-    except Exception:
-        pass
+    row = conn.execute("PRAGMA database_list").fetchone()
+    if row is not None:
+        file = row["file"] if isinstance(row, sqlite3.Row) else row[2]
+        if file:
+            return str(Path(str(file)).resolve())
     return f"memory:{id(conn)}"
 
 
@@ -91,6 +90,62 @@ def _record_attempted(conn: sqlite3.Connection, instrument_ids: set[int] | list[
         _attempted[key] = (day, current)
 
 
+def clear_attempted_instruments(
+    conn: sqlite3.Connection, instrument_ids: set[int] | list[int] | tuple[int, ...]
+) -> None:
+    """Forget today's attempt record for these instruments (e.g. after marking listed in India)."""
+    ids = {int(i) for i in instrument_ids}
+    if not ids:
+        return
+    key = _db_key(conn)
+    with _attempted_lock:
+        entry = _attempted.get(key)
+        if entry is None:
+            return
+        day, current = entry
+        remaining = current - ids
+        if remaining:
+            _attempted[key] = (day, remaining)
+        else:
+            _attempted.pop(key, None)
+
+
+def _is_indian_listed_equity_row(r: sqlite3.Row) -> bool:
+    from chavanni.core.ledger.models import effective_instrument_kind
+    from chavanni.core.tax.fund_class import LISTING_STATUS_INDIAN, listing_status
+
+    kind = str(r["kind"])
+    if kind == "sgb":
+        return True
+    if kind not in ("equity", "etf"):
+        return False
+    try:
+        meta = json.loads(r["metadata"] or "{}")
+    except (TypeError, ValueError):
+        meta = {}
+    meta_dict = meta if isinstance(meta, dict) else {}
+    eff_kind = effective_instrument_kind(
+        kind=kind,
+        isin=r["isin"],
+        ticker=r["ticker"],
+        name=str(r["name"] or ""),
+        category=r["category"],
+        sub_category=r["sub_category"],
+        metadata=meta_dict,
+    )
+    return (
+        listing_status(
+            kind,
+            r["isin"],
+            metadata=meta_dict,
+            effective_kind=eff_kind,
+            amfi_code=r["amfi_code"],
+            currency=r["currency"],
+        )
+        == LISTING_STATUS_INDIAN
+    )
+
+
 def instruments_needing_prices(conn: sqlite3.Connection) -> list[int]:
     """Feed-backed instruments with ledger events, identifiers and no price not tried today.
 
@@ -108,7 +163,8 @@ def instruments_needing_prices(conn: sqlite3.Connection) -> list[int]:
     )
     rows = conn.execute(
         f"""
-        SELECT DISTINCT le.instrument_id
+        SELECT DISTINCT le.instrument_id, i.kind, i.isin, i.amfi_code, i.ticker, i.exchange,
+                        i.name, i.category, i.sub_category, i.currency, i.metadata
         FROM ledger_events le
         JOIN instruments i ON i.id = le.instrument_id
         WHERE (
@@ -131,7 +187,24 @@ def instruments_needing_prices(conn: sqlite3.Connection) -> list[int]:
         ORDER BY le.instrument_id
         """
     ).fetchall()
-    return [int(r[0]) for r in rows if int(r[0]) not in attempted]
+    out: list[int] = []
+    from chavanni.core.feeds.historical_equity import is_us_exchange
+    from chavanni.core.feeds.lookups import per_holding_lookups_enabled
+
+    lookups_on = per_holding_lookups_enabled(conn)
+    for r in rows:
+        iid = int(r["instrument_id"])
+        if iid in attempted:
+            continue
+        if r["kind"] in ("equity", "etf"):
+            ccy = str(r["currency"] or "INR").strip().upper()
+            if ccy == "USD":
+                if not lookups_on or not _has_text(r["ticker"]) or not is_us_exchange(r["exchange"]):
+                    continue
+            elif not _is_indian_listed_equity_row(r):
+                continue
+        out.append(iid)
+    return out
 
 
 def _error_text(exc: Exception) -> str:
@@ -144,7 +217,8 @@ def _read_rows(conn: sqlite3.Connection, ids: list[int]) -> list[sqlite3.Row]:
         return []
     return conn.execute(
         f"""
-        SELECT id, kind, ticker, amfi_code, isin FROM instruments
+        SELECT id, kind, ticker, amfi_code, isin, name, category, sub_category, currency, metadata
+        FROM instruments
         WHERE id IN ({','.join('?' for _ in ids)})
         """,
         tuple(ids),
@@ -177,14 +251,28 @@ def refresh_instruments(
     fund_candidates = sorted(
         int(r["id"])
         for r in rows
-        if r["kind"] in ("mutual_fund", "etf")
+        if (
+            r["kind"] == "mutual_fund"
+            or (r["kind"] == "etf" and _is_indian_listed_equity_row(r))
+        )
         and (_has_text(r["amfi_code"]) or _has_text(r["isin"]))
     )
     eq_candidates = sorted(
         int(r["id"])
         for r in rows
-        if r["kind"] in ("equity", "etf", "sgb")
+        if _is_indian_listed_equity_row(r)
         and (_has_text(r["isin"]) or _has_text(r["ticker"]))
+    )
+    from chavanni.core.feeds.lookups import per_holding_lookups_enabled
+
+    lookups_on = per_holding_lookups_enabled(conn)
+    us_candidates = sorted(
+        int(r["id"])
+        for r in rows
+        if lookups_on
+        and r["kind"] in ("equity", "etf")
+        and str(r["currency"] or "INR").strip().upper() == "USD"
+        and _has_text(r["ticker"])
     )
     feed_on = get_app_settings(conn).get("nps_nav_feed_enabled", "false") == "true"
     nps_candidates = sorted(
@@ -192,7 +280,7 @@ def refresh_instruments(
         for r in rows
         if feed_on and r["kind"] == "nps" and _has_text(r["ticker"])
     )
-    asked_ids = set(fund_candidates) | set(eq_candidates) | set(nps_candidates)
+    asked_ids = set(fund_candidates) | set(eq_candidates) | set(us_candidates) | set(nps_candidates)
     results: dict[str, Any] = {}
     errors: dict[str, str] = {}
     errored_ids: set[int] = set()
@@ -264,7 +352,7 @@ def refresh_instruments(
         eq_hist_ids = sorted(
             int(r["id"])
             for r in after_bhav
-            if r["kind"] in ("equity", "etf", "sgb") and _has_text(r["ticker"])
+            if _is_indian_listed_equity_row(r) and _has_text(r["ticker"])
         )
         if eq_hist_ids:
             ok_hist, hist_res = _run(
@@ -284,6 +372,26 @@ def refresh_instruments(
                     )
                     errored_ids.update(hist_errored)
 
+    if us_candidates:
+        # Never record this targeted immediate fetch as a `sync-us-prices` job_run so the daily
+        # scheduled job still runs for the whole portfolio after market close.
+        from chavanni.core.feeds.historical_equity import sync_us_equity_prices
+
+        ok_us, us_res = _run(
+            "sync_us_prices",
+            lambda: sync_us_equity_prices(conn, http=http, instrument_ids=us_candidates),
+        )
+        if not ok_us:
+            errored_ids.update(us_candidates)
+        else:
+            us_errored = {int(i) for i in (us_res or {}).get("errored_instruments", [])}
+            if us_errored:
+                errors["sync_us_prices"] = (
+                    f"Yahoo Finance gave no prices for {len(us_errored)} of "
+                    f"{len(us_candidates)} US shares it was asked about"
+                )
+                errored_ids.update(us_errored)
+
     if nps_candidates:
         ok_nps, _ = _run("sync_nps_nav", lambda: sync_nps_nav(conn, http=http))
         if not ok_nps:
@@ -293,18 +401,55 @@ def refresh_instruments(
     return {"instruments": ids, "results": results, "errors": errors}
 
 
+def needs_fx_sync(conn: sqlite3.Connection) -> bool:
+    """True when the ledger has a foreign trade, SBI FX sync is enabled, and no synced FX exists yet."""
+    from chavanni.core.fx import has_foreign_trades
+
+    if get_app_settings(conn).get("sched_sync_fx_rates_enabled", "true") != "true":
+        return False
+    if not has_foreign_trades(conn):
+        return False
+    if conn.execute("SELECT 1 FROM fx_rates WHERE source = 'sbi_tt_buy' LIMIT 1").fetchone():
+        return False
+    day = today_ist()
+    key = _db_key(conn)
+    with _attempted_lock:
+        if _fx_attempted.get(key) == day:
+            return False
+    return True
+
+
+def _record_fx_attempted(conn: sqlite3.Connection) -> None:
+    day = today_ist()
+    key = _db_key(conn)
+    with _attempted_lock:
+        _fx_attempted[key] = day
+
+
 def refresh_missing_prices(
     conn: sqlite3.Connection,
     config: Config,
     *,
     http: httpx.Client | None = None,
 ) -> dict[str, Any]:
-    """Fetch prices/history for every instrument that has events but no stored price."""
+    """Fetch prices/history for every instrument that has events but no stored price, plus first FX sync."""
     with _exec_lock:
         ids = instruments_needing_prices(conn)
-        if not ids:
-            return {"instruments": [], "results": {}, "errors": {}}
-        return refresh_instruments(conn, config, ids, http=http)
+        out = (
+            refresh_instruments(conn, config, ids, http=http)
+            if ids
+            else {"instruments": [], "results": {}, "errors": {}}
+        )
+        if needs_fx_sync(conn):
+            from chavanni.core.feeds.sbi_fx import sync_sbi_fx_rates
+
+            _record_fx_attempted(conn)
+            try:
+                out["results"]["sync_fx_rates"] = sync_sbi_fx_rates(conn, http=http)
+            except Exception as exc:
+                log.warning("Immediate FX rate sync failed: %s", exc)
+                out["errors"]["sync_fx_rates"] = str(exc)
+        return out
 
 
 def _has_work(config: Config) -> bool:
@@ -312,7 +457,7 @@ def _has_work(config: Config) -> bool:
     try:
         config.ensure_dirs()
         conn = connect_rw(config.db_path)
-        return bool(instruments_needing_prices(conn))
+        return bool(instruments_needing_prices(conn)) or needs_fx_sync(conn)
     except Exception:
         log.warning("Could not check for instruments needing prices", exc_info=True)
         return False
@@ -325,6 +470,7 @@ def clear_attempted_cache() -> None:
     """Clear the per-day attempted instrument cache (used after an in-app restore)."""
     with _attempted_lock:
         _attempted.clear()
+        _fx_attempted.clear()
 
 
 def is_running() -> bool:
@@ -507,12 +653,14 @@ def _ca_catchup_worker_loop(
                 conn.close()
 
         retrying_lock = False
+        synced = job_name == "sync-corporate-actions"
         if job_name is not None:
             try:
                 exec_job(config, job_name)
                 lock_retries = 0
             except RuntimeError as exc:
                 if "already running" in str(exc).lower():
+                    synced = False
                     if lock_retries < _CA_MAX_LOCK_RETRIES:
                         lock_retries += 1
                         retrying_lock = True
@@ -552,6 +700,17 @@ def _ca_catchup_worker_loop(
                     return
                 _ca_pending = False
             continue
+
+        if synced:
+            try:
+                find_missed_isin_changes(
+                    config,
+                    stop=_ca_pause_event,
+                    lock_retry_seconds=_CA_LOCK_RETRY_DELAY_SECONDS,
+                    max_lock_retries=_CA_MAX_LOCK_RETRIES,
+                )
+            except Exception:
+                log.warning("Looking for missed ISIN changes failed", exc_info=True)
 
         with _state_lock:
             if not _ca_pending or _paused:

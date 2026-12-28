@@ -24,6 +24,7 @@ from chavanni.core.db import full_backup as fb
 from chavanni.core.db.connect import connect_rw
 from chavanni.core.db.migrate import migrate
 from chavanni.core.db.restore import restore_database
+from chavanni.core.installation import installation_id
 from chavanni.core.jobs import run_job
 from chavanni.core.ledger.engine import load_ledger
 from chavanni.core.ledger_export import export_ledger_archive, parse_ledger_export
@@ -38,6 +39,12 @@ NEW_PASS = "a different long passphrase"
 HDRS = {"Origin": "https://localhost"}
 ENCRYPTION = "/api/settings/second-backup/encryption"
 PLAIN_COPIES = "/api/settings/second-backup/plain-copies"
+
+
+@pytest.fixture(autouse=True)
+def _fast_scrypt_in_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use a fast scrypt work factor here; production SCRYPT_N is verified in test_full_backup.py."""
+    monkeypatch.setattr(fb, "SCRYPT_N", 2**10)
 
 
 class Install:
@@ -86,6 +93,10 @@ class Install:
 
     def status(self) -> dict:
         return self.client.get("/api/settings/summary").json()["second_backup"]
+
+    def close(self) -> None:
+        """Let go of the database like quitting the app does; Windows can't delete an open file."""
+        self.client.app.state.ledger_cache.close()
 
     def health_codes(self) -> set[str]:
         with self.db() as conn:
@@ -143,17 +154,27 @@ def test_lost_computer_is_restored_from_the_folder_with_only_the_passphrase(
     assert "backup_second_failed" not in home.health_codes()
 
     # Everything on the first computer is gone; only the folder and the passphrase are left.
+    home.close()
     shutil.rmtree(tmp_path / "home")
     new = Config.load(data_dir=tmp_path / "new" / "data", config_dir=tmp_path / "new" / "cfg")
+    own_id = installation_id(new)
     fb.restore_full_backup(new, folder / summary["kind"] / summary["file"], PASS)
     assert (new.imports_dir / ("a" * 64)).read_bytes() == statement
+    assert installation_id(new) == own_id
     replacement = Install(tmp_path / "new")
     with replacement.db() as conn:
         assert get_secret(conn, new, "cas_password_primary") == "statement password"
         assert conn.execute("SELECT count(*) FROM ledger_events").fetchone()[0] == events
-    # Its own backups go on, still encrypted.
+    # It doesn't touch the first computer's copies until it is told to use the folder.
+    kept = {n: (folder / n).read_bytes() for n in _copies(folder)}
+    assert replacement.backup()["status"] == "failed"
+    assert replacement.status()["other_installation"] is True
+    replacement.use_folder(folder)
+    status = replacement.status()
+    assert (status["other_installation"], status["error"]) == (False, None)
     assert replacement.backup()["status"] == "ok"
     assert all(n.endswith(".chavanni-backup") for n in _copies(folder))
+    assert {n: (folder / n).read_bytes() for n in kept} == kept
 
 
 def _restore_copy_from_before_encryption(home: Install, tmp_path: Path) -> None:

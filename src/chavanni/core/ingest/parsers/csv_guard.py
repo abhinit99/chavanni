@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import codecs
 import re
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 
+from chavanni.core.ingest.cell_text import looks_like_number
+from chavanni.core.ingest.file_guidance import decode_marked_utf8
 from chavanni.core.ingest.models import IngestionError
 from chavanni.core.ingest.parsers.status_columns import unicode_words
 from chavanni.core.ledger.disclosure_rows import valid_isin
@@ -21,6 +25,106 @@ class CsvRecord:
     line: int
     cells: list[str]
     unquoted_quotes: tuple[int, ...] = ()
+
+
+def _utf16_without_bom_encoding(probe: bytes) -> str | None:
+    """Return 'utf-16-le' or 'utf-16-be' if `probe` has UTF-16 NUL-byte structure, else None.
+
+    Requires a meaningful NUL-byte share in one parity lane so a single stray NUL in a UTF-8 file
+    is not misclassified as UTF-16.
+    """
+    if not probe or b"\x00" not in probe:
+        return None
+    even = probe[0::2].count(0)
+    odd = probe[1::2].count(0)
+    dominant = max(even, odd)
+    if dominant < 2 or dominant * 4 < len(probe):
+        return None
+    return "utf-16-le" if odd >= even else "utf-16-be"
+
+
+def decode_statement_text(data: bytes, label: str) -> str:
+    """Decode text statements strictly: UTF-16 (BOM or NUL-byte parity), UTF-8, or Windows-1252.
+
+    A file with the UTF-8 mark is only ever read as UTF-8. For the rest, checks UTF-16 before
+    UTF-8 because ASCII UTF-16-LE/BE without a BOM contains legal UTF-8 NUL bytes and would
+    otherwise decode as garbled NUL-interleaved UTF-8.
+    """
+    text: str | None = None
+    if (marked := decode_marked_utf8(data)) is not None:
+        text = marked
+    elif data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            text = data.decode("utf-16", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise IngestionError(
+                f"{label} is not valid UTF-16 text. Save the file as UTF-8 and try again."
+            ) from exc
+    elif (utf16_enc := _utf16_without_bom_encoding(data[:400])) is not None:
+        if len(data) % 2 != 0:
+            raise IngestionError(
+                f"{label} looks like truncated UTF-16 text. Save the file as UTF-8 and try again."
+            )
+        try:
+            text = data.decode(utf16_enc, errors="strict")
+        except UnicodeDecodeError as exc:
+            raise IngestionError(
+                f"{label} is not valid UTF-16 text. Save the file as UTF-8 and try again."
+            ) from exc
+    else:
+        for encoding in ("utf-8-sig", "cp1252"):
+            try:
+                text = data.decode(encoding, errors="strict")
+                break
+            except UnicodeDecodeError:
+                continue
+        if text is None:
+            raise IngestionError(
+                f"{label} is not valid UTF-8, UTF-16, or Windows-1252 text. "
+                "Save the file as UTF-8 and try again."
+            )
+    if "\n" not in text:
+        text = text.replace("\r", "\n")
+    return text
+
+
+def decode_head_text(data: bytes, max_bytes: int = 32768) -> str:
+    """Best-effort prefix decode for format detection across UTF-16, UTF-8, and cp1252.
+
+    Falls back to `errors="replace"` for detection only so a file with a corrupt byte near the top
+    is still claimed by its parser and rejected with a clear encoding error during strict parsing.
+    """
+    chunk = data[:max_bytes]
+    if chunk.startswith(codecs.BOM_UTF8):
+        # Windows-1252 would turn the mark into letters in front of the first heading.
+        text = chunk.decode("utf-8-sig", errors="replace")
+    elif chunk.startswith((b"\xff\xfe", b"\xfe\xff")):
+        even_chunk = chunk[: len(chunk) - (len(chunk) % 2)]
+        text = even_chunk.decode("utf-16", errors="replace")
+    elif (utf16_enc := _utf16_without_bom_encoding(chunk[:400])) is not None:
+        even_chunk = chunk[: len(chunk) - (len(chunk) % 2)]
+        text = even_chunk.decode(utf16_enc, errors="replace")
+    else:
+        text = ""
+        max_trim = min(3, max(0, len(chunk) - 1)) if len(data) > max_bytes else 0
+        decoded = False
+        for encoding in ("utf-8-sig", "cp1252"):
+            trims = range(max_trim + 1) if encoding == "utf-8-sig" else (0,)
+            for trim in trims:
+                sample = chunk[: len(chunk) - trim] if trim else chunk
+                try:
+                    text = sample.decode(encoding, errors="strict")
+                    decoded = True
+                    break
+                except UnicodeDecodeError:
+                    continue
+            if decoded:
+                break
+        if not decoded:
+            text = chunk.decode("utf-8-sig", errors="replace")
+    if "\n" not in text:
+        text = text.replace("\r", "\n")
+    return text
 
 
 def normalize_heading_cell(cell: object) -> str:
@@ -192,14 +296,16 @@ def _looks_like_date(text: str) -> bool:
     return bool(stripped) and bool(_DATE_RE.match(stripped))
 
 
-def _looks_like_number(text: str) -> bool:
-    stripped = text.strip()
-    if not stripped:
-        return False
-    cleaned = re.sub(r"^[₹$]\s*", "", stripped).replace(",", "")
-    if re.fullmatch(r"\(?[+-]?\d+(?:\.\d+)?\)?", cleaned):
-        return True
-    return bool(re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)%", stripped))
+def cell_decimal(value: object) -> Decimal | None:
+    """The number in a cell, commas ignored, or None when it is empty or not a plain number."""
+    text = str(value if value is not None else "").replace(",", "").strip()
+    if not text:
+        return None
+    try:
+        number = Decimal(text)
+    except InvalidOperation:
+        return None
+    return number if number.is_finite() else None
 
 
 _STRICT_HEADING_TOKENS = frozenset(
@@ -265,7 +371,7 @@ def _row_like_line_offsets(
                 _PAN_RE.match(part)
                 or _ISIN_RE.match(part)
                 or (kind == "date" and _looks_like_date(part))
-                or (kind == "number" and _looks_like_number(part))
+                or (kind == "number" and looks_like_number(part))
                 or _looks_like_date(part)
             ):
                 matched = True
@@ -273,13 +379,6 @@ def _row_like_line_offsets(
         if matched:
             offsets.append(offset)
     return offsets
-
-
-def cell_has_row_like_lines(
-    cell: object, heading_cells: Sequence[object], delimiter: str = ","
-) -> bool:
-    """True when a quoted cell holds a line shaped like a data row with a date or a number."""
-    return bool(_row_like_line_offsets(cell, heading_cells, delimiter))
 
 
 def _short_row_looks_like_merged_data(
@@ -310,7 +409,7 @@ def _short_row_looks_like_merged_data(
         for part, kind in zip(stripped, kinds, strict=False)
     )
     has_number = any(
-        part and kind == "number" and _looks_like_number(part)
+        part and kind == "number" and looks_like_number(part)
         for part, kind in zip(stripped, kinds, strict=False)
     )
     if has_date and has_number:
@@ -366,7 +465,7 @@ def validate_unquoted_quotes(
 def _is_data_value(text: str) -> bool:
     return bool(
         _looks_like_date(text)
-        or _looks_like_number(text)
+        or looks_like_number(text)
         or _PAN_RE.fullmatch(text.strip())
         or _ISIN_RE.fullmatch(text.strip())
     )
@@ -414,7 +513,7 @@ def _heading_swallowed_next_row(
     if any(valid_isin(cell) or _PAN_RE.fullmatch(cell) for cell in joined):
         return True
     dates = {col for col, cell in enumerate(joined) if _looks_like_date(cell)}
-    has_number = any(_looks_like_number(cell) for cell in joined)
+    has_number = any(looks_like_number(cell) for cell in joined)
     dated_rows = [cells for cells in below if any(map(_looks_like_date, cells))]
     if not dated_rows:
         return has_number and sum(map(_is_data_value, joined)) >= 2
@@ -530,7 +629,6 @@ def validate_csv_rows(
 __all__ = [
     "CSV_FIX_HELP",
     "CsvRecord",
-    "cell_has_row_like_lines",
     "heading_column_is_strict",
     "normalize_heading_cell",
     "normalize_heading_cells",

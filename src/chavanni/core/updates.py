@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import re
 import tempfile
+import threading
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -19,10 +22,14 @@ from chavanni.core.config import Config
 from chavanni.core.data_mode import read_active_mode
 from chavanni.core.permissions import ensure_private_dir, secure_open_file
 
+log = logging.getLogger(__name__)
+
 GITHUB_REPO = "shantanugoel/chavanni"
 LATEST_RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 UPDATE_CACHE_FILENAME = "update-check.json"
 UPDATE_CACHE_TTL_SECONDS = 24 * 3600
+# After a failed check, such as while offline, the web app waits this long before the next one.
+BACKGROUND_RETRY_SECONDS = 3600
 
 _SEMVER_RE = re.compile(r"\Av?([0-9]+)\.([0-9]+)\.([0-9]+)\Z")
 
@@ -92,19 +99,13 @@ def _write_cache_atomic(cache_path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
-def _result_from_cached(
-    cached: dict[str, Any],
+def _build_update_result(
+    latest_tuple: tuple[int, int, int],
     *,
     current_version: str,
+    checked_at: str,
     error: str | None = None,
-) -> dict[str, Any] | None:
-    latest_raw = cached.get("latest_version")
-    checked_at = cached.get("checked_at")
-    if not isinstance(latest_raw, str) or not isinstance(checked_at, str):
-        return None
-    latest_tuple = parse_semver(latest_raw)
-    if latest_tuple is None:
-        return None
+) -> dict[str, Any]:
     latest_version = f"{latest_tuple[0]}.{latest_tuple[1]}.{latest_tuple[2]}"
     current_tuple = parse_semver(current_version)
     update_available = bool(current_tuple is not None and latest_tuple > current_tuple)
@@ -119,6 +120,24 @@ def _result_from_cached(
     }
 
 
+def _result_from_cached(
+    cached: dict[str, Any],
+    *,
+    current_version: str,
+    error: str | None = None,
+) -> dict[str, Any] | None:
+    latest_raw = cached.get("latest_version")
+    checked_at = cached.get("checked_at")
+    if not isinstance(latest_raw, str) or not isinstance(checked_at, str):
+        return None
+    latest_tuple = parse_semver(latest_raw)
+    if latest_tuple is None:
+        return None
+    return _build_update_result(
+        latest_tuple, current_version=current_version, checked_at=checked_at, error=error
+    )
+
+
 def _cache_age_seconds(checked_at: object, now: datetime) -> float | None:
     if not isinstance(checked_at, str):
         return None
@@ -129,6 +148,23 @@ def _cache_age_seconds(checked_at: object, now: datetime) -> float | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
     return (now - dt.astimezone(UTC)).total_seconds()
+
+
+def _is_fresh(cached: dict[str, Any], now: datetime, current_version: str) -> bool:
+    age = _cache_age_seconds(cached.get("checked_at"), now)
+    return (
+        age is not None
+        and 0 <= age <= UPDATE_CACHE_TTL_SECONDS
+        and cached.get("cached_for_version") == current_version
+    )
+
+
+def _plain_error(exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"GitHub answered with error {exc.response.status_code}. Try again later."
+    if isinstance(exc, httpx.TransportError):
+        return "Could not reach GitHub. Check your internet connection and try again."
+    return "GitHub's answer could not be read. Try again later."
 
 
 def check_for_update(
@@ -165,12 +201,7 @@ def check_for_update(
     cached = _read_cache(cache_path)
 
     if not force and cached is not None:
-        age = _cache_age_seconds(cached.get("checked_at"), now)
-        if (
-            age is not None
-            and 0 <= age <= UPDATE_CACHE_TTL_SECONDS
-            and cached.get("cached_for_version") == current_version
-        ):
+        if _is_fresh(cached, now, current_version):
             rebuilt = _result_from_cached(cached, current_version=current_version)
             if rebuilt is not None:
                 return rebuilt
@@ -196,26 +227,18 @@ def check_for_update(
         latest_tuple = parse_semver(tag_name)
         if latest_tuple is None:
             raise ValueError(f"Unsupported release tag format: {tag_name!r}")
-        latest_version = f"{latest_tuple[0]}.{latest_tuple[1]}.{latest_tuple[2]}"
-        current_tuple = parse_semver(current_version)
-        update_available = bool(current_tuple is not None and latest_tuple > current_tuple)
-        release_url = release_url_for_tag(latest_version)
-        result: dict[str, Any] = {
-            "current_version": current_version,
-            "latest_version": latest_version,
-            "update_available": update_available,
-            "release_url": release_url,
-            "checked_at": checked_at,
-            "disabled": False,
-            "error": None,
-        }
+        result = _build_update_result(
+            latest_tuple, current_version=current_version, checked_at=checked_at
+        )
         cache_entry = {**result, "cached_for_version": current_version}
         with contextlib.suppress(OSError):
             _write_cache_atomic(cache_path, cache_entry)
         return result
     except Exception as exc:  # noqa: BLE001 - update checks must never fail app startup
+        log.debug("Update check failed", exc_info=True)
+        error = _plain_error(exc)
         if not force and cached is not None:
-            stale = _result_from_cached(cached, current_version=current_version, error=str(exc))
+            stale = _result_from_cached(cached, current_version=current_version, error=error)
             if stale is not None:
                 return stale
         return {
@@ -225,5 +248,49 @@ def check_for_update(
             "release_url": None,
             "checked_at": checked_at,
             "disabled": False,
-            "error": str(exc),
+            "error": error,
         }
+
+
+class BackgroundUpdateCheck:
+    """What the last check found, for the web app: a page never waits for GitHub."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._last_attempt: float | None = None
+
+    def latest_known(
+        self, cfg: Config, *, current_version: str = __version__
+    ) -> tuple[str | None, bool]:
+        """The newer version if there is one, and whether a check is running now."""
+        if read_active_mode(cfg) == "sample" or _is_disabled():
+            return None, False
+        cached = _read_cache(cfg.locks_dir / UPDATE_CACHE_FILENAME)
+        checking = False
+        if cached is None or not _is_fresh(cached, now_utc(), current_version):
+            checking = self._start(cfg, current_version)
+        known = _result_from_cached(cached, current_version=current_version) if cached else None
+        newer = known["latest_version"] if known and known["update_available"] else None
+        return newer, checking
+
+    def _start(self, cfg: Config, current_version: str) -> bool:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return True
+            now = time.monotonic()
+            if (
+                self._last_attempt is not None
+                and now - self._last_attempt < BACKGROUND_RETRY_SECONDS
+            ):
+                return False
+            self._last_attempt = now
+            self._thread = threading.Thread(
+                target=check_for_update,
+                args=(cfg,),
+                kwargs={"current_version": current_version},
+                name="update-check",
+                daemon=True,
+            )
+            self._thread.start()
+            return True

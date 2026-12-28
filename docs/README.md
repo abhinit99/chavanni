@@ -7,6 +7,7 @@ Chavanni is a local-first Indian portfolio and tax workbench for a multi-PAN hou
 | I want to… | Read |
 | --- | --- |
 | Install Chavanni and sign in | [Getting started](getting-started.md) |
+| Update Chavanni, or change how it's installed | [Update or switch](updating.md) |
 | Import statements, review holdings, run reports | [User guide](user-guide.md) |
 | Back up, restore, or check what leaves my machine | [Operations, backups & security](operations.md) |
 | Use the command line or connect an AI client | [CLI & MCP](cli-and-mcp.md) |
@@ -21,7 +22,7 @@ Chavanni is a local-first Indian portfolio and tax workbench for a multi-PAN hou
 | [Tax examples](tax-examples.md) | Worked examples used as permanent regression tests |
 | [NPS](nps.md) | NPS holdings, scheme changes, charges, NAV feed terms, and tax limits |
 | [Design system](design-system.md) | Tokens, themes and how to add one, components and the rules for using them |
-| [Design language](design-language.md) | Visual tokens, typography, number formatting, accessibility, and copy |
+| [Design language](design-language.md) | Principles, number formatting, layout, states, copy, and accessibility |
 | [AMFI fund class decisions](amfi-fund-class-decisions.md) | Evidence and decisions behind mutual-fund tax classification |
 | [Development](development.md) | Setup, throwaway data, checks, test policy, privacy scan, CI, and releases |
 

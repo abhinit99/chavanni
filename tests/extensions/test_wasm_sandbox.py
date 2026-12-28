@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
+import time
 import zipfile
 from pathlib import Path
 
@@ -14,7 +16,7 @@ from fastapi.testclient import TestClient
 from chavanni.core.config import Config
 from chavanni.core.db.connect import connect_rw
 from chavanni.core.db.migrate import migrate
-from chavanni.core.extensions.contract import CONTRACT_SCHEMA_PATH
+from chavanni.core.extensions import wasm_runner
 from chavanni.core.extensions.plugins import BUNDLED_DIR, discover_bundled_plugins
 from chavanni.core.extensions.wasm_runner import (
     DEFAULT_FUEL_LIMIT,
@@ -132,17 +134,17 @@ def test_minimal_env_secret_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("fuel_limit", "expected_error_kinds"),
+    ("fuel_limit", "wall_timeout_seconds", "expected_error_kinds"),
     [
-        pytest.param(10_000, ("fuel_exhausted",), id="fuel-metering"),
-        # On a busy runner the wall deadline can fire before the production budget runs out.
-        pytest.param(DEFAULT_FUEL_LIMIT, ("fuel_exhausted", "timeout"), id="production-limits"),
+        pytest.param(10_000, 10.0, ("fuel_exhausted",), id="fuel-metering"),
+        # Verify the wall deadline contains an infinite loop before the production fuel budget runs out.
+        pytest.param(DEFAULT_FUEL_LIMIT, 1.0, ("fuel_exhausted", "timeout"), id="wall-timeout"),
     ],
 )
 def test_hostile_infinite_loop_is_contained(
-    fuel_limit: int, expected_error_kinds: tuple[str, ...]
+    fuel_limit: int, wall_timeout_seconds: float, expected_error_kinds: tuple[str, ...]
 ) -> None:
-    """Check fuel metering and containment with the production limits."""
+    """Check fuel metering and wall-timeout containment."""
     wat = """
     (module
       (memory (export "memory") 1)
@@ -160,6 +162,7 @@ def test_hostile_infinite_loop_is_contained(
             wasm_bytes=wasm,
             input_payload={"schema_version": 1, "run_date": "2026-06-15", "settings": {}, "views": {}},
             fuel_limit=fuel_limit,
+            wall_timeout_seconds=wall_timeout_seconds,
         )
     assert exc_info.value.error_kind in expected_error_kinds
 
@@ -260,7 +263,7 @@ def test_decimal_string_precision_round_trip() -> None:
 def test_bundled_artifacts_and_wheel_packaging(tmp_path: Path) -> None:
     """Bundled manifests match source templates and package includes contract + .wasm files."""
     repo_root = Path(__file__).resolve().parents[2]
-    assert CONTRACT_SCHEMA_PATH.is_file()
+    assert (BUNDLED_DIR.parent / "plugin-contract-v1.json").is_file()
     bundled = discover_bundled_plugins()
     assert {"asset_drift", "goal_projection"} <= set(bundled.keys())
 
@@ -292,3 +295,112 @@ def test_bundled_artifacts_and_wheel_packaging(tmp_path: Path) -> None:
     assert "chavanni/core/extensions/bundled/asset_drift/plugin.wasm" in names
     assert "chavanni/core/extensions/bundled/goal_projection/manifest.toml" in names
     assert "chavanni/core/extensions/bundled/goal_projection/plugin.wasm" in names
+
+
+_PRINTS_THEN = """
+(module
+  (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "\\10\\00\\00\\00\\0c\\00\\00\\00")
+  (data (i32.const 16) "price is 42\\0a")
+  (func $loop (call $loop))
+  (func (export "_start")
+    (local $i i32)
+    ;; 300 lines of other text, longer than what is kept.
+    (loop $l
+      (drop (call $fd_write (i32.const 2) (i32.const 0) (i32.const 1) (i32.const 8)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $l (i32.lt_s (local.get $i) (i32.const 300))))
+    (i32.store8 (i32.const 25) (i32.const 0x39))
+    (drop (call $fd_write (i32.const 2) (i32.const 0) (i32.const 1) (i32.const 8)))
+    CRASH))
+"""
+
+
+@pytest.mark.parametrize(
+    ("crash", "reason"),
+    [
+        ("(unreachable)", "unreachable"),
+        ("(drop (i32.div_s (i32.const 1) (i32.const 0)))", "divide by zero"),
+        ("(drop (i32.load (i32.const 0x7fffffff)))", "out of bounds memory access"),
+        ("(call $loop)", "call stack exhausted"),
+    ],
+)
+def test_a_crash_names_its_reason_and_keeps_the_last_output(crash: str, reason: str) -> None:
+    wasm = _wat_to_wasm_in_subprocess(_PRINTS_THEN.replace("CRASH", crash))
+    with pytest.raises(WasmSandboxError) as failed:
+        run_wasm_plugin(plugin_id="crashes", wasm_bytes=wasm, input_payload={})
+    assert reason in str(failed.value) and "backtrace" not in str(failed.value)
+    assert failed.value.error_kind == "runtime_error"
+    # Only the last line says 92; it is a separate field, so pages can keep it out of the error.
+    assert failed.value.stderr_excerpt.endswith("price is 92")
+    assert "price is" not in str(failed.value)
+
+
+def test_waiting_for_another_plugin_is_not_counted_as_running_time() -> None:
+    prints_an_empty_object = r"""
+    (module
+      (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 0) "\08\00\00\00\02\00\00\00{}")
+      (func (export "_start") (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 16)))))
+    """
+    wasm = _wat_to_wasm_in_subprocess(prints_an_empty_object)
+    held = 0.4
+    wasm_runner._WASM_CHILD_LOCK.acquire()
+    timer = threading.Timer(held, wasm_runner._WASM_CHILD_LOCK.release)
+    timer.start()
+    began = time.monotonic()
+    result = run_wasm_plugin(plugin_id="waits", wasm_bytes=wasm, input_payload={})
+    waited_and_ran = time.monotonic() - began
+    timer.join()
+    assert result.duration_ms <= (waited_and_ran - held) * 1000 + 100
+
+
+def test_wasm_json_nesting_depth_boundary_and_stdin_size_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _wat_printing(payload: str) -> bytes:
+        raw = payload.encode("utf-8")
+        escaped = "".join(f"\\{b:02x}" for b in raw)
+        n = len(raw)
+        n_le = "".join(f"\\{b:02x}" for b in n.to_bytes(4, "little"))
+        wat = f"""
+        (module
+          (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (data (i32.const 0) "\\10\\00\\00\\00{n_le}")
+          (data (i32.const 16) "{escaped}")
+          (func (export "_start")
+            (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))
+        """
+        return _wat_to_wasm_in_subprocess(wat)
+
+    # Top-level object is depth 1; 31 nested arrays around a scalar = depth 32 (allowed).
+    ok_payload = '{"o":' + ("[" * 31) + "1" + ("]" * 31) + "}"
+    ok_res = run_wasm_plugin(
+        plugin_id="depth_ok", wasm_bytes=_wat_printing(ok_payload), input_payload={}
+    )
+    assert "o" in ok_res.output
+
+    # 32 nested arrays around a scalar inside top-level object = depth 33 (rejected).
+    too_deep_payload = '{"o":' + ("[" * 32) + "1" + ("]" * 32) + "}"
+    with pytest.raises(WasmSandboxError, match="nesting exceeds") as excinfo:
+        run_wasm_plugin(
+            plugin_id="depth_bad",
+            wasm_bytes=_wat_printing(too_deep_payload),
+            input_payload={},
+        )
+    assert excinfo.value.error_kind == "invalid_output"
+
+    # Stdin exceeding MAX_PLUGIN_STDIN_BYTES (8 MiB) must fail before spawning a child process.
+    minimal_wasm = _wat_printing("{}")
+
+    def fail_popen(*_a, **_kw):
+        raise AssertionError("subprocess.Popen must not run when stdin exceeds MAX_PLUGIN_STDIN_BYTES")
+
+    monkeypatch.setattr(wasm_runner.subprocess, "Popen", fail_popen)
+    oversized = {"blob": "x" * (wasm_runner.MAX_PLUGIN_STDIN_BYTES + 1024)}
+    with pytest.raises(WasmSandboxError, match="8 MiB") as stdin_exc:
+        run_wasm_plugin(plugin_id="big_stdin", wasm_bytes=minimal_wasm, input_payload=oversized)
+    assert stdin_exc.value.error_kind == "input_limit"

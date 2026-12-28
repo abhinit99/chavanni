@@ -36,6 +36,9 @@ function makeState(
     employee_amount: "",
     employer_amount: "",
     taxable_corpus: "",
+    foreign_tax_withheld: "",
+    dividend_tax_date: "",
+    dividend_tax_country: "",
     ...draftOverrides,
   };
   return {
@@ -153,7 +156,7 @@ describe("HoldingsEventEditForm field plan and event types (#233)", () => {
     );
     await userEvent.click(screen.getByLabelText("Event type"));
     const options = (await screen.findAllByRole("option")).map((o) => o.textContent);
-    expect(options).toEqual(["CONTRIBUTION", "INTEREST", "WITHDRAWAL", "OPENING_LOT"]);
+    expect(options).toEqual(["Contribution", "Interest", "Withdrawal", "Opening lot"]);
   });
 
   it("strips hidden EPF and cleared price fields when switching event types", async () => {

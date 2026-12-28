@@ -1,10 +1,12 @@
-import { AlertTriangle, CheckCircle2, Upload } from "../components/ui/icons";
+import { AlertTriangle, CheckCircle2, ChevronDown, Upload } from "../components/ui/icons";
 import React, { useMemo, useState } from "react";
 import type { components } from "../api/schema";
 import { EmptyState } from "../components/common/EmptyState";
 import { Money } from "../components/money/Money";
 import { Badge, Button, buttonClass, Callout, Card, SegmentedControl } from "../components/ui";
+import { formatDayMonth } from "../lib/istDate";
 import { sourceKindLabel } from "../lib/sourceLabels";
+import { formatUnits, unitsText } from "../lib/units";
 
 type ReconcileRowDto = components["schemas"]["ReconcileRowDto"];
 type PossibleDoubleCountDto = components["schemas"]["PossibleDoubleCountDto"];
@@ -15,6 +17,127 @@ export interface ReconcilePageProps {
   privacy: boolean;
   onFixOpeningLot: (row: ReconcileRowDto) => void;
 }
+
+/** Each account's units, when the statement's balance covers more than one. */
+const breakdownText = (r: ReconcileRowDto) =>
+  (r.breakdown ?? [])
+    .map(
+      (b) =>
+        `${b.account_label}${b.as_of ? ` (${b.as_of})` : ""}: ${
+          b.reported_units != null ? `${formatUnits(b.reported_units, 4)} statement, ` : ""
+        }${formatUnits(b.computed_units, 4)} ledger`
+    )
+    .join(" · ");
+
+/** Things to act on that a row shows without being opened. */
+const RowHints: React.FC<{ row: ReconcileRowDto }> = ({ row }) => (
+  <>
+    {row.transcribed_by_agent && (
+      <span className="inline-block mt-1 px-1.5 py-0.5 text-2xs rounded-box border border-warning/60 bg-warning-soft text-warning font-semibold">
+        Transcribed by an agent
+      </span>
+    )}
+    {row.corporate_action_hint && (
+      <div
+        role="note"
+        className="mt-1.5 p-1.5 rounded-box border border-accent/40 bg-accent/5 text-xs text-ink leading-snug"
+      >
+        {row.corporate_action_hint}
+      </div>
+    )}
+    {row.outside_broker_hint && (
+      <div
+        role="note"
+        className="mt-1.5 p-1.5 rounded-box border border-accent/40 bg-accent/5 text-xs text-ink leading-snug break-words"
+      >
+        {row.outside_broker_hint}
+      </div>
+    )}
+  </>
+);
+
+/** One balance on a phone, where the table's nine columns don't fit. */
+const ReconcileCard: React.FC<{
+  row: ReconcileRowDto;
+  privacy: boolean;
+  onFix: (row: ReconcileRowDto) => void;
+}> = ({ row: r, privacy, onFix }) => {
+  const diff = Number(r.diff_units);
+  const isMismatch = r.status === "mismatch";
+  const isCompare = r.status === "can't compare";
+  const matches = !isMismatch && !isCompare;
+  return (
+    <article className={`px-3 py-2.5 text-sm ${isMismatch ? "bg-warning-soft/35" : ""}`}>
+      <details>
+        <summary className="flex cursor-pointer list-none items-center gap-2 [&::-webkit-details-marker]:hidden">
+          <div className="min-w-0 flex-1">
+            {/* A very long figure moves under the name instead of squeezing it. */}
+            <div className="flex flex-wrap items-start justify-between gap-x-3 font-semibold">
+              <span className="min-w-1/2 flex-1 break-words">{r.instrument_name}</span>
+              <span
+                className={`ml-auto shrink-0 tabular-nums ${
+                  isMismatch ? "text-loss" : isCompare ? "text-ink-muted" : ""
+                }`}
+              >
+                {isMismatch
+                  ? `${diff > 0 ? "▲ +" : "▼ −"}${unitsText(Math.abs(diff))}`
+                  : isCompare
+                  ? "Can't compare"
+                  : unitsText(r.reported_units)}
+              </span>
+            </div>
+            <div className="mt-0.5 flex items-start justify-between gap-3 text-xs text-ink-muted">
+              <span className="min-w-0 break-words">
+                {r.account_label} · <span className="whitespace-nowrap">{formatDayMonth(r.as_of)}</span>
+              </span>
+              {matches ? (
+                <span className="shrink-0 text-gain">
+                  <CheckCircle2 aria-hidden className="size-3.5" />
+                  <span className="sr-only">Matches</span>
+                </span>
+              ) : (
+                <span className={`shrink-0 ${isMismatch ? "text-warning" : ""}`}>
+                  <AlertTriangle aria-hidden className="size-3.5" />
+                  {isMismatch && <span className="sr-only">Mismatch</span>}
+                </span>
+              )}
+            </div>
+            {!matches && (
+              <div className="mt-0.5 text-xs tabular-nums">
+                Statement {formatUnits(r.reported_units)} · Computed {formatUnits(r.computed_units)}
+              </div>
+            )}
+          </div>
+          <ChevronDown
+            aria-hidden
+            className="size-3.5 shrink-0 text-ink-muted motion-slide motion-reduce:transition-none [details[open]>summary>&]:rotate-180"
+          />
+        </summary>
+        <div className="mt-2 space-y-0.5 text-xs text-ink-muted break-words">
+          {matches && (
+            <div>
+              Statement {formatUnits(r.reported_units, 4)} · Computed {formatUnits(r.computed_units, 4)}
+            </div>
+          )}
+          <div>
+            Statement value <Money value={r.reported_value} privacy={privacy} />
+          </div>
+          <div className={r.isin ? "font-mono-code" : ""}>
+            {r.isin || sourceKindLabel(r.source_kind)}
+          </div>
+          {(r.breakdown ?? []).length > 0 && <div>{breakdownText(r)}</div>}
+          {r.note && <div>{r.note}</div>}
+        </div>
+      </details>
+      <RowHints row={r} />
+      {isMismatch && (
+        <Button variant="link" size="sm" className="mt-1 min-h-8" onClick={() => onFix(r)}>
+          Inspect / fix →
+        </Button>
+      )}
+    </article>
+  );
+};
 
 export const ReconcilePage: React.FC<ReconcilePageProps> = ({
   rows,
@@ -160,7 +283,7 @@ export const ReconcilePage: React.FC<ReconcilePageProps> = ({
                     counted twice.
                   </strong>{" "}
                   The same shares appear as your broker&apos;s trades and again as a depository
-                  row. To fix it, undo the depository import (Inbox &amp; Sync → Import history),
+                  row. To fix it, undo the depository import (Inbox → History),
                   then import the file again: it will settle the broker trades instead of adding
                   units. Chavanni does not change your ledger by itself.
                 </span>
@@ -168,7 +291,7 @@ export const ReconcilePage: React.FC<ReconcilePageProps> = ({
                 {doubleCounts.map((d) => (
                   <li key={`${d.instrument_id}-${d.depository_event_ids.join("-")}`}>
                     <span className="font-semibold">{d.instrument_name}</span>:{" "}
-                    {Number(d.units).toFixed(4)} units · depository import
+                    {formatUnits(d.units, 4)} units · depository import
                     {d.depository_import_ids.length === 1 ? "" : "s"}{" "}
                     {d.depository_import_ids.map((i) => `#${i}`).join(", ") || "—"} ·{" "}
                     {d.depository_accounts.join(", ")} vs {d.broker_accounts.join(", ")}
@@ -189,7 +312,27 @@ export const ReconcilePage: React.FC<ReconcilePageProps> = ({
             </Callout>
           )}
 
-          <Card className="overflow-x-auto" tabIndex={0} aria-label="Reconcile statement balances">
+          <div className="md:hidden">
+            <Card className="divide-y divide-rule" data-testid="reconcile-cards">
+              {filteredRows.length === 0 ? (
+                <div className="p-4 text-center text-sm text-ink-muted">No rows match this filter.</div>
+              ) : (
+                filteredRows.map((r) => (
+                  <ReconcileCard
+                    key={`${r.account_id}-${r.instrument_id}-${r.as_of}-${r.status}`}
+                    row={r}
+                    privacy={privacy}
+                    onFix={onFixOpeningLot}
+                  />
+                ))
+              )}
+            </Card>
+          </div>
+          <Card
+            className="hidden md:block overflow-x-auto"
+            tabIndex={0}
+            aria-label="Reconcile statement balances"
+          >
             <table className="cv-ledger-table cv-ledger-table-compact text-sm">
               <thead>
                 <tr>
@@ -246,27 +389,7 @@ export const ReconcilePage: React.FC<ReconcilePageProps> = ({
                           <div className="font-mono-code text-xs text-ink-muted">
                             {r.isin || sourceKindLabel(r.source_kind)}
                           </div>
-                          {r.transcribed_by_agent && (
-                            <span className="inline-block mt-1 px-1.5 py-0.5 text-2xs rounded-box border border-warning/60 bg-warning-soft text-warning font-semibold">
-                              Transcribed by an agent
-                            </span>
-                          )}
-                          {r.corporate_action_hint && (
-                            <div
-                              role="note"
-                              className="mt-1.5 p-1.5 rounded-box border border-accent/40 bg-accent/5 text-xs text-ink leading-snug"
-                            >
-                              {r.corporate_action_hint}
-                            </div>
-                          )}
-                          {r.outside_broker_hint && (
-                            <div
-                              role="note"
-                              className="mt-1.5 p-1.5 rounded-box border border-accent/40 bg-accent/5 text-xs text-ink leading-snug break-words"
-                            >
-                              {r.outside_broker_hint}
-                            </div>
-                          )}
+                          <RowHints row={r} />
                         </td>
                         <td className="text-sm max-w-[220px] break-words">
                           <div>{r.account_label}</div>
@@ -277,16 +400,7 @@ export const ReconcilePage: React.FC<ReconcilePageProps> = ({
                               </summary>
                               {(r.breakdown ?? []).length > 0 && (
                                 <div className="mt-0.5">
-                                  {(r.breakdown ?? [])
-                                    .map(
-                                      (b) =>
-                                        `${b.account_label}${b.as_of ? ` (${b.as_of})` : ""}: ${
-                                          b.reported_units != null
-                                            ? `${Number(b.reported_units).toFixed(4)} statement, `
-                                            : ""
-                                        }${Number(b.computed_units).toFixed(4)} ledger`
-                                    )
-                                    .join(" · ")}
+                                  {breakdownText(r)}
                                 </div>
                               )}
                               {r.note && <div className="mt-0.5">{r.note}</div>}
@@ -294,8 +408,8 @@ export const ReconcilePage: React.FC<ReconcilePageProps> = ({
                           )}
                         </td>
                         <td className="font-mono-figure text-sm whitespace-nowrap">{r.as_of}</td>
-                        <td className="num">{Number(r.reported_units).toFixed(4)}</td>
-                        <td className="num">{Number(r.computed_units).toFixed(4)}</td>
+                        <td className="num">{formatUnits(r.reported_units, 4)}</td>
+                        <td className="num">{formatUnits(r.computed_units, 4)}</td>
                         <td
                           className={`num font-semibold whitespace-nowrap ${
                             isMismatch ? "text-loss" : "text-ink-muted"
@@ -304,7 +418,7 @@ export const ReconcilePage: React.FC<ReconcilePageProps> = ({
                           {isCompare
                             ? "—"
                             : isMismatch
-                            ? `${diff > 0 ? "▲ +" : "▼ −"}${Math.abs(diff).toFixed(4)}`
+                            ? `${diff > 0 ? "▲ +" : "▼ −"}${formatUnits(Math.abs(diff), 4)}`
                             : "0.0000"}
                         </td>
                         <td className="num">

@@ -593,7 +593,7 @@ def test_archive_duplicate_link_id_has_its_own_reason(tmp_path: Path):
 
 
 def test_parse_trade_time_table():
-    from chavanni.core.ledger.settlement import parse_trade_time_key, parse_trade_time_seconds
+    from chavanni.core.ledger.settlement import parse_trade_time_key
 
     cases = {
         "09:30": 34200,
@@ -649,11 +649,9 @@ def test_parse_trade_time_table():
     }
     for text, expected_seconds in cases.items():
         key = parse_trade_time_key(text)
-        seconds = parse_trade_time_seconds(text)
         if expected_seconds is None:
-            assert key is None and seconds is None, text
+            assert key is None, text
         elif expected_seconds == int(expected_seconds):
-            assert seconds == int(expected_seconds), (text, seconds)
             assert key == int(expected_seconds) * 1_000_000, (text, key)
         else:
             assert key == int(expected_seconds * 1_000_000), (text, key)
@@ -781,4 +779,36 @@ def test_the_latest_answer_counts_when_an_isin_change_joins_two_answers(tmp_path
     restored = replay_lots(load_ledger(copy)).open_lots
     assert sum((lot.remaining_units for lot in restored), D(0)) == D("100")
     copy.close()
+    w.conn.close()
+
+
+def test_possibly_same_demat_broker_folio_follows_folio_link(tmp_path: Path) -> None:
+    from chavanni.core.ledger.account_links import account_links
+    from tests.ledger.test_folio_links_choices import _world_three_accounts
+
+    w, broker, _other_broker, folio, inst = _world_three_accounts(tmp_path)
+    owner_pan = w.conn.execute("SELECT owner_pan FROM accounts WHERE id = ?", (folio,)).fetchone()[
+        "owner_pan"
+    ]
+    other_folio = w.account(owner_pan, "99999999/01")
+    with write_tx(w.conn):
+        w.conn.execute(
+            "UPDATE accounts SET kind = 'mf_folio', institution = 'Test AMC' WHERE id = ?",
+            (other_folio,),
+        )
+    isin = w.conn.execute("SELECT isin FROM instruments WHERE id = ?", (inst,)).fetchone()["isin"]
+
+    links = account_links(load_ledger(w.conn))
+    assert not links.possibly_same_demat(
+        broker, folio, instrument_kind="mutual_fund", instrument_isin=isin, instrument_id=inst
+    )
+
+    set_account_link(w.conn, broker, folio, instrument_id=inst)
+    linked = account_links(load_ledger(w.conn))
+    assert linked.possibly_same_demat(
+        broker, folio, instrument_kind="mutual_fund", instrument_isin=isin, instrument_id=inst
+    )
+    assert not linked.possibly_same_demat(
+        broker, other_folio, instrument_kind="mutual_fund", instrument_isin=isin, instrument_id=inst
+    )
     w.conn.close()

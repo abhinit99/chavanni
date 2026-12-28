@@ -1,6 +1,7 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type { components } from "../../api/schema";
 import { derivedPriceHint, rupeesInput, type EventEditPayload } from "../../lib/eventEdit";
+import { currencySymbol } from "../../lib/manualEntry";
 import { makeSaveKey } from "../../lib/saveKey";
 import { ACQUIRED_ON_EVENT_TYPES } from "../../lib/holdingsPanel";
 import { Button, Callout, Field, Input } from "../ui";
@@ -9,7 +10,6 @@ type RecentEventDto = components["schemas"]["RecentEventDto"];
 
 interface CostEntryFormProps {
   event: RecentEventDto;
-  privacy: boolean;
   busy: boolean;
   onSubmit: (payload: EventEditPayload) => Promise<void>;
   onCancel: () => void;
@@ -27,9 +27,17 @@ export const CostEntryForm: React.FC<CostEntryFormProps> = ({ event, busy, onSub
   const [err, setErr] = useState<string | null>(null);
   const [saveKey] = useState(() => makeSaveKey());
   const units = Number.isFinite(Number(event.quantity)) ? Number(event.quantity).toLocaleString("en-IN", { maximumFractionDigits: 4 }) : event.quantity;
-  const costHint = derivedPriceHint(cost, event.quantity);
+  const formRef = useRef<HTMLFormElement | null>(null);
+  // The link that opens this form can be far above it.
+  useEffect(() => {
+    formRef.current?.scrollIntoView?.({ block: "center" });
+    formRef.current?.querySelector("input")?.focus({ preventScroll: true });
+  }, []);
+  const costHint = derivedPriceHint(cost, event.quantity, event.currency);
+  const sym = currencySymbol(event.currency);
   return (
     <form
+      ref={formRef}
       noValidate
       onSubmit={async (e) => {
         e.preventDefault();
@@ -69,17 +77,17 @@ export const CostEntryForm: React.FC<CostEntryFormProps> = ({ event, busy, onSub
             <Input size="sm" type="date" value={acquiredOn} onChange={(e) => setAcquiredOn(e.target.value)} />
           </Field>
         )}
-        <Field label="Total cost (₹)">
+        <Field label={`Total cost (${sym})`}>
           <Input
             size="sm"
             type="text"
             inputMode="decimal"
-            placeholder="e.g. 15000.00"
+            placeholder={sym === "$" ? "e.g. 1500.00" : "e.g. 15000.00"}
             value={cost}
             onChange={(e) => setCost(e.target.value)}
           />
         </Field>
-        <Field label="Charges (₹)">
+        <Field label={`Charges (${sym})`}>
           <Input size="sm" type="text" inputMode="decimal" value={charges} onChange={(e) => setCharges(e.target.value)} />
         </Field>
       </div>

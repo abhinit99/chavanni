@@ -39,7 +39,10 @@ function getMarketCapEmptyState(
   const eligibleCount = data.market_cap_eligible_count ?? 0;
   const unpricedCount = data.market_cap_unpriced_count ?? 0;
   const hasPricedEligible = eligibleCount > unpricedCount;
-  const hasUnpricedEligible = unpricedCount > 0;
+  // With only exchange rates missing, syncing prices cannot help.
+  const onlyRatesMissing =
+    unpricedCount > 0 && unpricedCount === data.market_cap_rate_missing_count;
+  const hasUnpricedEligible = unpricedCount > 0 && !onlyRatesMissing;
 
   if (allUnclassified) {
     const unclassifiedTotal = capMix.reduce((sum, s) => sum + Number(s.value || 0), 0);
@@ -59,6 +62,16 @@ function getMarketCapEmptyState(
     return {
       kind: "no-holdings",
       message: "No equity holdings in this scope.",
+      showSyncAction: false,
+      allUnclassified: false,
+    };
+  }
+
+  if (!hasPricedEligible && onlyRatesMissing) {
+    return {
+      kind: "unpriced",
+      message:
+        "Exchange rates are missing, so equity holdings have no value yet. Enter them in Settings to compute market-cap mix.",
       showSyncAction: false,
       allUnclassified: false,
     };
@@ -320,7 +333,7 @@ export const OverviewAllocation: React.FC<{
                       Direct stocks &amp; equity funds
                     </p>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <SegmentedControl
                       label="Equity breakdown"
                       size="sm"

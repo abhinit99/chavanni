@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "chavanni"
-version = "0.5.0"
+version = "0.7.0"
 description = "Local-first Indian stocks and mutual funds portfolio and tax workbench"
 readme = "README.md"
 license = "MIT"
@@ -32,6 +32,7 @@ dev = [
     "pytest>=8.3.0",
     "pytest-xdist>=3.6",
     "ruff>=0.9.0",
+    "vulture>=2.16",
 ]
 
 [project.scripts]
@@ -56,8 +57,18 @@ line-length = 100
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B"]
+# DTZ002-006, DTZ011-012 statically enforce core/clock.py (no date.today() or naive datetime.now()).
+select = ["ARG", "E", "F", "I", "UP", "B", "DTZ002", "DTZ003", "DTZ004", "DTZ005", "DTZ006", "DTZ011", "DTZ012"]
 ignore = ["E501"]
+# Vulture's codes, used by scripts/check_dead_code.py.
+external = ["V"]
+
+[tool.ruff.lint.per-file-ignores]
+# Every parser takes the same arguments, and httpcore decides these methods' arguments.
+"src/chavanni/core/ingest/parsers/**" = ["ARG001"]
+"src/chavanni/core/egress.py" = ["ARG002"]
+"apps/*/tests/**" = ["ARG"]
+"tests/**" = ["ARG", "DTZ002", "DTZ003", "DTZ004", "DTZ005", "DTZ006", "DTZ011", "DTZ012"]
 
 [tool.hatch.metadata]
 allow-direct-references = true

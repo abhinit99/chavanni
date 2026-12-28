@@ -52,22 +52,6 @@ def _doc_sections() -> dict[str, str]:
     return out
 
 
-def _doc_levels(section: str) -> set[str]:
-    low = section.lower()
-    levels: set[str] = set()
-    if re.search(r"(?<!un)\bverified\b", low):
-        levels.add("verified")
-    if re.search(r"\bsupported\b", low):
-        levels.add("supported")
-    if (
-        re.search(r"\bunverified\b", low)
-        or re.search(r"\bnot verified\b", low)
-        or re.search(r"\bnot checked\b", low)
-    ):
-        levels.add("unverified")
-    return levels
-
-
 def test_every_rule_has_a_doc_anchor_and_the_docs_evidence_level() -> None:
     text = DOC.read_text(encoding="utf-8").replace("**", "").replace("`", "")
     sections = _doc_sections()
@@ -271,6 +255,51 @@ def test_every_rule_has_a_doc_anchor_and_the_docs_evidence_level() -> None:
         "custom_asset_tax_by_hand": (
             "unverified",
             "work this out by hand",
+        ),
+        "listing_not_known_by_hand": (
+            "unverified",
+            "work this out by hand",
+        ),
+        "holding_foreign_share": ("verified", "it is long-term after more than 24 months"),
+        "foreign_sale_rate": ("verified", "on the last day of the month before the sale"),
+        "foreign_cost_rate": (
+            "unverified",
+            "the rate on the last day of the month before the purchase",
+        ),
+        "employee_share_cost": (
+            "verified",
+            "the full market value the employer used for salary tax",
+        ),
+        "employee_share_cost_month_end": (
+            "unverified",
+            "the market value on the vest or purchase date at the month-end rate before it",
+        ),
+        "foreign_same_day": ("unverified", "is a capital gain, not speculation"),
+        "foreign_share_by_hand": (
+            "unverified",
+            "foreign ETFs and funds, foreign shares sold before 23 July 2024",
+        ),
+        "foreign_dividend_rate": (
+            "verified",
+            "the amount before foreign tax, at the rate on the last day of the month before payment",
+        ),
+        "foreign_dividend_payment_date": ("unverified", "the payment date as the dividend's date"),
+        "foreign_tax_rate": (
+            "verified",
+            "on the last day of the month before it was paid or deducted",
+        ),
+        "schedule_fa_rates": ("verified", "the rates of the first, highest and closing value"),
+        "schedule_fa_income_rate": (
+            "unverified",
+            "the 31 December rate for dividends and sale proceeds",
+        ),
+        "schedule_fa_highest_value": (
+            "unverified",
+            "finding the highest value in the foreign currency and then converting it",
+        ),
+        "foreign_tax_accountant": (
+            "verified",
+            'an accountant for Form 44 when foreign tax "equals or exceeds ₹ 100000"',
         ),
     }
     assert set(expected) == set(TAX_RULES), (
@@ -548,13 +577,15 @@ def _trade(
     detail: str = "{}",
     source_kind: str = "manual",
 ) -> int:
+    inst_row = conn.execute("SELECT currency FROM instruments WHERE id = ?", (inst,)).fetchone()
+    ccy = str(inst_row["currency"] or "INR") if inst_row is not None else "INR"
     return int(
         conn.execute(
             """
             INSERT INTO ledger_events (
                 event_type, account_id, instrument_id, trade_date, quantity, price, amount, fees,
-                source_kind, dedup_key, detail, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, '0', ?, ?, ?, '2016-01-01')
+                currency, source_kind, dedup_key, detail, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, '0', ?, ?, ?, ?, '2016-01-01')
             """,
             (
                 etype,
@@ -564,6 +595,7 @@ def _trade(
                 qty,
                 str(Decimal(amount) / Decimal(qty)),
                 amount,
+                ccy,
                 source_kind,
                 f"trade-{next(_trade_seq)}",
                 detail,
@@ -1595,32 +1627,39 @@ def test_long_term_equity_loss_in_fy_2017_18_is_never_set_off(tmp_path: Path, se
 def test_gold_bond_issue_entry_long_after_the_issue_date_is_not_an_original_subscription() -> None:
     details = effective_sgb_details(SGB_LATER)
     maturity = details.maturity_date
-    # An allotment shown a few days late is still the original subscription.
-    near = _sgb_classify(
-        isin=SGB_LATER, acq=details.issue_date + timedelta(days=7), sell=maturity, lot="SGB_ISSUE"
-    )
-    assert near.term == "EXEMPT"
-    for late_by in (8, 365, 2000):
-        late = _sgb_classify(
+    # An allotment dated within [-30d, +7d] of the tranche issue date is the original subscription
+    # (real RBI subscription windows can open up to ~3 weeks before allotment, e.g. 2018-19 Series I).
+    for offset in (-30, -18, -7, 0, 7):
+        near = _sgb_classify(
             isin=SGB_LATER,
-            acq=details.issue_date + timedelta(days=late_by),
+            acq=details.issue_date + timedelta(days=offset),
             sell=maturity,
             lot="SGB_ISSUE",
         )
-        assert late.term != "EXEMPT", late_by
-        assert "sgb_taxable_post_2026" in late.rule_ids
+        assert near.term == "EXEMPT", offset
+    for bad_offset in (-900, -31, 8, 365, 2000):
+        outside = _sgb_classify(
+            isin=SGB_LATER,
+            acq=details.issue_date + timedelta(days=bad_offset),
+            sell=maturity,
+            lot="SGB_ISSUE",
+        )
+        assert outside.term != "EXEMPT", bad_offset
+        assert "sgb_taxable_post_2026" in outside.rule_ids
 
 
 @pytest.mark.parametrize(
-    ("isin", "currency", "rule"),
+    ("isin", "currency", "rule", "expected_taxable"),
     [
-        ("INE111A01011", "INR", "dividend_taxable_from_2020"),
-        ("US0000000001", "USD", "dividend_foreign_taxable"),
-        (None, "INR", "dividend_payer_unknown_from_2020"),
+        ("INE111A01011", "INR", "dividend_taxable_from_2020", Decimal("1000.00")),
+        # Foreign-ISIN dividend recorded in INR is still taxed under dividend_foreign_taxable
+        # (foreign-currency dividends are left out as work-out-by-hand until Rule 115 / DTAA lands).
+        ("US0000000001", "INR", "dividend_foreign_taxable", Decimal("1000.00")),
+        (None, "INR", "dividend_payer_unknown_from_2020", Decimal("1000.00")),
     ],
 )
 def test_dividend_after_april_2020_cites_the_rule_for_its_payer(
-    tmp_path: Path, isin: str | None, currency: str, rule: str
+    tmp_path: Path, isin: str | None, currency: str, rule: str, expected_taxable: Decimal
 ) -> None:
     conn, acc = _plain_db(tmp_path, "payer.db")
     with write_tx(conn):
@@ -1635,7 +1674,7 @@ def test_dividend_after_april_2020_cites_the_rule_for_its_payer(
     conn.close()
     (ev,) = rep.events
     assert ev.rule_ids == (rule,)
-    assert ev.taxable_amount == Decimal("1000.00")
+    assert ev.taxable_amount == expected_taxable
     assert rep.not_verified is False
 
 

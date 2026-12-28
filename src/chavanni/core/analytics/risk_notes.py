@@ -8,15 +8,21 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, localcontext
 
-from chavanni.core.analytics.lookthrough import LookThroughReport, compute_look_through
+from chavanni.core.analytics.lookthrough import (
+    LookThroughReport,
+    compute_look_through,
+    expense_ratios_missing,
+)
 from chavanni.core.config import Config
 from chavanni.core.ledger.engine import compute_holdings, compute_reconcile, indian_fy, replay_lots
 from chavanni.core.ledger.models import HUNDRED, ZERO, HoldingSummary, Ledger, ReplayResult
+from chavanni.core.ledger.quality import FX_RATE_MISSING
 from chavanni.core.ledger.settlement import find_possible_double_counts
 from chavanni.core.log_redaction import redact_text
+from chavanni.core.number_format import format_inr
 from chavanni.core.settings import source_staleness_limit
 from chavanni.core.tax.gains import has_approaching_ltcg_lot, realized_gains
-from chavanni.core.tax.rules import format_inr, section_label
+from chavanni.core.tax.rules import section_label
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +61,13 @@ def _fmt_inr_compact(val: Decimal) -> str:
         if val >= Decimal("100000"):
             return f"₹{(val / Decimal('100000')):.2f} L"
         return f"₹{val:,.0f}"
+
+
+def _unvalued_codes(uncovered_rows: list) -> set[str | None]:
+    """Why the uncovered holdings that have no value have none."""
+    return {
+        getattr(u, "reason_code", None) for u in uncovered_rows if getattr(u, "value", None) is None
+    }
 
 
 def compute_risk_notes(
@@ -163,13 +176,26 @@ def compute_risk_notes(
                 f"{format_inr(covered_val, 2)} of {format_inr(total_val, 2)} covered "
                 f"({display_pct:.1f}%)."
             )
-            if any(getattr(u, "value", None) is None for u in uncovered_rows):
+            unvalued = _unvalued_codes(uncovered_rows)
+            if unvalued - {FX_RATE_MISSING}:
                 body = body[:-1] + " Some unpriced."
+            if FX_RATE_MISSING in unvalued:
+                body += " Some have no exchange rate."
         else:
             n_unc = len(uncovered_rows)
+            unvalued = _unvalued_codes(uncovered_rows)
+            missing = (
+                "price"
+                if FX_RATE_MISSING not in unvalued
+                else "exchange rate"
+                if unvalued == {FX_RATE_MISSING}
+                else "value"
+            )
+            # A share can have a price and still no value, so this speaks of values.
             body = (
-                f"No priced shares, ETFs or funds. {n_unc} held holding"
-                f"{'s' if n_unc != 1 else ''} have no price ({', '.join(reason_parts)})."
+                f"No share, ETF or fund counted in look-through has a rupee value. {n_unc} held "
+                f"holding{'s have' if n_unc != 1 else ' has'} no {missing} "
+                f"({', '.join(reason_parts)})."
             )
         scope_key = _safe_pan_id(pan, pan_ids) if pan else "family"
         band = _band(cov_pct, Decimal("5")) if cov_pct is not None else -1
@@ -198,43 +224,67 @@ def compute_risk_notes(
             )
         )
 
-    # 2. Regular plan drag (VRO-style alert)
-    if lt.regular_plan_value > ZERO:
+    # 2. Regular plan alert
+    regular_rows = sorted(
+        (p for p in lt.plan_audit if p.plan_type == "regular"),
+        key=lambda p: p.instrument_id,
+    )
+    if regular_rows:
         # Key: count + digest of each regular plan holding's instrument id and units held (4 dp),
-        # with no value or drag so a NAV/price move keeps a dismissed alert hidden. Buying more or
+        # with no value so a NAV/price move keeps a dismissed alert hidden. Buying more or
         # adding a regular fund changes the key. Units come from the holding when plan_audit does
         # not carry them.
         units_by_inst = {h.instrument_id: h.units for h in h_list}
-        regular_rows = sorted(
-            (p for p in lt.plan_audit if p.plan_type == "regular"),
-            key=lambda p: p.instrument_id,
-        )
         plan_parts = []
         for p in regular_rows:
             units = getattr(p, "units", None)
             if units is None:
                 units = units_by_inst.get(p.instrument_id, ZERO)
             plan_parts.append(f"{p.instrument_id}:{units:.4f}")
-        if not plan_parts:
-            fallback = sorted(
-                (
-                    h
-                    for h in h_list
-                    if h.kind == "mutual_fund"
-                    and (h.plan_type or "").lower() == "regular"
-                ),
-                key=lambda h: h.instrument_id,
+        count = len(regular_rows)
+        unpriced = sum(1 for p in regular_rows if p.market_value is None)
+        total = lt.estimated_annual_commission_drag
+        if unpriced == count:
+            funds = "fund in a Regular plan" if count == 1 else "funds in Regular plans"
+            held = f"{count} {funds}, with no price yet."
+        else:
+            held = f"{_fmt_inr_compact(lt.regular_plan_value)} in Regular plans"
+            if total is None:
+                held += "."
+            else:
+                left_out = sum(1 for p in regular_rows if p.estimated_annual_drag is None)
+                part = (
+                    f" (leaves out {left_out} fund{'' if left_out == 1 else 's'})"
+                    if left_out
+                    else ""
+                )
+                if not total:
+                    cost = "no extra cost over Direct at published ratios"
+                elif total < 1:
+                    cost = "under ₹1/yr more than Direct"
+                else:
+                    cost = f"about {_fmt_inr_compact(total)}/yr more than Direct"
+                held += f"; {cost}{part}."
+            if unpriced:
+                funds, them = (
+                    ("Regular fund has", "it") if unpriced == 1 else ("Regular funds have", "them")
+                )
+                held += f" {unpriced} {funds} no price, so the total leaves {them} out."
+        unknown = sum(1 for p in lt.plan_audit if p.plan_type == "unknown")
+        if unknown:
+            held += f" {unknown} more {'fund does' if unknown == 1 else 'funds do'}n't say which plan."
+        if total is None:
+            held += (
+                " Expense ratios are missing, so the extra cost over Direct isn't known."
+                if expense_ratios_missing(regular_rows)
+                else " The extra cost over Direct isn't known."
             )
-            plan_parts = [f"{h.instrument_id}:{h.units:.4f}" for h in fallback]
         notes.append(
             RiskNote(
                 note_key=f"plan:regular_drag:{len(plan_parts)}:{_fingerprint(plan_parts)}",
                 severity="warning",
                 title="Regular plans",
-                body=(
-                    f"{_fmt_inr_compact(lt.regular_plan_value)} in Regular plans; about "
-                    f"{_fmt_inr_compact(lt.estimated_annual_commission_drag)}/yr extra cost."
-                ),
+                body=held,
                 link_path="/overlap",
                 link_label="See plan audit",
             )
@@ -258,7 +308,7 @@ def compute_risk_notes(
             # Key: PAN opaque id, FY, count and digest of each left-out sale's event/instrument
             # ids, date, units and reasons. A new or changed left-out sale reappears.
             unknown_parts = [
-                f"{r.sell_event_id}:{r.instrument_id}:{r.sell_date.isoformat()}:{r.units:.4f}:"
+                f"{r.sell_event_id}:{r.instrument_id}:{r.sell_date.isoformat()}:{r.units or 0:.4f}:"
                 f"{'+'.join(r.reasons)}"
                 for r in sorted(
                     g.incomplete_rows,
@@ -270,15 +320,46 @@ def compute_risk_notes(
                     ),
                 )
             ]
+            listing_unknown = [
+                r
+                for r in g.incomplete_rows
+                if "listing_not_known" in getattr(r, "reasons", ())
+            ]
             work_by_hand = [
                 r
                 for r in g.incomplete_rows
                 if getattr(r, "status", None) == "work_this_out_by_hand"
                 or "custom_asset_tax_unsupported" in getattr(r, "reasons", ())
+                or "listing_not_known" in getattr(r, "reasons", ())
             ]
-            if work_by_hand and len(work_by_hand) == len(g.incomplete_rows):
+            if listing_unknown and len(listing_unknown) == len(g.incomplete_rows):
                 body = (
-                    f"{n} custom-asset sale{'' if n == 1 else 's'} in FY {fy} for PAN ••••{p[-4:]} "
+                    f"{n} sale{'' if n == 1 else 's'} in FY {fy} for PAN ••••{p[-4:]} "
+                    f"ha{'s' if n == 1 else 've'} an unknown Indian listing; answer in Quality "
+                    f"or work {'it' if n == 1 else 'them'} out by hand. {ltcg_section} room stays unknown."
+                )
+            elif all(
+                {"foreign_kind_not_known", "residency_not_known"} & set(r.reasons)
+                for r in g.incomplete_rows
+            ):
+                body = (
+                    f"{n} foreign sale{'' if n == 1 else 's'} in FY {fy} for PAN ••••{p[-4:]} "
+                    f"need{'s' if n == 1 else ''} an answer in Quality or on the Tax page; answer "
+                    f"or work {'it' if n == 1 else 'them'} out by hand. {ltcg_section} room stays "
+                    "unknown."
+                )
+            elif all(
+                {"earlier_sales_missing", "sale_not_recorded"} & set(r.reasons)
+                for r in g.incomplete_rows
+            ):
+                body = (
+                    f"{n} foreign sale{'' if n == 1 else 's'} in FY {fy} for PAN ••••{p[-4:]} "
+                    f"wait{'s' if n == 1 else ''} for E*TRADE sales that are not recorded. "
+                    f"{ltcg_section} room stays unknown."
+                )
+            elif work_by_hand and len(work_by_hand) == len(g.incomplete_rows):
+                body = (
+                    f"{n} sale{'' if n == 1 else 's'} in FY {fy} for PAN ••••{p[-4:]} "
                     f"ha{'s' if n == 1 else 've'} no checked tax rule; work "
                     f"{'it' if n == 1 else 'them'} out by hand. {ltcg_section} room stays unknown."
                 )
@@ -414,6 +495,11 @@ def compute_risk_notes(
         "zerodha_tradebook": "Zerodha tradebook",
         "cdsl_dpc9": "CDSL transaction file",
         "chavanni_csv": "Chavanni CSV",
+        "etrade_benefit_history": "E*TRADE Benefit History",
+        "etrade_gl": "E*TRADE Gains & Losses",
+        "etrade_cash_transactions": "E*TRADE Cash Transactions",
+        "schwab_awards_transactions": "Schwab Equity Awards transactions",
+        "schwab_brokerage": "Schwab brokerage history",
     }
     for src_kind, imp_date in sorted(ledger.import_latest_dates.items()):
         threshold = source_staleness_limit(src_kind, limits)

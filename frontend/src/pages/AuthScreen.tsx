@@ -11,6 +11,12 @@ import React, { useEffect, useState } from "react";
 import { BrandMark } from "../components/common/BrandMark";
 import { ThemeMenu } from "../components/common/ThemePicker";
 import { Badge, Button, Callout, Card, Checkbox, Field, Input, SegmentedControl } from "../components/ui";
+import {
+  prepareCreationOptions,
+  prepareRequestOptions,
+  serializeAssertionCredential,
+  serializeAttestationCredential,
+} from "../lib/webauthn";
 
 const CLI_TAB_ITEMS = [
   { value: "local", label: "Local CLI" },
@@ -26,7 +32,13 @@ export interface AuthScreenProps {
   isDesktopApp?: boolean;
   hasLegacyPasskeys?: boolean;
   onAuthenticated: () => void;
+  /** A new recovery key is on screen until `onAuthenticated`. */
+  onRecoveryKeyShown?: () => void;
   webauthnError?: string | null;
+  /** Why a sign-in link didn't work. */
+  signInError?: string | null;
+  /** The person was signed in on this page, and their work waits behind this screen. */
+  sessionEnded?: boolean;
 }
 
 async function readErrorDetail(res: Response, fallback: string): Promise<string> {
@@ -39,26 +51,6 @@ async function readErrorDetail(res: Response, fallback: string): Promise<string>
   return `${fallback} (${res.status})`;
 }
 
-function bufferToBase64url(buf: ArrayBuffer): string {
-  const bytes = new Uint8Array(buf);
-  let str = "";
-  for (let i = 0; i < bytes.byteLength; i++) {
-    str += String.fromCharCode(bytes[i]);
-  }
-  return btoa(str).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-function base64urlToBuffer(b64u: string): ArrayBuffer {
-  const pad = b64u.length % 4 === 0 ? "" : "=".repeat(4 - (b64u.length % 4));
-  const b64 = b64u.replace(/-/g, "+").replace(/_/g, "/") + pad;
-  const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) {
-    bytes[i] = bin.charCodeAt(i);
-  }
-  return bytes.buffer;
-}
-
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   hasPasskeys,
   rpId,
@@ -68,7 +60,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   isDesktopApp = false,
   hasLegacyPasskeys = false,
   onAuthenticated,
+  onRecoveryKeyShown,
   webauthnError = null,
+  signInError = null,
+  sessionEnded = false,
 }) => {
   const [mode, setMode] = useState<"passkey" | "recovery" | "bootstrap">(
     scope === "passkey_recovery_only" || !hasPasskeys ? "bootstrap" : "passkey"
@@ -89,7 +84,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [copiedRecovery, setCopiedRecovery] = useState(false);
   const [recoveryConfirmed, setRecoveryConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(signInError);
 
   const isRecoverySetup = scope === "passkey_recovery_only" || recoveryVerified;
   const startCommand = "chavanni start";
@@ -140,36 +135,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         throw new Error(await readErrorDetail(optRes, "Failed to get passkey options"));
       const { challenge_id, options } = await optRes.json();
 
-      const publicKey: PublicKeyCredentialRequestOptions = {
-        ...options,
-        challenge: base64urlToBuffer(options.challenge),
-        allowCredentials: (options.allowCredentials || []).map(
-          (c: { id: string; type: PublicKeyCredentialType }) => ({
-            ...c,
-            id: base64urlToBuffer(c.id),
-          })
-        ),
-      };
+      const publicKey = prepareRequestOptions(options);
       const cred = (await navigator.credentials.get({ publicKey })) as PublicKeyCredential | null;
       if (!cred) throw new Error("Passkey prompt cancelled.");
-      const resp = cred.response as AuthenticatorAssertionResponse;
 
       const verRes = await fetch("/api/auth/login/verify", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           challenge_id,
-          credential: {
-            id: cred.id,
-            rawId: bufferToBase64url(cred.rawId),
-            type: cred.type,
-            response: {
-              authenticatorData: bufferToBase64url(resp.authenticatorData),
-              clientDataJSON: bufferToBase64url(resp.clientDataJSON),
-              signature: bufferToBase64url(resp.signature),
-              userHandle: resp.userHandle ? bufferToBase64url(resp.userHandle) : null,
-            },
-          },
+          credential: serializeAssertionCredential(cred),
         }),
       });
       if (!verRes.ok) throw new Error(await readErrorDetail(verRes, "Passkey verification failed"));
@@ -195,23 +170,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       if (!optRes.ok) throw new Error(await readErrorDetail(optRes, "Bootstrap token rejected"));
       const { challenge_id, options } = await optRes.json();
 
-      const publicKey: PublicKeyCredentialCreationOptions = {
-        ...options,
-        challenge: base64urlToBuffer(options.challenge),
-        user: {
-          ...options.user,
-          id: base64urlToBuffer(options.user.id),
-        },
-        excludeCredentials: (options.excludeCredentials || []).map(
-          (c: { id: string; type: PublicKeyCredentialType }) => ({
-            ...c,
-            id: base64urlToBuffer(c.id),
-          })
-        ),
-      };
+      const publicKey = prepareCreationOptions(options);
       const cred = (await navigator.credentials.create({ publicKey })) as PublicKeyCredential | null;
       if (!cred) throw new Error("Passkey registration cancelled.");
-      const resp = cred.response as AuthenticatorAttestationResponse;
 
       const verRes = await fetch("/api/auth/register/verify", {
         method: "POST",
@@ -220,16 +181,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           challenge_id,
           bootstrap_token: bootstrapToken || null,
           label: "Primary Passkey",
-          credential: {
-            id: cred.id,
-            rawId: bufferToBase64url(cred.rawId),
-            type: cred.type,
-            response: {
-              attestationObject: bufferToBase64url(resp.attestationObject),
-              clientDataJSON: bufferToBase64url(resp.clientDataJSON),
-              transports: resp.getTransports ? resp.getTransports() : [],
-            },
-          },
+          credential: serializeAttestationCredential(cred, { includeTransports: true }),
         }),
       });
       if (!verRes.ok)
@@ -237,6 +189,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       const data = await verRes.json();
       if (data.recovery_key) {
         setIssuedRecoveryKey(data.recovery_key);
+        onRecoveryKeyShown?.();
       } else {
         onAuthenticated();
       }
@@ -269,9 +222,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   };
 
   return (
-    <div className="min-h-screen grid grid-cols-1 lg:grid-cols-[1.05fr_1fr] bg-surface text-ink">
-      {/* Left Brand Showcase Vault */}
-      <section className="relative overflow-hidden bg-brand text-brand-ink p-8 sm:p-12 lg:p-16 flex flex-col justify-between">
+    <main className="min-h-screen grid grid-cols-1 lg:grid-cols-[1.05fr_1fr] bg-surface text-ink">
+      {/* Left Brand Showcase Vault. On a phone it would push sign-in off the screen for someone who
+          was using the app a moment ago. */}
+      <section
+        className={`relative overflow-hidden bg-brand text-brand-ink p-8 sm:p-12 lg:p-16 flex-col justify-between ${
+          sessionEnded ? "hidden lg:flex" : "flex"
+        }`}
+      >
         {/* Subtle guilloche radial coin motif */}
         <svg
           aria-hidden="true"
@@ -359,7 +317,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         <ThemeMenu variant="secondary" className="self-end sm:absolute sm:top-5 sm:right-5" />
 
         <Card className="w-full max-w-md p-6 sm:p-8 space-y-5">
-          {dataMode === "sample" && (
+          {sessionEnded && (
+            <div role="status">
+              <Callout tone="info">
+                <strong>You were signed out.</strong> Sign in to carry on where you were. What you
+                typed is still there.
+              </Callout>
+            </div>
+          )}
+          {dataMode === "sample" && !sessionEnded && (
             <div role="status">
               <Callout tone="info">
                 <strong>Sample data is active.</strong> Sign in to explore the made-up sample
@@ -695,6 +661,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           )}
         </Card>
       </section>
-    </div>
+    </main>
   );
 };

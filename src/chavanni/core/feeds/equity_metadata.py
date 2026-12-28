@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import re
 import sqlite3
 
@@ -11,7 +12,13 @@ import httpx
 
 from chavanni.core.clock import today_ist
 from chavanni.core.db.connect import write_tx
-from chavanni.core.tax.fund_class import EQUITY_ORIENTED, automatic_class
+from chavanni.core.ledger.models import effective_instrument_kind
+from chavanni.core.tax.fund_class import (
+    EQUITY_ORIENTED,
+    LISTING_STATUS_INDIAN,
+    automatic_class,
+    listing_status,
+)
 
 BROWSER_HEADERS = {
     "User-Agent": (
@@ -116,10 +123,26 @@ def classify_etf_metadata(
     return sector, market_cap
 
 
-def _is_equity_oriented_etf(name: str, ticker: str | None, category: str | None, sub_category: str | None) -> bool:
+def _is_equity_oriented_etf(
+    name: str,
+    ticker: str | None,
+    category: str | None,
+    sub_category: str | None,
+    *,
+    isin: str | None = None,
+    metadata: dict[str, object] | None = None,
+    amfi_code: str | None = None,
+) -> bool:
     # Sector and market-cap enrichment is for ETFs that hold Indian shares; the one classifier decides.
     found = automatic_class(
-        kind="etf", name=name, category=category, sub_category=sub_category, ticker=ticker
+        kind="etf",
+        name=name,
+        category=category,
+        sub_category=sub_category,
+        ticker=ticker,
+        isin=isin,
+        metadata=metadata,
+        amfi_code=amfi_code,
     )
     return found.basis_on(today_ist()) == EQUITY_ORIENTED
 
@@ -134,6 +157,7 @@ def sync_equity_metadata(
     meta_by_isin: dict[str, tuple[str | None, str | None]] = {}
     meta_by_symbol: dict[str, tuple[str | None, str | None]] = {}
     indices_fetched = 0
+    last_failure = "no usable rows"
 
     own_client = http is None and csv_overrides is None
     client = http or (httpx.Client(timeout=20.0, follow_redirects=True, headers=BROWSER_HEADERS) if csv_overrides is None else None)
@@ -149,8 +173,9 @@ def sync_equity_metadata(
                         if resp.status_code == 200 and "ISIN" in resp.text[:300].upper():
                             csv_text = resp.text
                             break
-                    except Exception:
-                        continue
+                        last_failure = f"HTTP {resp.status_code}"
+                    except Exception as exc:
+                        last_failure = type(exc).__name__
             if not csv_text:
                 continue
 
@@ -178,9 +203,40 @@ def sync_equity_metadata(
 
     with write_tx(conn):
         eq_rows = conn.execute(
-            "SELECT id, isin, ticker, sector, market_cap FROM instruments WHERE kind = 'equity'"
+            """
+            SELECT id, kind, isin, amfi_code, ticker, name, category, sub_category,
+                   sector, market_cap, currency, metadata
+            FROM instruments
+            WHERE kind = 'equity'
+            """
         ).fetchall()
         for r in eq_rows:
+            try:
+                meta = json.loads(r["metadata"] or "{}")
+            except (TypeError, ValueError):
+                meta = {}
+            meta_dict = meta if isinstance(meta, dict) else {}
+            eff_kind = effective_instrument_kind(
+                kind=str(r["kind"]),
+                isin=r["isin"],
+                ticker=r["ticker"],
+                name=str(r["name"] or ""),
+                category=r["category"],
+                sub_category=r["sub_category"],
+                metadata=meta_dict,
+            )
+            if (
+                listing_status(
+                    r["kind"],
+                    r["isin"],
+                    metadata=meta_dict,
+                    effective_kind=eff_kind,
+                    amfi_code=r["amfi_code"],
+                    currency=r["currency"],
+                )
+                != LISTING_STATUS_INDIAN
+            ):
+                continue
             isin = str(r["isin"] or "").strip().upper()
             sym = str(r["ticker"] or "").strip().upper()
             sec, cap = meta_by_isin.get(isin) or meta_by_symbol.get(sym) or (None, None)
@@ -223,7 +279,8 @@ def sync_equity_metadata(
         # Classify held equity-oriented ETFs missing sector/market_cap
         etf_rows = conn.execute(
             """
-            SELECT DISTINCT i.id, i.name, i.ticker, i.category, i.sub_category, i.sector, i.market_cap
+            SELECT DISTINCT i.id, i.isin, i.amfi_code, i.name, i.ticker,
+                            i.category, i.sub_category, i.sector, i.market_cap, i.metadata
             FROM instruments i
             JOIN ledger_events le ON le.instrument_id = i.id
             WHERE i.kind = 'etf'
@@ -231,7 +288,20 @@ def sync_equity_metadata(
             """
         ).fetchall()
         for r in etf_rows:
-            if not _is_equity_oriented_etf(r["name"], r["ticker"], r["category"], r["sub_category"]):
+            try:
+                meta = json.loads(r["metadata"] or "{}")
+            except (TypeError, ValueError):
+                meta = {}
+            meta_dict = meta if isinstance(meta, dict) else {}
+            if not _is_equity_oriented_etf(
+                r["name"],
+                r["ticker"],
+                r["category"],
+                r["sub_category"],
+                isin=r["isin"],
+                metadata=meta_dict,
+                amfi_code=r["amfi_code"],
+            ):
                 continue
             sec, cap = classify_etf_metadata(r["name"], r["ticker"], r["category"])
             cur_sec = r["sector"] if r["sector"] and str(r["sector"]).strip() else None
@@ -241,6 +311,13 @@ def sync_equity_metadata(
                 (cur_sec or sec, cur_cap or cap, int(r["id"])),
             )
             etfs_classified += 1
+
+    # Raised after the ETF classification above is saved: that needs no download.
+    if csv_overrides is None and indices_fetched == 0:
+        raise RuntimeError(
+            f"None of NSE's index lists could be read ({last_failure}), so sectors and market caps "
+            "were not updated."
+        )
 
     return {
         "indices_fetched": indices_fetched,

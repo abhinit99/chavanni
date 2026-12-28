@@ -44,6 +44,8 @@ from chavanni.core.ingest.parsers.mfcentral_cas import (
 )
 from chavanni.core.ledger.disclosure_rows import isin_security_kind
 from chavanni.core.ledger.models import is_etf_instrument
+from chavanni.core.number_format import format_inr
+from chavanni.core.sgb import tranche_for_isin
 
 PARSER_VERSION = "cas-v3"
 CORE_CAS_SOURCE_KINDS: frozenset[str] = frozenset(
@@ -348,50 +350,110 @@ def _parse_demat_cas(cas_data: dict[str, Any], file_type: str) -> ParsedStatemen
                 or (not dp_id and not client_id and not equities and not bonds and bool(mutual_funds))
             )
 
+            def _ensure_mf_instrument(mf: dict[str, Any]) -> tuple[str, str] | None:
+                isin = str(mf.get("isin") or "").strip().upper()
+                if not isin:
+                    return None
+                name = str(mf.get("name") or isin).strip()
+                amfi = str(mf.get("amfi") or "").strip() or None
+                scheme_type = mf.get("type") or None
+                rows = isin_db.direct_isin_lookup(isin)
+                etf_name = name
+                known_fof = False
+                if rows:
+                    amfi = amfi or str(rows[0]["amfi_code"] or "") or None
+                    scheme_type = scheme_type or rows[0]["type"]
+                    local_name = str(rows[0]["name"] or name)
+                    known_fof = bool(_FOF_NAME_RE.search(local_name))
+                    etf_name = f"{local_name} {name}" if name and name != local_name else local_name
+                plan_t, opt_t = _infer_plan_option(name)
+                if isin not in instruments:
+                    inst_kind = kind_for_isin(
+                        "etf"
+                        if is_etf_instrument(
+                            kind="mutual_fund",
+                            name=etf_name,
+                            category=scheme_type,
+                            isin=isin,
+                            allow_plain_index_name=not rows,
+                        )
+                        else "mutual_fund",
+                        isin,
+                    )
+                    instruments[isin] = ParsedInstrument(
+                        instrument_key=isin,
+                        kind=inst_kind,
+                        isin=isin,
+                        amfi_code=amfi,
+                        ticker=None,
+                        exchange="AMFI",
+                        name=name,
+                        category=scheme_type,
+                        plan_type=plan_t,
+                        option_type=opt_t,
+                        metadata={"fund_of_funds": True} if known_fof else {},
+                    )
+                return isin, name
+
+            def _append_opening_holding(
+                target_acc_key: str,
+                occ_counter: dict[str, int],
+                *,
+                isin: str,
+                qty: Decimal,
+                val: Decimal,
+                price: Decimal,
+                amount: Decimal,
+                detail: dict[str, Any],
+                description: str,
+            ) -> None:
+                if qty <= Decimal("0"):
+                    return
+                snapshots.append(
+                    ParsedSnapshot(
+                        account_key=target_acc_key,
+                        instrument_key=isin,
+                        as_of=cov_end,
+                        reported_units=qty,
+                        reported_value=val if val > Decimal("0") else None,
+                    )
+                )
+                dkey = compute_dedup_key(
+                    event_type="OPENING_LOT",
+                    instrument_key=isin,
+                    trade_date=cov_end,
+                    quantity=qty,
+                    amount=amount,
+                )
+                occ = occ_counter[dkey]
+                occ_counter[dkey] += 1
+                events.append(
+                    ParsedEvent(
+                        account_key=target_acc_key,
+                        instrument_key=isin,
+                        event_type="OPENING_LOT",
+                        trade_date=cov_end,
+                        settle_date=None,
+                        quantity=qty,
+                        price=price,
+                        amount=amount,
+                        dedup_key=dkey,
+                        occurrence_index=occ,
+                        detail={
+                            "opening_balance_only": True,
+                            "demat_opening_balance": True,
+                            **detail,
+                        },
+                        description=description,
+                    )
+                )
+
             if is_mf_folios_pseudo:
                 for mf in mutual_funds:
-                    isin = str(mf.get("isin") or "").strip().upper()
-                    if not isin:
+                    ensured = _ensure_mf_instrument(mf)
+                    if ensured is None:
                         continue
-                    name = str(mf.get("name") or isin).strip()
-                    amfi = str(mf.get("amfi") or "").strip() or None
-                    scheme_type = mf.get("type") or None
-                    rows = isin_db.direct_isin_lookup(isin)
-                    etf_name = name
-                    known_fof = False
-                    if rows:
-                        amfi = amfi or str(rows[0]["amfi_code"] or "") or None
-                        scheme_type = scheme_type or rows[0]["type"]
-                        local_name = str(rows[0]["name"] or name)
-                        known_fof = bool(_FOF_NAME_RE.search(local_name))
-                        etf_name = f"{local_name} {name}" if name and name != local_name else local_name
-                    plan_t, opt_t = _infer_plan_option(name)
-                    if isin not in instruments:
-                        inst_kind = kind_for_isin(
-                            "etf"
-                            if is_etf_instrument(
-                                kind="mutual_fund",
-                                name=etf_name,
-                                category=scheme_type,
-                                isin=isin,
-                                allow_plain_index_name=not rows,
-                            )
-                            else "mutual_fund",
-                            isin,
-                        )
-                        instruments[isin] = ParsedInstrument(
-                            instrument_key=isin,
-                            kind=inst_kind,
-                            isin=isin,
-                            amfi_code=amfi,
-                            ticker=None,
-                            exchange="AMFI",
-                            name=name,
-                            category=scheme_type,
-                            plan_type=plan_t,
-                            option_type=opt_t,
-                            metadata={"fund_of_funds": True} if known_fof else {},
-                        )
+                    isin, name = ensured
 
                     folio_ext = normalize_folio(str(mf.get("folio") or "")) or "SOA-MF"
                     mf_acc_key = account_key("mf_folio", "Mutual Fund", folio_ext)
@@ -415,46 +477,20 @@ def _parse_demat_cas(cas_data: dict[str, Any], file_type: str) -> ParsedStatemen
                     cost_given = _real_total_cost(mf.get("total_cost"))
                     cost = cost_given if cost_given is not None else val
                     avg_c = abs(_dec(mf.get("avg_cost"))) if mf.get("avg_cost") is not None else nav
-                    if qty > Decimal("0"):
-                        snapshots.append(
-                            ParsedSnapshot(
-                                account_key=mf_acc_key,
-                                instrument_key=isin,
-                                as_of=cov_end,
-                                reported_units=qty,
-                                reported_value=val if val > Decimal("0") else None,
-                            )
-                        )
-                        dkey = compute_dedup_key(
-                            event_type="OPENING_LOT",
-                            instrument_key=isin,
-                            trade_date=cov_end,
-                            quantity=qty,
-                            amount=cost,
-                        )
-                        occ = seen_occ_by_acc[mf_acc_key][dkey]
-                        seen_occ_by_acc[mf_acc_key][dkey] += 1
-                        events.append(
-                            ParsedEvent(
-                                account_key=mf_acc_key,
-                                instrument_key=isin,
-                                event_type="OPENING_LOT",
-                                trade_date=cov_end,
-                                settle_date=None,
-                                quantity=qty,
-                                price=avg_c,
-                                amount=cost,
-                                dedup_key=dkey,
-                                occurrence_index=occ,
-                                detail={
-                                    "opening_balance_only": True,
-                                    "demat_opening_balance": True,
-                                    "soa_mf_from_demat_cas": True,
-                                    **_opening_quality(cost_known=cost_given is not None),
-                                },
-                                description=f"SOA MF holding {name} (folio {folio_ext})",
-                            )
-                        )
+                    _append_opening_holding(
+                        mf_acc_key,
+                        seen_occ_by_acc[mf_acc_key],
+                        isin=isin,
+                        qty=qty,
+                        val=val,
+                        price=avg_c,
+                        amount=cost,
+                        detail={
+                            "soa_mf_from_demat_cas": True,
+                            **_opening_quality(cost_known=cost_given is not None),
+                        },
+                        description=f"SOA MF holding {name} (folio {folio_ext})",
+                    )
                 continue
 
             inst_label = "CDSL" if "CDSL" in acc_type or "CDSL" in file_type else "NSDL"
@@ -473,7 +509,7 @@ def _parse_demat_cas(cas_data: dict[str, Any], file_type: str) -> ParsedStatemen
                 if reported_balance - holdings_sum > Decimal("1.00"):
                     warnings.append(
                         f"{inst_label} Demat Account ({acc_name or ext_id}): the holdings read "
-                        f"add up to ₹{holdings_sum} but the statement total is ₹{reported_balance}. "
+                        f"add up to {format_inr(holdings_sum, 2)} but the statement total is {format_inr(reported_balance, 2)}. "
                         "A holding row or a whole section may not have been read."
                     )
             elif (
@@ -484,7 +520,7 @@ def _parse_demat_cas(cas_data: dict[str, Any], file_type: str) -> ParsedStatemen
             ):
                 warnings.append(
                     f"{inst_label} Demat Account ({acc_name or ext_id}): the statement reports "
-                    f"₹{reported_balance} but no holdings rows were read. "
+                    f"{format_inr(reported_balance, 2)} but no holdings rows were read. "
                     "A holding row or a whole section may not have been read."
                 )
             acc_key = account_key("demat", inst_label, ext_id)
@@ -531,137 +567,47 @@ def _parse_demat_cas(cas_data: dict[str, Any], file_type: str) -> ParsedStatemen
                         exchange=str(eq.get("exchange") or "NSE").upper(),
                         name=name,
                     )
-                if qty > Decimal("0"):
-                    snapshots.append(
-                        ParsedSnapshot(
-                            account_key=acc_key,
-                            instrument_key=isin,
-                            as_of=cov_end,
-                            reported_units=qty,
-                            reported_value=val if val > Decimal("0") else None,
-                        )
-                    )
-                    dkey = compute_dedup_key(
-                        event_type="OPENING_LOT",
-                        instrument_key=isin,
-                        trade_date=cov_end,
-                        quantity=qty,
-                        amount=val,
-                    )
-                    occ = seen_occ[dkey]
-                    seen_occ[dkey] += 1
-                    events.append(
-                        ParsedEvent(
-                            account_key=acc_key,
-                            instrument_key=isin,
-                            event_type="OPENING_LOT",
-                            trade_date=cov_end,
-                            settle_date=None,
-                            quantity=qty,
-                            price=price,
-                            amount=val,
-                            dedup_key=dkey,
-                            occurrence_index=occ,
-                            detail={
-                                "opening_balance_only": True,
-                                "demat_opening_balance": True,
-                                "broker_name": acc_name,
-                                **_opening_quality(cost_known=False),
-                            },
-                            description=f"{inst_label} demat holding {name}",
-                        )
-                    )
+                _append_opening_holding(
+                    acc_key,
+                    seen_occ,
+                    isin=isin,
+                    qty=qty,
+                    val=val,
+                    price=price,
+                    amount=val,
+                    detail={
+                        "broker_name": acc_name,
+                        **_opening_quality(cost_known=False),
+                    },
+                    description=f"{inst_label} demat holding {name}",
+                )
 
             # 2. Demat-held Mutual Funds
             for mf in mutual_funds:
-                isin = str(mf.get("isin") or "").strip().upper()
-                if not isin:
+                ensured = _ensure_mf_instrument(mf)
+                if ensured is None:
                     continue
-                name = str(mf.get("name") or isin).strip()
-                amfi = str(mf.get("amfi") or "").strip() or None
-                scheme_type = mf.get("type") or None
-                rows = isin_db.direct_isin_lookup(isin)
-                etf_name = name
-                known_fof = False
-                if rows:
-                    amfi = amfi or str(rows[0]["amfi_code"] or "") or None
-                    scheme_type = scheme_type or rows[0]["type"]
-                    local_name = str(rows[0]["name"] or name)
-                    known_fof = bool(_FOF_NAME_RE.search(local_name))
-                    etf_name = f"{local_name} {name}" if name and name != local_name else local_name
-                plan_t, opt_t = _infer_plan_option(name)
-                if isin not in instruments:
-                    inst_kind = kind_for_isin(
-                        "etf"
-                        if is_etf_instrument(
-                            kind="mutual_fund",
-                            name=etf_name,
-                            category=scheme_type,
-                            isin=isin,
-                            allow_plain_index_name=not rows,
-                        )
-                        else "mutual_fund",
-                        isin,
-                    )
-                    instruments[isin] = ParsedInstrument(
-                        instrument_key=isin,
-                        kind=inst_kind,
-                        isin=isin,
-                        amfi_code=amfi,
-                        ticker=None,
-                        exchange="AMFI",
-                        name=name,
-                        category=scheme_type,
-                        plan_type=plan_t,
-                        option_type=opt_t,
-                        metadata={"fund_of_funds": True} if known_fof else {},
-                    )
+                isin, name = ensured
                 qty = abs(_dec(mf.get("balance")))
                 nav = abs(_dec(mf.get("nav")))
                 val = abs(_dec(mf.get("value")))
                 cost_given = _real_total_cost(mf.get("total_cost"))
                 cost = cost_given if cost_given is not None else val
                 avg_c = abs(_dec(mf.get("avg_cost"))) if mf.get("avg_cost") is not None else nav
-                if qty > Decimal("0"):
-                    snapshots.append(
-                        ParsedSnapshot(
-                            account_key=acc_key,
-                            instrument_key=isin,
-                            as_of=cov_end,
-                            reported_units=qty,
-                            reported_value=val if val > Decimal("0") else None,
-                        )
-                    )
-                    dkey = compute_dedup_key(
-                        event_type="OPENING_LOT",
-                        instrument_key=isin,
-                        trade_date=cov_end,
-                        quantity=qty,
-                        amount=cost,
-                    )
-                    occ = seen_occ[dkey]
-                    seen_occ[dkey] += 1
-                    events.append(
-                        ParsedEvent(
-                            account_key=acc_key,
-                            instrument_key=isin,
-                            event_type="OPENING_LOT",
-                            trade_date=cov_end,
-                            settle_date=None,
-                            quantity=qty,
-                            price=avg_c,
-                            amount=cost,
-                            dedup_key=dkey,
-                            occurrence_index=occ,
-                            detail={
-                                "opening_balance_only": True,
-                                "demat_opening_balance": True,
-                                "broker_name": acc_name,
-                                **_opening_quality(cost_known=cost_given is not None),
-                            },
-                            description=f"{inst_label} demat MF holding {name}",
-                        )
-                    )
+                _append_opening_holding(
+                    acc_key,
+                    seen_occ,
+                    isin=isin,
+                    qty=qty,
+                    val=val,
+                    price=avg_c,
+                    amount=cost,
+                    detail={
+                        "broker_name": acc_name,
+                        **_opening_quality(cost_known=cost_given is not None),
+                    },
+                    description=f"{inst_label} demat MF holding {name}",
+                )
 
             # 3. Demat Bonds / SGBs
             for bnd in bonds:
@@ -677,7 +623,7 @@ def _parse_demat_cas(cas_data: dict[str, Any], file_type: str) -> ParsedStatemen
                 is_sgb = (
                     "SGB" in name.upper()
                     or "SOVEREIGN GOLD" in name.upper()
-                    or isin.startswith("IN0020")
+                    or tranche_for_isin(isin) is not None
                 )
                 # A share or trust unit by its ISIN stays one in whatever section it is listed.
                 is_share = isin_security_kind(isin) in ("share", "trust")
@@ -693,50 +639,24 @@ def _parse_demat_cas(cas_data: dict[str, Any], file_type: str) -> ParsedStatemen
                         exchange="NSE" if is_sgb or is_share else None,
                         name=name,
                     )
-                if qty > Decimal("0"):
-                    snapshots.append(
-                        ParsedSnapshot(
-                            account_key=acc_key,
-                            instrument_key=isin,
-                            as_of=cov_end,
-                            reported_units=qty,
-                            reported_value=val if val > Decimal("0") else None,
-                        )
-                    )
-                    dkey = compute_dedup_key(
-                        event_type="OPENING_LOT",
-                        instrument_key=isin,
-                        trade_date=cov_end,
-                        quantity=qty,
-                        amount=val,
-                    )
-                    occ = seen_occ[dkey]
-                    seen_occ[dkey] += 1
-                    events.append(
-                        ParsedEvent(
-                            account_key=acc_key,
-                            instrument_key=isin,
-                            event_type="OPENING_LOT",
-                            trade_date=cov_end,
-                            settle_date=None,
-                            quantity=qty,
-                            price=px,
-                            amount=val,
-                            dedup_key=dkey,
-                            occurrence_index=occ,
-                            detail={
-                                "opening_balance_only": True,
-                                "demat_opening_balance": True,
-                                "broker_name": acc_name,
-                                # The statement's own value/price, kept apart from any cost the
-                                # user enters later (entering a cost never changes a price).
-                                "statement_value": str(val) if val > Decimal("0") else "",
-                                "statement_price": str(px) if px > Decimal("0") else "",
-                                **_opening_quality(cost_known=False),
-                            },
-                            description=f"{inst_label} bond/SGB holding {name}",
-                        )
-                    )
+                _append_opening_holding(
+                    acc_key,
+                    seen_occ,
+                    isin=isin,
+                    qty=qty,
+                    val=val,
+                    price=px,
+                    amount=val,
+                    detail={
+                        "broker_name": acc_name,
+                        # The statement's own value/price, kept apart from any cost the
+                        # user enters later (entering a cost never changes a price).
+                        "statement_value": str(val) if val > Decimal("0") else "",
+                        "statement_price": str(px) if px > Decimal("0") else "",
+                        **_opening_quality(cost_known=False),
+                    },
+                    description=f"{inst_label} bond/SGB holding {name}",
+                )
 
     nps = cas_data.get("nps") or {}
     nps_schemes = nps.get("schemes") if isinstance(nps, dict) else None
@@ -853,7 +773,7 @@ def _is_pdf_password_protected(data: bytes, password: str | None) -> bool:
     except pdfium.PdfiumError as exc:
         if getattr(exc, "err_code", None) != pdfium_raw.FPDF_ERR_PASSWORD:
             return False
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - the reader reports a damaged PDF
         return False
     finally:
         if empty_doc is not None:
@@ -863,7 +783,7 @@ def _is_pdf_password_protected(data: bytes, password: str | None) -> bool:
     try:
         pw_doc = pdfium.PdfDocument(io.BytesIO(data), password=password)
         return True
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - the password did not open it
         return False
     finally:
         if pw_doc is not None:
@@ -1237,7 +1157,7 @@ def _parse_mf_cas(
                     if mapped == "DIVIDEND":
                         if signed_amt < Decimal("0"):
                             warnings.append(
-                                f"Skipped negative dividend payout ({signed_amt}) on {t_date.isoformat()} in folio {folio_no}."
+                                f"Skipped negative dividend payout ({format_inr(signed_amt, 2)}) on {t_date.isoformat()} in folio {folio_no}."
                             )
                             continue
                         if amt == Decimal("0") and units == Decimal("0"):
@@ -1245,7 +1165,7 @@ def _parse_mf_cas(
                     elif units == Decimal("0"):
                         if amt > Decimal("0") and raw_type_str == "REVERSAL":
                             warnings.append(
-                                f"Skipped zero-unit cash-only reversal ({signed_amt}) on {t_date.isoformat()} in folio {folio_no}."
+                                f"Skipped zero-unit cash-only reversal ({format_inr(signed_amt, 2)}) on {t_date.isoformat()} in folio {folio_no}."
                             )
                         continue
 

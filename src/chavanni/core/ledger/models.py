@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal
+from fractions import Fraction
 from functools import lru_cache
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from chavanni.core.ledger.cash import FIXED_DEPOSIT_KIND
+from chavanni.core.ledger.disclosure_rows import is_government_security_isin
 from chavanni.core.ledger.quality import (
     COST_UNKNOWN,
     DEMAT_LINK_UNVERIFIED,
@@ -22,9 +24,123 @@ from chavanni.core.ledger.quality import (
 from chavanni.core.sgb import tranche_for_isin
 from chavanni.core.tax.fund_class import is_fof_heading
 
+if TYPE_CHECKING:
+    from chavanni.core.ledger.reported_sales import BenefitHistory
+
 ZERO = Decimal("0")
 ONE = Decimal("1")
 HUNDRED = Decimal("100")
+
+LEDGER_BASIS_BOOK = "book"
+LEDGER_BASIS_TAX = "tax"
+LEDGER_BASIS_NATIVE = "native"
+# The rupee value per share the employer taxed as salary.
+EMPLOYEE_COST_EMPLOYER_VALUE = "employer_value"
+# No employer value: the recorded market value at the month-end rate.
+EMPLOYEE_COST_MONTH_END = "month_end_fallback"
+# An ESPP purchase recorded at the price paid, with no market value and no employer value.
+EMPLOYEE_COST_UNKNOWN = "market_value_unknown"
+VALID_LEDGER_BASES: frozenset[str] = frozenset(
+    {LEDGER_BASIS_BOOK, LEDGER_BASIS_TAX, LEDGER_BASIS_NATIVE}
+)
+
+# Event detail keys that hold monetary amounts in the event's currency and are converted
+# alongside the event when loading a book/tax ledger.
+CONVERTED_DETAIL_MONEY_KEYS: frozenset[str] = frozenset(
+    {"stt", "foreign_tax_withheld", "salary_tax_withheld", "statement_value", "statement_price"}
+)
+# Indian-only monetary detail keys that cannot appear on a non-INR event.
+REFUSED_FOREIGN_DETAIL_MONEY_KEYS: frozenset[str] = frozenset(
+    {"employee_amount", "employer_amount", "voluntary_amount", "taxable_corpus", "change_amount"}
+)
+# Indian-only balance/pension/gold-bond instrument kinds that cannot be recorded in a foreign currency.
+INR_ONLY_INSTRUMENT_KINDS: frozenset[str] = frozenset({"epf", "ppf", "nps", "fixed_deposit", "sgb"})
+
+
+def normalize_currency(raw: str | None) -> str:
+    text = str(raw or "INR").strip().upper()
+    return text or "INR"
+
+
+def validate_trade_currency(raw: str | None) -> str:
+    """Validate currency for user/import writes (INR or a supported FX base currency)."""
+    from chavanni.core.fx import SUPPORTED_FX_BASES
+
+    clean = normalize_currency(raw)
+    allowed = frozenset({"INR"}) | SUPPORTED_FX_BASES
+    if clean not in allowed:
+        supported_list = ", ".join(sorted(allowed))
+        raise ValueError(
+            f"Currency {clean!r} is not supported yet. Supported currencies: {supported_list}."
+        )
+    return clean
+
+
+def validate_instrument_currency_rules(
+    *,
+    currency: str | None,
+    kind: str | None = None,
+    isin: str | None = None,
+    amfi_code: str | None = None,
+) -> str:
+    """Enforce trade-currency rules against instrument kind, Indian ISINs, and AMFI codes."""
+    from chavanni.core.tax.fund_class import is_indian_isin
+
+    clean = validate_trade_currency(currency)
+    if clean != "INR":
+        kind_clean = str(kind or "").strip().lower()
+        if kind_clean in INR_ONLY_INSTRUMENT_KINDS:
+            raise ValueError(
+                f"Instrument kind {kind_clean!r} supports INR only, not {clean}."
+            )
+        clean_isin = str(isin or "").strip().upper()
+        if clean_isin and is_indian_isin(clean_isin):
+            raise ValueError(
+                f"Indian ISIN {clean_isin} must be recorded in INR, not {clean}."
+            )
+        if str(amfi_code or "").strip():
+            raise ValueError(
+                f"Instruments with an AMFI scheme code must be recorded in INR, not {clean}."
+            )
+    return clean
+
+
+def validate_event_currency_and_detail(
+    *,
+    event_currency: str | None,
+    instrument_currency: str | None,
+    instrument_kind: str | None = None,
+    detail: Mapping[str, object] | None = None,
+) -> str:
+    """Enforce currency consistency and refuse Indian-only fields/kinds on foreign events."""
+    ev_ccy = normalize_currency(event_currency)
+    inst_ccy = normalize_currency(instrument_currency)
+    if ev_ccy != inst_ccy:
+        raise ValueError(
+            f"Event currency ({ev_ccy}) must match its instrument's currency ({inst_ccy})."
+        )
+    if ev_ccy != "INR":
+        kind_clean = str(instrument_kind or "").strip().lower()
+        if kind_clean in INR_ONLY_INSTRUMENT_KINDS:
+            raise ValueError(
+                f"Instrument kind {kind_clean!r} supports INR only, not {ev_ccy}."
+            )
+        if isinstance(detail, Mapping):
+            for key in sorted(REFUSED_FOREIGN_DETAIL_MONEY_KEYS):
+                val = detail.get(key)
+                if val not in (None, "", 0, "0", "0.0", "0.00"):
+                    raise ValueError(
+                        f"Detail field {key!r} is only supported for INR events, not {ev_ccy}."
+                    )
+    return ev_ccy
+
+
+def require_rupee_ledger(ledger: Ledger, caller: str) -> None:
+    """Refuse portfolio totals and tax/return aggregates on a native-currency ledger."""
+    if getattr(ledger, "basis", LEDGER_BASIS_BOOK) == LEDGER_BASIS_NATIVE:
+        raise ValueError(
+            f"{caller} requires a rupee ledger (basis='book' or 'tax'), not basis='native'."
+        )
 
 
 def bonus_lot_id(action_id: int, account_id: int) -> int:
@@ -173,10 +289,16 @@ def is_etf_instrument(
     return False
 
 
+def is_government_bond_saved_as_share(kind: str, isin: str | None) -> bool:
+    """Whether a broker file's share is really a government security, as its ISIN shows."""
+    return kind == "equity" and is_government_security_isin(isin)
+
+
 def classify_asset_label(
     kind: str,
     scheme_basis: str,
     *,
+    isin: str | None = None,
     name: str = "",
     category: str | None = None,
     sub_category: str | None = None,
@@ -199,6 +321,8 @@ def classify_asset_label(
         return "Gold & SGB"
     if kind == "etf":
         return "Gold & SGB" if ("gold" in text or "silver" in text) else "ETFs"
+    if is_government_bond_saved_as_share(kind, isin):
+        return "Other Assets"
     if kind == "equity":
         return "Direct Stocks"
     if kind == "mutual_fund":
@@ -232,13 +356,6 @@ class Account:
     owner_confirmed_at: str | None
     status: str
     superseded_by: int | None
-
-    @property
-    def display_label(self) -> str:
-        """Label safe for screens, previews, logs and MCP (masks an NPS PRAN)."""
-        from chavanni.core.account_labels import account_label
-
-        return account_label(self.institution, self.external_id, self.kind)
 
 
 def effective_instrument_kind(
@@ -335,8 +452,14 @@ class Instrument:
         )
 
     @property
-    def bucket(self) -> str:
+    def _bucket_kind(self) -> str:
+        """The effective kind, except that a government bond counts as one whatever file it came from."""
         ek = self.effective_kind
+        return "custom" if is_government_bond_saved_as_share(ek, self.isin) else ek
+
+    @property
+    def bucket(self) -> str:
+        ek = self._bucket_kind
         if ek == "mutual_fund":
             return "mutual_funds"
         if ek in ("equity", "etf"):
@@ -349,7 +472,7 @@ class Instrument:
         """Match either fine-grained asset filters (stocks/etfs/mutual_funds/nps) or broad buckets."""
         if not bucket or bucket == "all":
             return True
-        ek = self.effective_kind
+        ek = self._bucket_kind
         if bucket == "mutual_funds":
             return ek == "mutual_fund"
         if bucket == "stocks":
@@ -394,6 +517,44 @@ class LedgerEvent:
     # The row's own date when it names a share that a merger or a split with a new ISIN had replaced
     # by then: `trade_date` is the day before that action, and the row comes last on it.
     printed_date: date | None = None
+    # Native-currency values preserved when `load_ledger` converts a foreign event to INR, so
+    # sorting, content hashing, edit forms and valuation-date trade pricing never depend on basis.
+    native_price: Decimal | None = None
+    native_amount: Decimal | None = None
+    native_fees: Decimal | None = None
+    native_currency: str | None = None
+    native_detail: dict[str, Any] | None = None
+    fx_rate: Decimal | None = None
+    fx_date: date | None = None
+    fx_requested_date: date | None = None
+    fx_source: str | None = None
+    fx_missing_date: date | None = None
+    # True when a foreign acquisition has a native cost but no known purchase date, so its rupee
+    # cost cannot be converted until the purchase date is entered (not a missing FX rate).
+    fx_cost_unknown_no_date: bool = False
+    # How the tax basis valued an employee share (RSU or ESPP): one of the EMPLOYEE_COST_* values.
+    # None on every other row and on every other basis.
+    employee_cost: str | None = None
+
+    @property
+    def raw_price(self) -> Decimal:
+        return self.price if self.native_price is None else self.native_price
+
+    @property
+    def raw_amount(self) -> Decimal:
+        return self.amount if self.native_amount is None else self.native_amount
+
+    @property
+    def raw_fees(self) -> Decimal:
+        return self.fees if self.native_fees is None else self.native_fees
+
+    @property
+    def raw_currency(self) -> str:
+        return self.currency if self.native_currency is None else self.native_currency
+
+    @property
+    def raw_detail(self) -> dict[str, Any]:
+        return self.detail if self.native_detail is None else self.native_detail
 
 
 @dataclass(frozen=True, slots=True)
@@ -414,6 +575,23 @@ class CorporateAction:
     # Stored source/target ids before ISIN links were resolved for reading (issue #26).
     stored_instrument_id: int | None = None
     stored_new_instrument_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ListedSplit:
+    """A split or bonus of an Indian share that an exchange file or Yahoo lists (`listed_splits`)."""
+
+    day: date  # the ex-date; an exchange's wins over Yahoo's
+    kind: str  # "split", "bonus" or "split or bonus", for messages
+    factor: Fraction  # units after it for one before
+    missing: Fraction  # the part of `factor` that no recorded action gives; 1 when recorded
+    # The first and last of the days that sources and the recorded action give for it.
+    first_day: date
+    last_day: date
+
+    @property
+    def recorded(self) -> bool:
+        return self.missing == 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -456,7 +634,6 @@ class ShareActionEffect:
     units_before: Decimal
     units_after: Decimal
     cost_before: Decimal
-    cost_after: Decimal
     new_cost_total: Decimal = ZERO
     dropped_units: Decimal = ZERO
     fraction_note: str | None = None
@@ -473,6 +650,14 @@ class PricePoint:
     # An exchange SGB price whose accrued coupon could not be removed (details/coupon missing):
     # price is as published and its clean value is an estimate.
     sgb_price_estimated: bool = False
+    # Set when a foreign price is converted to rupees at a valuation date.
+    fx_rate: Decimal | None = None
+    fx_date: date | None = None
+    fx_requested_date: date | None = None
+    fx_source: str | None = None
+    native_price: Decimal | None = None
+    native_prev_close: Decimal | None = None
+    native_currency: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -549,7 +734,6 @@ class OpenLot:
     remaining_cost: Decimal
     remaining_fees: Decimal
     is_sgb_primary: bool = False
-    is_epf_taxable: bool = False
     # See core/ledger/quality.py: False when the statement gave no real cost / purchase date.
     cost_known: bool = True
     acquired_known: bool = True
@@ -595,6 +779,10 @@ class OpenLot:
     # A held lot whose cost may depend on an unknown broker demat link (issue #154).
     link_note: str | None = None
     link_account_id: int | None = None
+    # Missing FX rate date when a foreign acquisition could not be converted to rupees.
+    cost_fx_missing_date: date | None = None
+    # Stable source key of the RSU vest that opened this lot (preserved across splits and moves).
+    rsu_vest_key: str | None = None
 
     @property
     def cost_with_fees(self) -> Decimal:
@@ -695,6 +883,12 @@ class ClosedLotMatch:
     # unknown (issue #154). The sale stays a counted row, marked "not verified".
     link_note: str | None = None
     link_account_id: int | None = None
+    # Missing FX rate dates when a foreign acquisition or sale could not be converted to rupees.
+    cost_fx_missing_date: date | None = None
+    sale_fx_missing_date: date | None = None
+    # RSU vest key carried by the lot (for moves) and cover-sale link key (when matched by vest).
+    rsu_vest_key: str | None = None
+    linked_vest_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -709,10 +903,23 @@ class MatchedMove:
     out_instrument_id: int
     in_instrument_id: int
     out_units: Decimal
-    in_units: Decimal
     cost_known: bool
     acquired_known: bool = False
     covered_units: Decimal = ZERO
+    # True when cost is unknown ONLY because a source lot lacked an FX rate (not missing cost/date).
+    fx_missing_only: bool = False
+    fx_missing_dates: tuple[date, ...] = ()
+
+
+def moves_by_credit(moves: Iterable[MatchedMove]) -> dict[int, list[MatchedMove]]:
+    """Group NPS sources, retaining the last reported match for other credits."""
+    incoming: dict[int, list[MatchedMove]] = {}
+    for move in moves:
+        if move.kind == "nps_scheme_change":
+            incoming.setdefault(move.in_event_id, []).append(move)
+        else:
+            incoming[move.in_event_id] = [move]
+    return incoming
 
 
 @dataclass(frozen=True, slots=True)
@@ -820,6 +1027,27 @@ class CashBalanceState:
         return self.row_balance + self.valuation_offset
 
 
+@dataclass(frozen=True, slots=True)
+class FundExpenseRatio:
+    """What is published for one fund's Regular and Direct plans, in percent a year."""
+
+    regular: Decimal | None
+    direct: Decimal | None
+    ter_date: date | None
+    # The schemes listed under this fund's ISIN don't publish the same figures.
+    disagree: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class FundExitLoad:
+    """The exit-load terms filed for one fund, before a report's date is taken into account."""
+
+    text: str | None
+    document_date: date | None
+    # Why there is no text: not_published, withheld or unclear.
+    problem: str | None = None
+
+
 @dataclass(slots=True)
 class Ledger:
     as_of: date
@@ -834,6 +1062,9 @@ class Ledger:
     snapshots: list[StatementSnapshot]
     mf_holdings: dict[int, list[MfHoldingRow]]
     import_latest_dates: dict[str, date]
+    fund_expense_ratios: dict[int, FundExpenseRatio] = field(default_factory=dict)
+    # Mutual funds only; one with no entry has had no terms downloaded.
+    fund_exit_loads: dict[int, FundExitLoad] = field(default_factory=dict)
     import_coverage: list[ImportCoverage] = field(default_factory=list)
     statement_account_lists: list[StatementAccountList] = field(default_factory=list)
     # Where each 31-Jan-2018 value came from (user entry, exchange list, feed); aligned with nav_2018.
@@ -873,6 +1104,22 @@ class Ledger:
     instrument_links: tuple[tuple[int, int, str], ...] = ()
     instrument_isins: dict[int, str | None] = field(default_factory=dict)
     fmv_2018_by_stored: dict[int, tuple[Decimal, str | None]] = field(default_factory=dict)
+    # Currency conversion basis ('book', 'tax', or 'native') and in-memory FX store when foreign
+    # currency rows exist. Rupee-only ledgers keep basis='book' and fx_store=None.
+    basis: str = "book"
+    fx_store: Any = None
+    has_foreign_currency: bool = False
+    # (PAN, tax year) -> resident and ordinarily resident. Unanswered years are absent; loaded only
+    # with foreign currency, the only thing the answer affects.
+    tax_residency: dict[tuple[str, str], bool] = field(default_factory=dict)
+    # Shares anyone in the ledger got from an employer (RSU or ESPP). A fact about the share, so a
+    # copy limited to some PANs keeps it.
+    employer_share_ids: frozenset[int] = frozenset()
+    # What E*TRADE's Benefit History says about sales it gives no proceeds to record with.
+    benefit_histories: tuple[BenefitHistory, ...] = ()
+    per_holding_lookups_enabled: bool = True
+    # Per share, oldest first. Splits whose Inbox suggestion was rejected aren't listed.
+    listed_splits: dict[int, tuple[ListedSplit, ...]] = field(default_factory=dict)
 
     @property
     def listed_events(self) -> list[LedgerEvent]:
@@ -918,6 +1165,9 @@ class UnmatchedDisposal(NamedTuple):
     sale_amount: Decimal
     sell_fees: Decimal
     stt: Decimal
+    sale_fx_missing_date: date | None = None
+    linked_vest_key: str | None = None
+    unmatched_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -929,7 +1179,6 @@ class UnmatchedSale:
     instrument_name: str
     instrument_isin: str | None
     instrument_kind: str
-    instrument_bucket: str
     account_id: int
     account_label: str
     sell_date: date
@@ -954,7 +1203,6 @@ class ReplayResult:
     share_action_effects: list[ShareActionEffect] = field(default_factory=list)
     # Statement credits of the new company explained by a merger/demerger action (#26).
     matched_statement_share_credits: dict[int, int] = field(default_factory=dict)
-    statement_share_credit_linked_units: dict[int, Decimal] = field(default_factory=dict)
     statement_share_credit_remaining_units: dict[int, Decimal] = field(default_factory=dict)
     statement_share_credit_totals_by_action: dict[tuple[int, int], Decimal] = field(
         default_factory=dict
@@ -977,6 +1225,8 @@ class ReplayResult:
     )
     # sale event id -> (not verified note, broker account id) when a demat link is unknown (#154).
     link_notes: dict[int, tuple[str, int]] = field(default_factory=dict)
+    # The day replayed up to, so another basis can be replayed to the same day.
+    as_of: date | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1038,6 +1288,15 @@ class HoldingSummary:
     # A held lot whose cost may depend on an unknown broker demat link (issue #154).
     demat_link_note: str | None = None
     demat_link_account_id: int | None = None
+    # Currency of displayed figures ('INR' for book/tax ledgers; instrument currency for native)
+    # and the FX rate date used (or missing) when valuing a foreign holding in rupees.
+    currency: str = "INR"
+    fx_rate: Decimal | None = None
+    fx_rate_date: date | None = None
+    fx_missing_date: date | None = None
+    # When only some accounts have a price and the row shows none: (accounts without one, accounts
+    # in all, value of the others).
+    priced_part: tuple[int, int, Decimal] | None = None
 
     @property
     def xirr_note(self) -> str | None:
@@ -1057,6 +1316,23 @@ class HoldingSummary:
         if self.demat_link_note:
             out.append(DEMAT_LINK_UNVERIFIED)
         return tuple(out)
+
+
+@dataclass(frozen=True, slots=True)
+class ForeignHoldingBreakdown:
+    """Native-currency figures and paisa-exact INR gain split for a foreign holding (#332)."""
+
+    native_currency: str
+    native_avg_cost: Decimal | None
+    native_cost_basis: Decimal | None
+    native_latest_price: Decimal | None
+    native_market_value: Decimal | None
+    native_day_change: Decimal | None
+    native_day_change_pct: Decimal | None
+    native_unrealized_gain: Decimal | None
+    native_unrealized_gain_pct: Decimal | None
+    share_gain_inr: Decimal | None
+    fx_gain_inr: Decimal | None
 
 
 @dataclass(frozen=True, slots=True)

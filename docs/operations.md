@@ -45,7 +45,7 @@ corporate_actions = 4
 | `[staleness_days]` | `amfi_nav` | `3` | Yes — AMFI NAV feed |
 | `[staleness_days]` | `nse_bhavcopy` | `4` | Yes — NSE Bhavcopy |
 | `[staleness_days]` | `mf_portfolios` | `40` | Yes — MF portfolio disclosures |
-| `[staleness_days]` | `corporate_actions` | `4` | No |
+| `[staleness_days]` | `corporate_actions` | `4` | Yes — Corporate action announcements |
 
 Config-only per-source values are honored while no Settings value is saved for that group. Saving a grouped Settings field writes the same value for every source in the group. When running locally via `chavanni start`, `[web]` host/origin/cookie overrides are applied in memory only and do not modify `config.toml`.
 
@@ -58,14 +58,20 @@ Your ledger, statements, and PANs stay on your machine unless you connect someth
 | AMFI (`portal.amfiindia.com`) | `sync-nav`; immediate refresh after adding an unpriced fund/ETF | Public `NAVAll.txt` | No |
 | NSE archives (`nsearchives.nseindia.com`, `niftyindices.com`) | `sync-bhavcopy`, `sync-equity-metadata`; immediate refresh after adding an unpriced stock/ETF/SGB | Daily bhavcopy and index constituents | No |
 | NSE archives (`nsearchives.nseindia.com`) | `sync-corporate-actions`, **on by default** | Daily `PR<date>.zip` with every company's corporate actions, and the bhavcopy | No |
+| **NSE archives (`nsearchives.nseindia.com`)** | After an import in the web app with a share sale that has no purchase, while you hold the same ticker under another ISIN. Not while `sync-corporate-actions` or the built-in corporate-action proposer is off | The same daily files, up to 100 at a time, for days between your last trade before a possible split and your first after it, and up to a week either side | **Not directly.** No ticker or holding is sent, but the dates can hint at when you traded a share, or which one |
 | **BSE (`www.bseindia.com`)** | `sync-corporate-actions`, only while you hold a share that only BSE lists | Daily price file for all shares | **Only that you hold such a share**, not which one |
-| Protean CRA (`www.npscra.proteantech.in`) | **Off by default.** Only after enabling NPS NAV download: `sync-nav`/`sync-all` for held NPS schemes, `sync-nps-nav`, and immediate refresh after adding an unpriced NPS scheme | Public daily `NAV_File_DDMMYYYY.zip` | No |
+| Protean CRA (`www.npscra.proteantech.in`) | **Off by default.** Only after enabling NPS NAV download: `sync-nav`/`sync-all` for held NPS schemes, `sync-nps-nav`, and immediate refresh after adding an unpriced NPS scheme | Public daily `NAV_File_DDMMYYYY.zip` (direct HTTPS; refuses redirects and ignores `HTTPS_PROXY`/`SSL_CERT_FILE`) | No |
 | GitHub | `sync-mf-portfolios`, `sync-historical-nav`; immediate refresh after adding an unpriced fund/ETF | Public `india-mutual-funds-info` and `historical-mf-data` archives | No |
-| GitHub Releases (`api.github.com`) | Desktop app update check (once every 24 hours, or when clicking **Check for updates**); disabled in sample mode or via `CHAVANNI_NO_UPDATE_CHECK=1` | `GET /repos/shantanugoel/chavanni/releases/latest` | No |
+| **GitHub (`raw.githubusercontent.com`)** | `sync-fx-rates` (and `sync-all`), **on by default**, only when your ledger has a foreign-currency trade (including sold shares) | Full public `sahilgupta/sbi-fx-ratekeeper` USD CSV (SBI daily TT buying rates) | **Only that you have a foreign trade**, not which one |
+| TigZig (`api.tigzig.com`) | `sync-fund-costs`, weekly and **on by default**, and `sync-all` when the last good download is 7 days old or more, or came from a version that didn't keep exit-load terms. It runs whether or not you hold a mutual fund | One public file with the Regular and Direct expense ratio and exit-load terms of every mutual fund scheme, matched on your machine | No |
+| GitHub Releases (`api.github.com`) | Check for a new version, about once a day while you use Chavanni, or when you click **Check for updates**. Off in sample mode. Turn it off with `CHAVANNI_NO_UPDATE_CHECK=1` (Docker: in `.env`) | `GET /repos/shantanugoel/chavanni/releases/latest` | No |
+| GitHub Releases (`github.com`) | Mac app: when you choose **Update and restart** | Downloads `appcast.xml` and the new version | No |
 | mfapi.in | `sync-benchmark` | Fixed Nifty 50 proxy scheme `120716` | No |
 | Yahoo Finance | `sync-benchmark` fallback; per-holding history if enabled | `^NSEI`, or held tickers | Only with per-holding lookups |
 | **mfapi.in** | `sync-historical-nav` (also `sync-all` and post-import refresh) | **AMFI scheme code of each held fund/ETF** | **Yes**, unless per-holding lookups are off |
-| **Yahoo Finance** | `sync-historical-equity` (also `sync-all` and post-import refresh) | **Ticker of each held stock/ETF/SGB** | **Yes**, unless per-holding lookups are off |
+| **Yahoo Finance** | `sync-historical-equity` (also `sync-all` and post-import refresh) | **Ticker of each held Indian stock/ETF/SGB** | **Yes**, unless per-holding lookups are off |
+| **Yahoo Finance** | `sync-us-prices` (daily at 05:00 IST Tue–Sat, `sync-all`, and post-import refresh) | **Ticker of each open US share/ETF** (sold-out shares are never asked on daily syncs and only backfill history on import) | **Yes** (can name an employer if your only foreign share is an RSU), unless per-holding lookups are off |
+| **Yahoo Finance** | **Get missing prices** in **Tax → Foreign assets** | **Ticker of each US share/ETF with missing prices that year, including ones since sold** | **Yes**, only when you press it, unless per-holding lookups are off |
 
 Every service also sees your IP address and request time. None of these requests carries a PAN, name, amount, or quantity. Sample mode makes no network requests.
 
@@ -73,12 +79,12 @@ Every service also sees your IP address and request time. None of these requests
 
 Both are off until you set them up.
 
-- **Phone webhook** (**Inbox → Alerts**): each alert goes to the service you choose: Telegram, ntfy, Discord, Slack, or your own address. **Alerts can contain a person's label, the names of holdings, and rupee amounts**, such as "Bosch Ltd is 35.1% of your portfolio (₹1,09,470 of ₹3,11,622)". Messages with a PAN or a 12-digit PRAN are not sent.
+- **Phone webhook** (**Inbox → Alerts**): each alert goes to the service you choose: Telegram, ntfy, Discord, Slack, or your own address. **Alerts can contain a person's label, the names of holdings, and rupee amounts**, such as "Bosch Ltd is 35.1% of your portfolio (₹1,09,470 of ₹3,11,622)". Messages with a PAN or a 12-digit PRAN are not sent. A custom address also gets a link that contains Chavanni's own address.
 - **Connected apps and AI** (**Settings → Connected apps & AI**): an app with a token that can read gets the names, holdings, amounts, and masked PANs that its token allows. An AI app usually sends them on to its provider.
 
 ### Turning off per-holding lookups
 
-In **Settings → Sync & Backups**, turn off **Per-holding price lookups** (API: `PATCH /api/settings/preferences` with `{"preferences": {"per_holding_lookups_enabled": "false"}}`). Fund history then comes only from the bulk `historical-mf-data` archive; stock/ETF/SGB history is not backfilled; daily prices still come from bhavcopy. It is on by default.
+In **Settings → Sync & Backups**, turn off **Per-holding price lookups** (API: `PATCH /api/settings/preferences` with `{"preferences": {"per_holding_lookups_enabled": "false"}}`). Fund history then comes only from the bulk `historical-mf-data` archive; Indian stock/ETF/SGB history is not backfilled (daily prices still come from bhavcopy); and US share prices are not fetched (you can type closing prices by hand in Holdings). It is on by default.
 
 ### PANs in URLs and logs
 
@@ -90,10 +96,13 @@ Job times and enablement live in **Settings → Sync & Backups** as IST cron exp
 
 - **Impossible schedules are refused** if they cannot run within eight years (for example `0 0 30 2 *`); 29 February is accepted.
 - **Missed runs catch up once.** On startup each enabled job whose scheduled time passed since its last success runs once, one after another. Changing a time to one already passed today does not trigger immediately. A queued or running job is not duplicated.
+- **A failed feed sync is tried again** after 2, 5, 15 and 30 minutes, then hourly, for about five hours or until the next scheduled time. So prices arrive soon after the network is back. `chavanni web` on its own runs missed syncs once at startup and doesn't try again; the scheduler or `chavanni start` does.
+- **One failing source doesn't stop the others** in **Sync feeds** and `chavanni run sync-all`. The command names what wasn't updated and exits with 1.
 - **NSE gaps are filled.** `sync-bhavcopy` fetches the latest bhavcopy, then missing weekdays in the last 14 days (never before your first trade) for held stocks, ETFs, and SGBs. Market holidays are recorded as no-data; temporary errors retry next run.
 - **Staleness uses the data date**, not run time: chips read `Prices as of 16 Dec · Last checked 23:30` (IST). A run that returns only old prices is shown as old.
 - **Only holdings and benchmarks keep daily prices.** Prices are stored for instruments with ledger events (including sold-out and rebought holdings), benchmarks, and calculation inputs. After a web import, manual add, edit, or undo leaves a holding unpriced, one background refresh fetches current price and history; network failure does not fail the action. `chavanni import --commit` runs the refresh in the foreground and reports failures without changing the exit code.
 - **NPS NAV feed** is off by default; see [NPS](nps.md).
+- **Fund expense ratios** (`sync-fund-costs`) download on Sundays at 07:00 IST. A broken or much shorter file is refused and the saved ratios are kept. The plan audit doesn't use a ratio dated more than 45 days before the report date, and Data Health flags the feed after 10 days without a good download. The same file carries each fund's exit-load terms, which **Tax harvesting** shows.
 
 ## Backups and restore
 
@@ -144,19 +153,19 @@ Start it again after the restore, with `start` in place of `stop`. Behind a web 
    The same command accepts a `pre-migration` file (run `chavanni migrate` afterwards if older) or a `pre-restore` bundle folder (to undo a restore).
 3. Start the app again.
 
-Restore checks that the file is readable SQLite, passes `PRAGMA integrity_check`, is a Chavanni database, and is not from a newer version. An older backup is upgraded on staging. Restore replaces the database, master key, config, installation id, and statements atomically: current state is saved to `pre-restore/`, then files are swapped by rename. Failure or Ctrl+C rolls back; a killed process is finished or undone on next start. The original backup is never modified.
+Restore checks that the file is readable SQLite, passes `PRAGMA integrity_check`, is a Chavanni database, and is not from a newer version. An older backup is upgraded on staging. Restore replaces the database, master key, config, and statements atomically: current state is saved to `pre-restore/`, then files are swapped by rename. Failure or Ctrl+C rolls back; a killed process is finished or undone on next start. The original backup is never modified.
 
 ### Diagnostics
 
-**Settings → Sync & Backups → Diagnostics** shows versions, folders, and recent log lines that you can copy or download for a bug report. PANs, PRANs, and tokens are masked. Read it before you share it.
+**Settings → Sync & Backups → Diagnostics** shows versions, folders, and recent log lines, also from a separate `chavanni scheduler`, that you can copy or download for a bug report. The scheduler keeps its last lines in `<data_dir>/logs/scheduler.log`, up to 1 MB with the file before it. PANs, PRANs, and tokens are masked. Read it before you share it.
 
 ### Second backup folder
 
 Set it in **Settings → Sync & Backups** (or `backup_second_dir` with `confirm_backup_second_dir` via `PATCH /api/settings/preferences`). It is unavailable in sample mode.
 
-A `.chavanni-backup-folder` marker carrying this installation's id is written only by your own changes in Settings, never by a backup to a folder without one. A missing marker is always a failure, so an unmounted drive cannot silently receive copies. Re-save and confirm to mark a new drive. The data folder, config folder, `backups/`, and folders inside them are refused; same-drive or missing folders save with a visible warning. Another installation's folder is refused unless you explicitly choose **Use this folder for this installation**; its copies are untouched. If the folder is unavailable, unmarked, full, or read-only, the local backup still succeeds and Settings/Quality show the warning and latest good copy.
+A `.chavanni-backup-folder` marker carrying this installation's id is written only by your own changes in Settings, never by a backup to a folder without one. A missing marker is always a failure, so an unmounted drive cannot silently receive copies. Re-save and confirm to mark a new drive. The data folder, config folder, `backups/`, and folders inside them are refused; same-drive or missing folders save with a visible warning. Another installation's folder is refused unless you explicitly choose **Use this folder for this installation**; its copies are untouched. After restoring a backup on another computer, press that button once if it should go on using the folder: a restore never copies the installation id, so two computers can't replace each other's copies. If the folder is unavailable, unmarked, full, or read-only, the local backup still succeeds and Settings/Quality show the warning and latest good copy.
 
-In Docker Compose the folder must be mounted into **both** services, outside `/data` and `/config`. Put this in `docker-compose.override.yml` next to `docker-compose.yml`, then enter `/second-backup` in Settings:
+In Docker Compose the folder must be mounted into **both** services, outside `/data` and `/config`. A folder that is only inside the container is refused, because an update deletes it. Put this in `docker-compose.override.yml` next to `docker-compose.yml`, then enter `/second-backup` in Settings:
 
 ```yaml
 services:
@@ -192,10 +201,10 @@ Under **Original statements** in Settings you can turn off **Keep original state
 - a consistent database copy
 - the master key
 - `config.toml`
-- the installation id
+- the installation id, which a restore doesn't use
 - every raw statement under `imports/` (subfolders included; symbolic links and junctions refused)
 
-It refuses an existing destination unless `--overwrite` is given. The CLI never takes the passphrase as an argument: it prompts twice or reads one line from stdin, requires at least 12 UTF-8 characters, and never logs or stores it. The file uses authenticated AES-GCM chunks with a scrypt-derived key; wrong passphrase, modified byte, reordered chunk, or truncation is refused without changing anything. Plaintext archives and master-key copies are never written to disk during backup; the finished file is read back and verified. Uncompressed size is capped at 2 GiB.
+It refuses an existing destination unless `--overwrite` is given, and then replaces only an earlier encrypted backup. The CLI never takes the passphrase as an argument: it prompts twice or reads one line from stdin, requires at least 12 UTF-8 characters, and never logs or stores it. The file uses authenticated AES-GCM chunks with a scrypt-derived key; wrong passphrase, modified byte, reordered chunk, or truncation is refused without changing anything. Plaintext archives and master-key copies are never written to disk during backup; the finished file is read back and verified. Uncompressed size is capped at 2 GiB.
 
 ```bash
 uv run chavanni backup-encrypted ~/chavanni-full-2026-12-19.chavanni-backup
@@ -215,7 +224,7 @@ Everything is decrypted and checked (database integrity/schema, manifest, master
 
 On Windows, close any other program that has the database open before restoring. If a backup from another system contains statement names Windows cannot store, including two names that differ only by case, Chavanni refuses the restore rather than overwriting a statement. Rename those files on the original system and make a new backup.
 
-Passkeys depend on the WebAuthn relying party (`localhost` or the configured hostname). Restored at the same address they work as before; after a hostname change use the recovery key under **Settings → Security & Secrets**, or `chavanni auth create-session` to register a new passkey.
+Passkeys depend on the WebAuthn relying party (`localhost` or the configured hostname). Restored at the same address they work as before; after a hostname change use the recovery key under **Settings → Security & Secrets**, or open the link that `chavanni auth create-session` prints, and register a new passkey.
 
 ## Security and access
 
@@ -224,7 +233,7 @@ Passkeys depend on the WebAuthn relying party (`localhost` or the configured hos
 - **Brute-force slowing:** wrong recovery keys and bootstrap tokens are rate limited per address and globally: from the 5th failure per address (25th overall), each failure adds a wait doubling from 30 s to 15 min, returning `429` with `Retry-After` even for a correct secret during the wait. Counters are in memory in one web process; a second web server on the same data folder refuses to start. The owner can still create a session from a host shell or restart the server.
 - **Proxy trust:** Compose sets `CHAVANNI_FORWARDED_ALLOW_IPS="*"`, so uvicorn trusts the leftmost `X-Forwarded-For` value for per-address limits. Use a proxy that overwrites the header (Caddy does) or narrow `CHAVANNI_FORWARDED_ALLOW_IPS` to the proxy addresses. The global limit still applies.
 - **Browser headers:** every response carries a strict same-origin CSP (inline `style` attributes allowed for charts; no inline scripts or `<style>`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: same-origin`, and cross-origin isolation headers. API and `/mcp` responses are `no-store`; hashed assets are immutable; the SPA shell is `no-cache`. `/docs`, `/redoc`, and `/openapi.json` are disabled; use `chavanni export-openapi`.
-- **Request and parser limits:** sign-in 16 KB, JSON and `/mcp` 4 MB, imports 54 MB, GET/HEAD/DELETE/OPTIONS bodies 16 KB; over-limit requests get `413` and a closed connection; unauthenticated requests get `401` without reading the body. Uploads cap at 50 MB. Excel workbooks and PDFs parse in a memory- and time-limited child process (1 GiB address space, 60 s for workbooks, 300 s for PDFs; at most one child at a time, others wait up to 60 s). Passwords go over stdin, never arguments or environment. Results are JSON, never pickle.
+- **Request and parser limits:** sign-in 16 KB, `/mcp` and sending or proposing over REST (`/api/ext/submit/…`, `/api/ext/propose/…`) 6 MiB, sending a file (`/api/ext/submit/file`) 21 MiB, other JSON 4 MiB, imports 54 MB, GET/HEAD/DELETE/OPTIONS bodies 16 KB; over-limit requests get `413` and a closed connection; unauthenticated requests get `401` without reading the body. Uploads cap at 50 MB. Excel workbooks and PDFs parse in a memory- and time-limited child process (1 GiB address space, 60 s for workbooks, 300 s for PDFs; at most one child at a time, others wait up to 60 s). Passwords go over stdin, never arguments or environment. Results are JSON, never pickle.
 - **Safe retries:** manual forms use random idempotency keys; retrying after a lost connection returns the same saved result, and conflicting reuse is refused.
 - **Secrets:** saved CAS passwords are encrypted with AES-256-GCM (`AAD = name`) using a 32-byte master key from `$CREDENTIALS_DIRECTORY/chavanni-master-key` (`systemd-creds`) or `~/.config/chavanni/master.key` (rejected if group/other readable). Encrypting only secrets keeps database backups credential-safe without SQLCipher on read-only WAL connections.
 - **MCP tokens:** tokens expire by default in 365 days (1–3650 days or never) and can be limited to selected PANs. Limited tokens cannot read other PANs; results show scope `"Selected PANs"` and naming another PAN is an error. Hashes use constant-time comparison; expired/revoked tokens get `401`. `chavanni mcp` over stdio has no token or PAN limit because it runs as you and reads the DB directly. `chavanni mcp --http` binds `127.0.0.1` by default and serves plain HTTP; binding elsewhere sends Bearer tokens and data unencrypted and prints a warning — use a TLS reverse proxy or serve `/mcp` through `chavanni web` behind Caddy. See [CLI & MCP](cli-and-mcp.md).

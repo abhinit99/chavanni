@@ -5,7 +5,6 @@ All PANs, names, accounts and statements here are made up.
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
 import json
 import sqlite3
@@ -17,14 +16,12 @@ from typing import Any
 from urllib.parse import quote
 
 import pytest
-from fastapi.testclient import TestClient
 
 from chavanni.core import clock
 from chavanni.core.analytics import risk_notes as risk_notes_mod
 from chavanni.core.analytics.risk_notes import compute_risk_notes
 from chavanni.core.config import Config
-from chavanni.core.db.connect import connect_rw, write_tx
-from chavanni.core.db.migrate import migrate
+from chavanni.core.db.connect import write_tx
 from chavanni.core.ledger.engine import (
     compute_holdings,
     compute_reconcile,
@@ -35,9 +32,9 @@ from chavanni.core.ledger.models import ZERO
 from chavanni.core.ledger.settlement import PossibleDoubleCount
 from chavanni.core.pans import pan_ids
 from chavanni.core.seed_demo import seed_demo_data
-from chavanni.mcp.server import create_mcp_server
-from chavanni.web.app import create_app
-from chavanni.web.auth import create_session, session_cookie_name
+from tests.support.app import client_for as _client
+from tests.support.app import fresh_db as _setup
+from tests.support.app import mcp_call as _mcp
 
 PAN = "QQQQQ1111Q"  # allow-listed made-up sample PAN
 TODAY = datetime(2026, 12, 16, 6, 0, tzinfo=UTC)  # 11:30 IST
@@ -47,27 +44,6 @@ ORIGIN = {"Origin": "https://localhost"}
 @pytest.fixture(autouse=True)
 def _pinned_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(clock, "now_utc", lambda: TODAY)
-
-
-def _setup(tmp_path: Path) -> tuple[Config, sqlite3.Connection]:
-    cfg = Config.load(data_dir=tmp_path / "data", config_dir=tmp_path / "cfg")
-    cfg.ensure_dirs()
-    migrate(cfg.db_path)
-    return cfg, connect_rw(cfg.db_path)
-
-
-def _client(cfg: Config, conn: sqlite3.Connection) -> TestClient:
-    sess = create_session(conn, scope="full")
-    client = TestClient(create_app(cfg), base_url="https://localhost")
-    client.cookies.set(session_cookie_name(cfg), sess.session_id)
-    return client
-
-
-def _mcp(cfg: Config, tool: str, args: dict[str, Any]) -> Any:
-    res = asyncio.run(create_mcp_server(cfg).call_tool(tool, args))
-    sc = getattr(res, "structured_content", None)
-    assert isinstance(sc, dict)
-    return sc.get("result", sc)
 
 
 def _pan(conn: sqlite3.Connection) -> str:
@@ -297,7 +273,7 @@ def test_day_change_funds_dates_coverage_and_latest_day_units(tmp_path: Path) ->
     assert mcp_mf["day_change_pct"] == "20.0"
     assert mcp_mf["day_change_holdings_count"] == 1
     assert mcp_mf["day_change_dates"] == ["2026-12-15"]
-    mcp_h = {h["instrument_id"]: h for h in _mcp(cfg, "get_holdings", {})}
+    mcp_h = {h["instrument_id"]: h for h in _mcp(cfg, "get_holdings", {})["rows"]}
     assert mcp_h[fund_a]["day_change"] == "40.00"
     assert mcp_h[fund_a]["day_change_pct"] == "20.0"
     assert mcp_h[fund_b]["day_change"] is None
@@ -456,7 +432,7 @@ def test_unpriced_holding_left_out_of_invested_gain_and_allocation_with_count(
     assert mcp_ov["total_invested"] == "1000.00"
     assert mcp_ov["unrealized_gain"] == "200.00"
     assert mcp_ov["unpriced_count"] == 1
-    mcp_h = {h["instrument_id"]: h for h in _mcp(cfg, "get_holdings", {})}
+    mcp_h = {h["instrument_id"]: h for h in _mcp(cfg, "get_holdings", {})["rows"]}
     assert mcp_h[unpriced]["market_value"] is None
     assert mcp_h[unpriced]["cost_basis"] == "250.00"
     conn.close()
@@ -696,6 +672,82 @@ def test_double_count_and_regular_plan_keys_track_affected_holdings_and_size(
         "plan:regular_drag",
     )
     assert key_h7 != key_h9
+    conn.close()
+
+
+def test_regular_plan_note_states_no_cost_and_says_what_has_no_price(tmp_path: Path) -> None:
+    cfg, conn = _setup(tmp_path)
+    _pan(conn)
+    acc = _account(conn)
+
+    def _regular_fund(isin: str, name: str) -> int:
+        fund = _instrument(conn, kind="mutual_fund", isin=isin, name=name, plan_type="regular")
+        _event(conn, acc, fund, "BUY", "2025-01-10", "1000", "100", "100000")
+        return fund
+
+    def _body() -> str:
+        notes = compute_risk_notes(
+            load_ledger(conn), cfg, dismissed={}, pan_ids=pan_ids(conn)
+        )
+        return next(n.body for n in notes if n.note_key.startswith("plan:regular_drag"))
+
+    first = _regular_fund("INF999Z01AB1", "Example Flexi Cap Fund - Regular Growth")
+    assert _body() == (
+        "1 fund in a Regular plan, with no price yet. "
+        "Expense ratios are missing, so the extra cost over Direct isn't known."
+    )
+
+    _price(conn, first, "2026-12-15", "100", source="amfi_nav")
+    assert _body() == (
+        "₹1.00 L in Regular plans. "
+        "Expense ratios are missing, so the extra cost over Direct isn't known."
+    )
+
+    _regular_fund("INF999Z01CD2", "Example Large Cap Fund - Regular Growth")
+    assert _body() == (
+        "₹1.00 L in Regular plans. 1 Regular fund has no price, so the total leaves it out. "
+        "Expense ratios are missing, so the extra cost over Direct isn't known."
+    )
+
+    _regular_fund("INF999Z01EF3", "Example Small Cap Fund - Growth")
+    assert "1 more fund doesn't say which plan." in _body()
+    conn.close()
+
+
+def test_regular_plan_note_gives_the_published_extra_cost(tmp_path: Path) -> None:
+    cfg, conn = _setup(tmp_path)
+    _pan(conn)
+    acc = _account(conn)
+
+    def _regular_fund(isin: str, name: str, ratios: tuple[str, str] | None) -> None:
+        fund = _instrument(conn, kind="mutual_fund", isin=isin, name=name, plan_type="regular")
+        _event(conn, acc, fund, "BUY", "2025-01-10", "1000", "100", "100000")
+        _price(conn, fund, "2026-12-15", "100", source="amfi_nav")
+        if ratios:
+            with write_tx(conn):
+                conn.execute(
+                    "INSERT INTO fund_expense_ratios (scheme_code, isin, ter_regular, ter_direct, "
+                    "ter_date, fetched_at) VALUES (?, ?, ?, ?, '2026-12-10', '2026-12-14')",
+                    (isin, isin, *ratios),
+                )
+
+    def _body() -> str:
+        ledger = load_ledger(conn, as_of=date(2026, 12, 15))
+        notes = compute_risk_notes(ledger, cfg, dismissed={}, pan_ids=pan_ids(conn))
+        return next(n.body for n in notes if n.note_key.startswith("plan:regular_drag"))
+
+    _regular_fund("INF999Z01AB1", "Example Level Fund - Regular Growth", ("0.5", "0.5"))
+    assert _body() == "₹1.00 L in Regular plans; no extra cost over Direct at published ratios."
+    for regular, said in (("0.5003", "under ₹1/yr more than Direct"), ("0.5", "no extra cost over")):
+        with write_tx(conn):
+            conn.execute("UPDATE fund_expense_ratios SET ter_regular = ?", (regular,))
+        assert said in _body()
+
+    _regular_fund("INF999Z01CD2", "Example Flexi Cap Fund - Regular Growth", ("1.2", "0.6"))
+    assert _body() == "₹2.00 L in Regular plans; about ₹600/yr more than Direct."
+
+    _regular_fund("INF999Z01EF3", "Example Small Cap Fund - Regular Growth", None)
+    assert _body() == "₹3.00 L in Regular plans; about ₹600/yr more than Direct (leaves out 1 fund)."
     conn.close()
 
 
@@ -1458,3 +1510,38 @@ def test_empty_portfolio_overview_net_worth_matches_between_web_and_mcp(tmp_path
     assert mcp_ov["net_worth"] == "0.00"
     assert mcp_ov["total_invested"] == "0.00"
     conn.close()
+
+
+def test_a_sold_gold_bond_saved_as_a_share_is_checked_with_the_other_gold_bonds(
+    tmp_path: Path,
+) -> None:
+    cfg, conn = _setup(tmp_path)
+    _pan(conn)
+    acc = _account(conn)
+    held = _instrument(conn, kind="sgb", isin="IN0020200088", name="SGB MAY 2028")
+    sold = _instrument(conn, kind="equity", isin="IN0020150085", name="SGB 2015-I")
+    _event(conn, acc, held, "BUY", "2025-01-01", "1", "7000", "7000.00")
+    _event(conn, acc, sold, "BUY", "2025-01-01", "5", "7000", "35000.00")
+    _event(conn, acc, sold, "SELL", "2026-02-01", "5", "9000", "45000.00")
+    _price(conn, held, "2026-12-16", "9000")
+    with write_tx(conn):
+        file_id = int(
+            conn.execute(
+                "INSERT INTO import_files (sha256, filename, parser_version, source_kind, imported_at) "
+                "VALUES ('made-up', 'statement.csv', '1', 'cas_cdsl', ?)",
+                (TODAY.isoformat(),),
+            ).lastrowid
+        )
+    _snapshot(
+        conn,
+        import_file_id=file_id,
+        account_id=acc,
+        instrument_id=sold,
+        as_of="2026-12-01",
+        reported_units="5",
+    )
+    with _client(cfg, conn) as client:
+        rows = client.get("/api/overview").json()["allocation_rows"]
+    conn.close()
+    gold = next(r for r in rows if r["label"] == "Gold & SGB")
+    assert "units_mismatch" in {r["code"] for r in gold["quality"]["reasons"]}

@@ -55,6 +55,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/auth/sign-in-link": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Auth Sign In Link
+         * @description Sign in with the one-time code from a link that `chavanni auth create-session` printed.
+         */
+        post: operations["auth_sign_in_link_api_auth_sign_in_link_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/auth/register/options": {
         parameters: {
             query?: never;
@@ -450,6 +470,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/instruments/{instrument_id}/price": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Put Manual Instrument Price
+         * @description Save a hand-entered closing price for a holding in its own currency (#332).
+         */
+        put: operations["put_manual_instrument_price_api_instruments__instrument_id__price_put"];
+        post?: never;
+        /**
+         * Remove Manual Instrument Price
+         * @description Delete a hand-entered closing price for a holding on `as_of` (#332).
+         */
+        delete: operations["remove_manual_instrument_price_api_instruments__instrument_id__price_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/nps/summary": {
         parameters: {
             query?: never;
@@ -657,6 +701,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/instruments/listing/batch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Put Instruments Listing Batch
+         * @description Save 'Is this listed in India?' answers for multiple shares or ETFs at once (#327).
+         */
+        put: operations["put_instruments_listing_batch_api_instruments_listing_batch_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/instruments/{instrument_id}/listing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Put Instrument Listing
+         * @description Save or clear the 'Is this listed in India?' answer for one share or ETF (#327).
+         */
+        put: operations["put_instrument_listing_api_instruments__instrument_id__listing_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/instruments/company-share/batch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Put Company Share Answers
+         * @description Save whether foreign holdings are company shares, or ETFs or funds.
+         */
+        put: operations["put_company_share_answers_api_instruments_company_share_batch_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/reconcile": {
         parameters: {
             query?: never;
@@ -690,6 +794,66 @@ export interface paths {
         get: operations["get_possible_double_counts_api_reconcile_possible_double_counts_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tax/residency": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Put Tax Residency
+         * @description Save or clear whether a person was resident and ordinarily resident in one tax year.
+         */
+        put: operations["put_tax_residency_api_tax_residency_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tax/foreign-worksheets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Foreign Worksheets
+         * @description Schedule FA table A3 by calendar year, and foreign tax by country, for one person.
+         */
+        get: operations["get_foreign_worksheets_api_tax_foreign_worksheets_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tax/foreign-worksheets/prices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Fetch Missing Foreign Prices
+         * @description Ask Yahoo Finance again for the price history of the shares with missing days.
+         */
+        post: operations["fetch_missing_foreign_prices_api_tax_foreign_worksheets_prices_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -912,7 +1076,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Api Import Commit */
+        /**
+         * Api Import Commit
+         * @description Add a previewed file to the ledger. Sending the same request again repeats the answer.
+         */
         post: operations["api_import_commit_api_imports_commit_post"];
         delete?: never;
         options?: never;
@@ -929,6 +1096,26 @@ export interface paths {
         };
         /** List Imports */
         get: operations["list_imports_api_imports_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/imports/{import_file_id}/lost-edits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Api Edits Lost By Reverse
+         * @description The changes made by hand that reversing this import would lose. Nothing is changed.
+         */
+        get: operations["api_edits_lost_by_reverse_api_imports__import_file_id__lost_edits_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2065,6 +2252,58 @@ export interface paths {
         patch: operations["update_broker_recipe_api_api_settings_recipes__recipe_id__patch"];
         trace?: never;
     };
+    "/api/fx-rates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Fx Rates */
+        get: operations["get_fx_rates_api_fx_rates_get"];
+        /** Put Manual Fx Rate */
+        put: operations["put_manual_fx_rate_api_fx_rates_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/fx-rates/{base}/{as_of}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove Manual Fx Rate */
+        delete: operations["remove_manual_fx_rate_api_fx_rates__base___as_of__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Update Status */
+        get: operations["get_update_status_api_update_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/export/ledger.csv": {
         parameters: {
             query?: never;
@@ -2106,7 +2345,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Ext List Pans */
+        /**
+         * Ext List Pans
+         * @description The people this token can see. Use their `pan_id` in the other requests.
+         */
         get: operations["ext_list_pans_api_ext_pans_get"];
         put?: never;
         post?: never;
@@ -2123,7 +2365,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Ext Get Overview */
+        /**
+         * Ext Get Overview
+         * @description Net worth, invested amount, gain and returns.
+         */
         get: operations["ext_get_overview_api_ext_overview_get"];
         put?: never;
         post?: never;
@@ -2140,7 +2385,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Ext Get Data Health */
+        /**
+         * Ext Get Data Health
+         * @description What is missing or out of date in the data, and what to do about it.
+         */
         get: operations["ext_get_data_health_api_ext_data_health_get"];
         put?: never;
         post?: never;
@@ -2157,7 +2405,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Ext Get Holdings */
+        /**
+         * Ext Get Holdings
+         * @description Holdings with units, cost, value and returns, largest first.
+         *
+         *     The answer has `rows`, `total_count` and `truncated`. Take totals from `/api/ext/overview`.
+         */
         get: operations["ext_get_holdings_api_ext_holdings_get"];
         put?: never;
         post?: never;
@@ -2174,7 +2427,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Ext Get Unmatched Sales */
+        /**
+         * Ext Get Unmatched Sales
+         * @description Sales without a matching purchase, so without a known gain.
+         */
         get: operations["ext_get_unmatched_sales_api_ext_unmatched_sales_get"];
         put?: never;
         post?: never;
@@ -2191,7 +2447,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Ext Get Lots */
+        /**
+         * Ext Get Lots
+         * @description Open lots, oldest first: `rows`, `total_count` and `truncated`.
+         *
+         *     Use `instrument_id` for the lots of one holding, and `offset` for the next page.
+         */
         get: operations["ext_get_lots_api_ext_lots_get"];
         put?: never;
         post?: never;
@@ -2208,7 +2469,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Ext List Events */
+        /**
+         * Ext List Events
+         * @description Ledger events, newest first: `rows`, `total_count` and `truncated`. `offset` gives the next page.
+         */
         get: operations["ext_list_events_api_ext_events_get"];
         put?: never;
         post?: never;
@@ -2225,7 +2489,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Ext Get Reconcile */
+        /**
+         * Ext Get Reconcile
+         * @description Units in the ledger next to the units on the latest statement.
+         */
         get: operations["ext_get_reconcile_api_ext_reconcile_get"];
         put?: never;
         post?: never;
@@ -2242,7 +2509,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Ext Get Jobs */
+        /**
+         * Ext Get Jobs
+         * @description The latest runs of the background jobs.
+         */
         get: operations["ext_get_jobs_api_ext_jobs_get"];
         put?: never;
         post?: never;
@@ -2259,7 +2529,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Ext Get Realized Gains */
+        /**
+         * Ext Get Realized Gains
+         * @description Realized gains and estimated tax for one financial year.
+         */
         get: operations["ext_get_realized_gains_api_ext_realized_gains_get"];
         put?: never;
         post?: never;
@@ -2276,7 +2549,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Ext Get Tax Harvesting */
+        /**
+         * Ext Get Tax Harvesting
+         * @description Lots that could be sold to use the tax-free limit or a loss.
+         */
         get: operations["ext_get_tax_harvesting_api_ext_tax_harvesting_get"];
         put?: never;
         post?: never;
@@ -2293,7 +2569,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Ext Get Look Through */
+        /**
+         * Ext Get Look Through
+         * @description The companies that the funds hold, and how much the funds overlap.
+         */
         get: operations["ext_get_look_through_api_ext_look_through_get"];
         put?: never;
         post?: never;
@@ -2310,8 +2589,31 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Ext Get Income */
+        /**
+         * Ext Get Income
+         * @description Dividends and interest for one financial year.
+         */
         get: operations["ext_get_income_api_ext_income_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ext/foreign-tax-worksheets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Ext Get Foreign Tax Worksheets
+         * @description Schedule FA by calendar year and foreign tax by country, for one person.
+         */
+        get: operations["ext_get_foreign_tax_worksheets_api_ext_foreign_tax_worksheets_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2327,7 +2629,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Ext Get Corporate Action Feed */
+        /**
+         * Ext Get Corporate Action Feed
+         * @description Splits, bonuses and other corporate actions that the exchanges published.
+         */
         get: operations["ext_get_corporate_action_feed_api_ext_corporate_action_feed_get"];
         put?: never;
         post?: never;
@@ -2344,7 +2649,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Ext Get Statement Schema */
+        /**
+         * Ext Get Statement Schema
+         * @description The JSON Schema of `statement-v1`, with examples.
+         */
         get: operations["ext_get_statement_schema_api_ext_statement_schema_get"];
         put?: never;
         post?: never;
@@ -2363,7 +2671,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Ext Submit Statement */
+        /**
+         * Ext Submit Statement
+         * @description Put a `statement-v1` statement in the Inbox. Nothing is imported until the owner approves it.
+         */
         post: operations["ext_submit_statement_api_ext_submit_statement_post"];
         delete?: never;
         options?: never;
@@ -2380,7 +2691,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Ext Submit File */
+        /**
+         * Ext Submit File
+         * @description Put a statement file in the Inbox. PDF passwords are never accepted here.
+         */
         post: operations["ext_submit_file_api_ext_submit_file_post"];
         delete?: never;
         options?: never;
@@ -2397,7 +2711,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Ext Propose Corporate Action */
+        /**
+         * Ext Propose Corporate Action
+         * @description Propose corporate actions. They wait in the Inbox for the owner.
+         */
         post: operations["ext_propose_corporate_action_api_ext_propose_corporate_action_post"];
         delete?: never;
         options?: never;
@@ -2414,7 +2731,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Ext Propose Transaction Changes */
+        /**
+         * Ext Propose Transaction Changes
+         * @description Propose edits or deletions of transactions. They wait in the Inbox for the owner.
+         */
         post: operations["ext_propose_transaction_changes_api_ext_propose_transaction_changes_post"];
         delete?: never;
         options?: never;
@@ -2431,7 +2751,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Ext Post App Run */
+        /**
+         * Ext Post App Run
+         * @description Record what the app did in one run, for the owner to see in Settings.
+         */
         post: operations["ext_post_app_run_api_ext_app_runs_post"];
         delete?: never;
         options?: never;
@@ -2467,6 +2790,26 @@ export interface paths {
         put?: never;
         /** Toggle Plugins Global */
         post: operations["toggle_plugins_global_api_extensions_plugins_global_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/extensions/plugins/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Refresh Outdated Plugins
+         * @description Run the plugins whose cards and alerts are older than the ledger.
+         */
+        post: operations["refresh_outdated_plugins_api_extensions_plugins_refresh_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2734,6 +3077,8 @@ export interface components {
             id: number;
             /** Source */
             source: string;
+            /** Source Label */
+            source_label: string;
             /** Dedup Key */
             dedup_key: string;
             /** Rule Id */
@@ -2829,6 +3174,8 @@ export interface components {
             enqueued_deliveries: number;
             /** Active Alert Count */
             active_alert_count: number;
+            /** Other Alert Count */
+            other_alert_count: number;
             /** Alerts Version */
             alerts_version: string;
         };
@@ -2849,6 +3196,8 @@ export interface components {
             };
             /** Active Alert Count */
             active_alert_count: number;
+            /** Other Alert Count */
+            other_alert_count: number;
             /** Alerts Version */
             alerts_version: string;
             /** Webhook Enabled */
@@ -2915,6 +3264,12 @@ export interface components {
              * @default 0
              */
             unpriced_count: number;
+            /**
+             * Rate Missing Count
+             * @description Those of unpriced_count left without a value because an exchange rate is missing.
+             * @default 0
+             */
+            rate_missing_count: number;
             quality: components["schemas"]["QualityDto"];
         };
         /**
@@ -2940,6 +3295,63 @@ export interface components {
              * @description bundled | user
              */
             source: string;
+        };
+        /**
+         * AssetFigureDto
+         * @description One Schedule FA figure. `amount` is null unless `state` is known; it is never a guess.
+         */
+        AssetFigureDto: {
+            /**
+             * State
+             * @description not_due: it needs 31 December's price or rate, and the year isn't over.
+             * @enum {string}
+             */
+            state: "known" | "missing" | "not_due";
+            /**
+             * Amount
+             * @description Rupees.
+             */
+            amount: string | null;
+            /**
+             * Native
+             * @description The same in the foreign currency, when known.
+             */
+            native: string | null;
+            /**
+             * On
+             * @description The day the value and its exchange rate are for.
+             */
+            on: string | null;
+            /**
+             * Price Date
+             * @description The day of the closing price used.
+             */
+            price_date: string | null;
+            /** Rate */
+            rate: string | null;
+            /**
+             * Rate Date
+             * @description The day SBI published the rate used.
+             */
+            rate_date: string | null;
+        };
+        /**
+         * AssetPaymentDto
+         * @description One dividend's or sale's part for a lot, at that day's own rate, to compare.
+         */
+        AssetPaymentDto: {
+            /** Event Id */
+            event_id: number;
+            /** Date */
+            date: string;
+            /** Native */
+            native: string;
+            /** Own Day Amount */
+            own_day_amount: string | null;
+            /** Own Day Rate */
+            own_day_rate: string | null;
+            /** Own Day Rate Date */
+            own_day_rate_date: string | null;
         };
         /** AuthStatusResponse */
         AuthStatusResponse: {
@@ -3033,6 +3445,8 @@ export interface components {
             pan_confirmations?: string | null;
             /** Account Overrides */
             account_overrides?: string | null;
+            /** Instrument Answers */
+            instrument_answers?: string | null;
             /** Mapping */
             mapping?: string | null;
             /** Recipe Id */
@@ -3069,6 +3483,8 @@ export interface components {
              * @default true
              */
             use_saved_choices: boolean;
+            /** File */
+            file?: string | null;
         };
         /** Body_restore_uploaded_full_backup_api_api_backup_restore_upload_post */
         Body_restore_uploaded_full_backup_api_api_backup_restore_upload_post: {
@@ -3613,11 +4029,39 @@ export interface components {
                 [key: string]: number;
             };
             /**
+             * Instrument Answers
+             * @description Per instrument_key answer: 'use_existing:<id>' or 'different_share'.
+             */
+            instrument_answers?: {
+                [key: string]: string;
+            };
+            /**
+             * Confirm Foreign Isin Rupees
+             * @description True confirms that amounts for non-Indian ISIN holdings should be read as rupees.
+             * @default false
+             */
+            confirm_foreign_isin_rupees: boolean;
+            /**
              * Confirm Lost Edits
              * @description True confirms that hand edits/deletions listed by a re-read preview may be lost.
              * @default false
              */
             confirm_lost_edits: boolean;
+        };
+        /** CompanyShareAnswer */
+        CompanyShareAnswer: {
+            /** Instrument Id */
+            instrument_id: number;
+            /**
+             * Company Share
+             * @description True for a company share, False for an ETF or fund, null to clear the answer.
+             */
+            company_share: boolean | null;
+        };
+        /** CompanyShareRequest */
+        CompanyShareRequest: {
+            /** Answers */
+            answers: components["schemas"]["CompanyShareAnswer"][];
         };
         /** ConnectedAppRunDto */
         ConnectedAppRunDto: {
@@ -3873,8 +4317,11 @@ export interface components {
             exchange: string;
             /** Trade Date */
             trade_date: string;
-            /** Ex Date */
-            ex_date: string;
+            /**
+             * Ex Date
+             * @description Empty when the exchange gave only a record date.
+             */
+            ex_date?: string | null;
             /** Record Date */
             record_date?: string | null;
             /** Symbol */
@@ -4408,6 +4855,11 @@ export interface components {
             sources?: components["schemas"]["DataHealthSourceDto"][];
             /** Feeds */
             feeds?: components["schemas"]["DataHealthFeedDto"][];
+            /**
+             * Freshness Chips
+             * @description Age of each kind of statement and price feed for the whole family, as on Summary.
+             */
+            freshness_chips?: components["schemas"]["FreshnessChipDto"][];
             backup: components["schemas"]["DataHealthBackupDto"];
         };
         /** DataHealthSourceDto */
@@ -4450,6 +4902,12 @@ export interface components {
              */
             unpriced_count: number;
             /**
+             * Rate Missing Count
+             * @description Those of unpriced_count left without a value because an exchange rate is missing.
+             * @default 0
+             */
+            rate_missing_count: number;
+            /**
              * Priced Value
              * @description Market value of all priced holdings, or null when none have a price.
              */
@@ -4481,6 +4939,11 @@ export interface components {
              */
             data_mode: string;
             /**
+             * Page Build
+             * @description Name of the web app's current page files; an open tab with another one is old.
+             */
+            page_build?: string | null;
+            /**
              * Sample Database Path
              * @description Where the disposable sample database lives, when active.
              */
@@ -4503,6 +4966,12 @@ export interface components {
              * @default 0
              */
             active_alert_count: number;
+            /**
+             * Other Alert Count
+             * @description Active alerts that aren't about an item waiting in To review.
+             * @default 0
+             */
+            other_alert_count: number;
             /**
              * Alerts Version
              * @description Content version of Inbox alerts, deliveries, and webhook config.
@@ -4529,6 +4998,11 @@ export interface components {
              * @default false
              */
             confirm_shortfall: boolean;
+        };
+        /** DeleteManualFxRateResponse */
+        DeleteManualFxRateResponse: {
+            /** Deleted */
+            deleted: boolean;
         };
         /** DeletedFilesResponse */
         DeletedFilesResponse: {
@@ -4645,6 +5119,11 @@ export interface components {
             log_source_label: string;
             /** Lines */
             lines: string[];
+            /**
+             * Scheduler Lines
+             * @default []
+             */
+            scheduler_lines: string[];
             /** Total Available */
             total_available: number;
             /** Truncated */
@@ -4671,6 +5150,8 @@ export interface components {
             instrument_key: string;
             /** Instrument Name */
             instrument_name: string;
+            /** Instrument Kind */
+            instrument_kind: string;
             /** Fd Reference Masked */
             fd_reference_masked?: string | null;
             /** Isin */
@@ -4687,6 +5168,50 @@ export interface components {
             amount: string;
             /** Fees */
             fees: string;
+            /**
+             * Currency
+             * @default INR
+             */
+            currency: string;
+            /** Fx Rate */
+            fx_rate?: string | null;
+            /** Fx Date */
+            fx_date?: string | null;
+            /** Fx Source */
+            fx_source?: string | null;
+            /** Inr Amount */
+            inr_amount?: string | null;
+            /** Fx Missing Date */
+            fx_missing_date?: string | null;
+            /**
+             * Fx Not Fetched
+             * @default false
+             */
+            fx_not_fetched: boolean;
+            /** Foreign Tax Withheld */
+            foreign_tax_withheld?: string | null;
+            /** Dividend Tax Date */
+            dividend_tax_date?: string | null;
+            /** Dividend Tax Country */
+            dividend_tax_country?: string | null;
+            /** Rsu Vest Key */
+            rsu_vest_key?: string | null;
+            /** Linked Vest Key */
+            linked_vest_key?: string | null;
+            /** Vested Shares */
+            vested_shares?: string | null;
+            /** Withheld Shares */
+            withheld_shares?: string | null;
+            /** Salary Tax Withheld */
+            salary_tax_withheld?: string | null;
+            /** Employer Tax Inr Per Share */
+            employer_tax_inr_per_share?: string | null;
+            /** Grant Number */
+            grant_number?: string | null;
+            /** Vest Date */
+            vest_date?: string | null;
+            /** Vest Period */
+            vest_period?: string | null;
             /**
              * Settled Quantity
              * @description Units of a depository row that existing broker trades settle (they add no units).
@@ -4731,11 +5256,11 @@ export interface components {
             /** End Date */
             end_date: string;
             /** Taxable Dividend */
-            taxable_dividend: string;
+            taxable_dividend: string | null;
             /** Exempt Dividend */
-            exempt_dividend: string;
+            exempt_dividend: string | null;
             /** Total Dividend */
-            total_dividend: string;
+            total_dividend: string | null;
         };
         /**
          * EventUpdateRequest
@@ -4818,6 +5343,61 @@ export interface components {
              */
             fees?: string | null;
             /**
+             * Foreign Tax Withheld
+             * @description Foreign tax withheld on a DIVIDEND in the row's currency; empty string clears it.
+             */
+            foreign_tax_withheld?: string | null;
+            /**
+             * Dividend Tax Date
+             * @description Date foreign tax was withheld on a DIVIDEND (YYYY-MM-DD); empty string clears it.
+             */
+            dividend_tax_date?: string | null;
+            /**
+             * Dividend Tax Country
+             * @description Country that withheld tax on a DIVIDEND (e.g. 'US'); empty string clears it.
+             */
+            dividend_tax_country?: string | null;
+            /**
+             * Vested Shares
+             * @description Gross shares vested on an RSU_VEST; empty string clears it.
+             */
+            vested_shares?: string | null;
+            /**
+             * Withheld Shares
+             * @description Shares withheld for tax on an RSU_VEST; empty string clears it.
+             */
+            withheld_shares?: string | null;
+            /**
+             * Salary Tax Withheld
+             * @description Salary tax withheld on an RSU_VEST in the row's currency; empty string clears it.
+             */
+            salary_tax_withheld?: string | null;
+            /**
+             * Employer Tax Inr Per Share
+             * @description Full market value per share, in rupees, that the employer used for salary tax on an RSU_VEST or a foreign BUY; empty string clears it.
+             */
+            employer_tax_inr_per_share?: string | null;
+            /**
+             * Rsu Vest Key
+             * @description Stable source key on an RSU_VEST; empty string clears it when unlinked.
+             */
+            rsu_vest_key?: string | null;
+            /**
+             * Linked Vest Key
+             * @description Stable rsu_vest_key linking a SELL to its RSU vest lot; empty string unlinks it.
+             */
+            linked_vest_key?: string | null;
+            /**
+             * Grant Number
+             * @description Employer grant identifier on an RSU_VEST or SELL; empty string clears it.
+             */
+            grant_number?: string | null;
+            /**
+             * Vest Date
+             * @description Vest date (YYYY-MM-DD) on an RSU_VEST or SELL; empty string clears it.
+             */
+            vest_date?: string | null;
+            /**
              * Employee Amount
              * @description Employee share of an EPF CONTRIBUTION. Left out: unchanged; empty string clears it. Together with employer_amount it must add up to the event's total amount.
              */
@@ -4854,6 +5434,35 @@ export interface components {
              */
             confirm_shortfall: boolean;
         };
+        /**
+         * ExchangeRateUsedDto
+         * @description Rupees per unit of the foreign currency, or a null rate when none is known.
+         */
+        ExchangeRateUsedDto: {
+            /** Rate */
+            rate: string | null;
+            /**
+             * Published On
+             * @description Date the rate was published.
+             */
+            published_on: string | null;
+            /**
+             * Needed For
+             * @description Month-end the rate stands for.
+             */
+            needed_for: string;
+        };
+        /** ExpenseRatioSourceDto */
+        ExpenseRatioSourceDto: {
+            /** Name */
+            name: string;
+            /** Url */
+            url: string;
+            /** Oldest Date */
+            oldest_date: string;
+            /** Newest Date */
+            newest_date: string;
+        };
         /** ExtAppRunRequest */
         ExtAppRunRequest: {
             /**
@@ -4887,6 +5496,17 @@ export interface components {
             recorded: boolean;
             run: components["schemas"]["ConnectedAppRunDto"];
         };
+        /**
+         * ExtError
+         * @description Every refusal of `/api/ext/*` has this shape.
+         */
+        ExtError: {
+            /**
+             * Detail
+             * @description What was wrong, in words.
+             */
+            detail: string;
+        };
         /** ExtProposeCorporateActionRequest */
         ExtProposeCorporateActionRequest: {
             /** Operations */
@@ -4903,9 +5523,15 @@ export interface components {
             choices?: {
                 [key: string]: unknown;
             }[] | null;
-            /** Retry Key */
+            /**
+             * Retry Key
+             * @description Send the same key when you repeat a request, so that it isn't queued twice.
+             */
             retry_key?: string | null;
-            /** Title */
+            /**
+             * Title
+             * @description Shown to the owner in the Inbox.
+             */
             title?: string | null;
         };
         /** ExtProposeTransactionChangesRequest */
@@ -4920,9 +5546,15 @@ export interface components {
             } | {
                 [key: string]: unknown;
             }[] | null;
-            /** Retry Key */
+            /**
+             * Retry Key
+             * @description Send the same key when you repeat a request, so that it isn't queued twice.
+             */
             retry_key?: string | null;
-            /** Title */
+            /**
+             * Title
+             * @description Shown to the owner in the Inbox.
+             */
             title?: string | null;
         };
         /** ExtSubmissionReceiptDto */
@@ -4946,9 +5578,15 @@ export interface components {
             statement: {
                 [key: string]: unknown;
             };
-            /** Retry Key */
+            /**
+             * Retry Key
+             * @description Send the same key when you repeat a request, so that it isn't queued twice.
+             */
             retry_key?: string | null;
-            /** Title */
+            /**
+             * Title
+             * @description Shown to the owner in the Inbox.
+             */
             title?: string | null;
         };
         /** FixedDepositChangeResponse */
@@ -5028,6 +5666,233 @@ export interface components {
             source_label: string | null;
             /** Entered By User */
             entered_by_user: boolean;
+        };
+        /** ForeignAssetRowDto */
+        ForeignAssetRowDto: {
+            /** Row Id */
+            row_id: string;
+            /** Instrument Id */
+            instrument_id: number;
+            /** Instrument Name */
+            instrument_name: string;
+            /** Ticker */
+            ticker: string | null;
+            /** Isin */
+            isin: string | null;
+            /**
+             * Isin Country
+             * @description First two letters of the ISIN. Not always the company's country.
+             */
+            isin_country: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "company_share" | "fund" | "unknown";
+            /** Currency */
+            currency: string;
+            /** Acquired */
+            acquired: string | null;
+            /** Acquired As */
+            acquired_as: string;
+            /**
+             * Units First
+             * @description Units on 1 January, or on the first day held in the year.
+             */
+            units_first: string;
+            /**
+             * Units End
+             * @description Units on 31 December, or today if that is sooner.
+             */
+            units_end: string | null;
+            first: components["schemas"]["AssetFigureDto"];
+            highest: components["schemas"]["AssetFigureDto"];
+            closing: components["schemas"]["AssetFigureDto"];
+            dividends: components["schemas"]["AssetFigureDto"];
+            proceeds: components["schemas"]["AssetFigureDto"];
+            /** Dividend Payments */
+            dividend_payments: components["schemas"]["AssetPaymentDto"][];
+            /** Sale Payments */
+            sale_payments: components["schemas"]["AssetPaymentDto"][];
+            /** Notes */
+            notes: string[];
+        };
+        /**
+         * ForeignAssetsDto
+         * @description Schedule FA table A3 by calendar year. No rows unless residency is yes.
+         */
+        ForeignAssetsDto: {
+            /** Start */
+            start: string;
+            /** End */
+            end: string;
+            /**
+             * Residency
+             * @enum {string}
+             */
+            residency: "yes" | "no" | "unknown";
+            /** Year Over */
+            year_over: boolean;
+            /**
+             * Year Confirmed
+             * @description False when no return form read names this calendar year for this tax year.
+             */
+            year_confirmed: boolean;
+            /** Rows */
+            rows: components["schemas"]["ForeignAssetRowDto"][];
+            /** Untied */
+            untied: components["schemas"]["UntiedAmountDto"][];
+            /** @description Null unless residency is yes. */
+            closing_total: components["schemas"]["AssetFigureDto"] | null;
+            /** @description Null unless residency is yes. */
+            dividends_total: components["schemas"]["AssetFigureDto"] | null;
+            /** @description Null unless residency is yes. */
+            proceeds_total: components["schemas"]["AssetFigureDto"] | null;
+            /** Missing */
+            missing: components["schemas"]["MissingAssetFactDto"][];
+            /** Can Fetch Prices */
+            can_fetch_prices: boolean;
+            /** Disclaimer */
+            disclaimer: string;
+            /** Notes */
+            notes: string[];
+        };
+        /** ForeignDividendDto */
+        ForeignDividendDto: {
+            gross_rate: components["schemas"]["ExchangeRateUsedDto"] | null;
+            /**
+             * Foreign Tax
+             * @description Foreign tax in rupees. Not a tax credit.
+             */
+            foreign_tax: string | null;
+            foreign_tax_rate: components["schemas"]["ExchangeRateUsedDto"] | null;
+        };
+        /**
+         * ForeignGainDto
+         * @description A foreign share's sale in its own currency, and its gain by the other common method.
+         */
+        ForeignGainDto: {
+            /** Currency */
+            currency: string;
+            /**
+             * Cost Basis
+             * @description market_rate | employer_value | month_end_fallback (needs the employer's value)
+             */
+            cost_basis: string;
+            /**
+             * Native Cost
+             * @description Null when the cost is a rupee figure.
+             */
+            native_cost: string | null;
+            /**
+             * Native Purchase Fees
+             * @description Purchase fees, part of native_cost if set.
+             */
+            native_purchase_fees: string | null;
+            /** Native Sale */
+            native_sale: string;
+            /** Native Sale Fees */
+            native_sale_fees: string;
+            purchase_rate: components["schemas"]["ExchangeRateUsedDto"] | null;
+            sale_rate: components["schemas"]["ExchangeRateUsedDto"];
+            /**
+             * Other Gain
+             * @description Foreign-currency gain at the sale's rate, in rupees. Never in any total.
+             */
+            other_gain: string | null;
+            /** Other Term */
+            other_term: string | null;
+            /**
+             * Other Note
+             * @description Why other_gain is null.
+             */
+            other_note: string | null;
+            /** Needs Employer Value */
+            needs_employer_value: boolean;
+            /** Warning */
+            warning?: string | null;
+            /** @description The vest or ESPP purchase, to enter the employer's value with PATCH /api/events/{id}. */
+            lot_event?: components["schemas"]["RecentEventDto"] | null;
+        };
+        /**
+         * ForeignTaxDto
+         * @description Sent for one person with foreign shares or income in the year.
+         */
+        ForeignTaxDto: {
+            /**
+             * Residency
+             * @description Resident and ordinarily resident in this year: yes | no | unknown
+             */
+            residency: string;
+            /** Disclaimer */
+            disclaimer: string;
+        };
+        /** ForeignTaxRowDto */
+        ForeignTaxRowDto: {
+            /**
+             * Country
+             * @description Null when no country was recorded.
+             */
+            country: string | null;
+            /** Income Type */
+            income_type: string;
+            /** Currency */
+            currency: string;
+            /**
+             * Tax Status
+             * @enum {string}
+             */
+            tax_status: "taxed" | "none" | "not_recorded";
+            /** Dividends */
+            dividends: number;
+            /**
+             * Native Income
+             * @description Null while another payment of the same share needs correcting.
+             */
+            native_income: string | null;
+            /** Income */
+            income: string | null;
+            /** Native Tax */
+            native_tax: string | null;
+            /** Tax */
+            tax: string | null;
+        };
+        /**
+         * ForeignTaxWorksheetDto
+         * @description Foreign dividends and their foreign tax by country, for one tax year.
+         */
+        ForeignTaxWorksheetDto: {
+            /** Form */
+            form: string;
+            /** Rows */
+            rows: components["schemas"]["ForeignTaxRowDto"][];
+            /** Tax Total */
+            tax_total: string | null;
+            /**
+             * Accountant
+             * @description Form 44 needs an accountant from ₹1 lakh of foreign tax. Null for Form 67.
+             */
+            accountant: ("needed" | "not_reached" | "unknown") | null;
+            /**
+             * Accountant Note
+             * @description What `accountant` means, in words.
+             */
+            accountant_note: string | null;
+            /** Left Out */
+            left_out: string[];
+            /** Disclaimer */
+            disclaimer: string;
+            /** Notes */
+            notes: string[];
+        };
+        /** ForeignWorksheetsResponse */
+        ForeignWorksheetsResponse: {
+            /** Fy */
+            fy: string;
+            /** @description Null when the person had nothing foreign in the calendar year. */
+            assets: components["schemas"]["ForeignAssetsDto"] | null;
+            /** @description Null with no foreign holding or income in the tax year, or residency not yes. */
+            tax: components["schemas"]["ForeignTaxWorksheetDto"] | null;
         };
         /** FreshnessChipDto */
         FreshnessChipDto: {
@@ -5112,6 +5977,72 @@ export interface components {
             /** Stocks Count */
             stocks_count: number;
         };
+        /** FxRateEntryDto */
+        FxRateEntryDto: {
+            /** Base */
+            base: string;
+            /** Quote */
+            quote: string;
+            /** As Of */
+            as_of: string;
+            /** Source */
+            source: string;
+            /** Source Label */
+            source_label: string;
+            /** Rate */
+            rate: string;
+            /** Source Ref */
+            source_ref?: string | null;
+        };
+        /** FxRateLookupDto */
+        FxRateLookupDto: {
+            /** Base */
+            base: string;
+            /** Quote */
+            quote: string;
+            /** Requested Date */
+            requested_date: string;
+            /** Found */
+            found: boolean;
+            /** As Of */
+            as_of?: string | null;
+            /** Rate */
+            rate?: string | null;
+            /** Source */
+            source?: string | null;
+            /** Source Label */
+            source_label?: string | null;
+            /** Source Ref */
+            source_ref?: string | null;
+            /** Carried Back Days */
+            carried_back_days?: number | null;
+        };
+        /** FxRatesOverviewResponse */
+        FxRatesOverviewResponse: {
+            /** Base */
+            base: string;
+            /** Quote */
+            quote: string;
+            /** Feed Enabled */
+            feed_enabled: boolean;
+            /** Has Foreign Trades */
+            has_foreign_trades: boolean;
+            /** Bundled First Date */
+            bundled_first_date?: string | null;
+            /** Bundled Last Date */
+            bundled_last_date?: string | null;
+            /** Bundled Days */
+            bundled_days: number;
+            /** Saved Sbi Days */
+            saved_sbi_days: number;
+            /** Saved Sbi Last Date */
+            saved_sbi_last_date?: string | null;
+            lookup?: components["schemas"]["FxRateLookupDto"] | null;
+            /** Manual Rates */
+            manual_rates?: components["schemas"]["FxRateEntryDto"][];
+            /** Recent Rates */
+            recent_rates?: components["schemas"]["FxRateEntryDto"][];
+        };
         /** GainSectionTotalDto */
         GainSectionTotalDto: {
             /** Section */
@@ -5142,6 +6073,14 @@ export interface components {
             fy: string;
             /** Pan */
             pan: string;
+            foreign_tax?: components["schemas"]["ForeignTaxDto"] | null;
+            other_method?: components["schemas"]["OtherMethodDto"] | null;
+            /**
+             * Slab Includes Foreign
+             * @description True when stcg_slab_gain counts short-term gains on foreign shares.
+             * @default false
+             */
+            slab_includes_foreign: boolean;
             /** Rows */
             rows: components["schemas"]["RealizedGainRowDto"][];
             /**
@@ -5254,6 +6193,12 @@ export interface components {
              */
             tax_pack_missing_count: number;
             /**
+             * Foreign Worksheets
+             * @description True when there is something for the foreign assets and foreign tax worksheets.
+             * @default false
+             */
+            foreign_worksheets: boolean;
+            /**
              * Unknown Figures
              * @description Figures the Tax page shows as — and the tax pack writes as unknown.
              */
@@ -5322,6 +6267,33 @@ export interface components {
         HTTPValidationError: {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
+        };
+        /** HarvestExitLoadDto */
+        HarvestExitLoadDto: {
+            /**
+             * Status
+             * @description published, or why no terms are shown: not_downloaded, not_published, withheld, unclear, states_nothing, undated, later or old.
+             */
+            status: string;
+            /**
+             * Note
+             * @description What the terms are and their limits, or why there are none.
+             */
+            note: string;
+            /**
+             * Text
+             * @description The published terms word for word, as plain text with line breaks. Quoted from an outside file; nothing is worked out or deducted from it.
+             */
+            text: string | null;
+            /**
+             * Document Date
+             * @description Date of the scheme document.
+             */
+            document_date: string | null;
+            /** Source */
+            source: string;
+            /** Source Url */
+            source_url: string;
         };
         /** HarvestLeftOutDto */
         HarvestLeftOutDto: {
@@ -5436,6 +6408,8 @@ export interface components {
             bonus_stripping_note?: string | null;
             /** Warnings */
             warnings: components["schemas"]["HarvestWarningDto"][];
+            /** @description Published exit-load terms of a mutual fund; null for other holdings. */
+            exit_load?: components["schemas"]["HarvestExitLoadDto"] | null;
             /**
              * Rule Notes
              * @description Not-verified notes from the sale's rows other than bonus stripping (for example split shares).
@@ -5457,7 +6431,7 @@ export interface components {
         HarvestWarningDto: {
             /**
              * Code
-             * @description Warning code: exit_load_unknown, short_term_part or uses_tax_free_room.
+             * @description Warning code: exit_load_unknown, short_term_part, split_not_recorded or uses_tax_free_room.
              */
             code: string;
             /** Message */
@@ -5479,6 +6453,8 @@ export interface components {
             account: string;
             /** Name */
             name: string;
+            /** Instrument Kind */
+            instrument_kind: string;
             /** Units Before */
             units_before: string;
             /** Units After */
@@ -5538,6 +6514,22 @@ export interface components {
              */
             fmv_2018_split?: string | null;
             /**
+             * Listing Status
+             * @description listed_in_india | not_listed_in_india | listing_unknown | not_applicable
+             * @default not_applicable
+             */
+            listing_status: string;
+            /**
+             * Indian Listed
+             * @description User's saved answer to 'Is this listed in India?' (null if unanswered).
+             */
+            indian_listed?: boolean | null;
+            /**
+             * Foreign Company Share
+             * @description For a foreign share: company_share | fund | unknown. Only company shares are worked out for tax.
+             */
+            foreign_company_share?: string | null;
+            /**
              * Reconcile Corporate Action Hint
              * @description Read-only clean-ratio hint when a statement unit mismatch matches a split, bonus, or consolidation ratio.
              */
@@ -5559,6 +6551,12 @@ export interface components {
             kind: string;
             /** Bucket */
             bucket: string;
+            /**
+             * Currency
+             * @description Native currency of the instrument (for example 'INR' or 'USD').
+             * @default INR
+             */
+            currency: string;
             /** Fd Reference Masked */
             fd_reference_masked?: string | null;
             /** Amc */
@@ -5588,16 +6586,36 @@ export interface components {
             latest_price: string | null;
             /** Price Date */
             price_date: string | null;
+            /**
+             * Fx Rate
+             * @description Exchange rate (INR per 1 unit of native currency) used to convert this foreign holding's value to rupees.
+             */
+            fx_rate?: string | null;
+            /**
+             * Fx Rate Date
+             * @description Date of the exchange rate used to convert a foreign holding's value to rupees.
+             */
+            fx_rate_date?: string | null;
             /** Price Source */
             price_source: string | null;
             /**
+             * Takes Manual Price
+             * @description True when a closing price can be typed in for this kind of holding.
+             */
+            takes_manual_price: boolean;
+            /**
+             * Fx Missing Date
+             * @description Date with no exchange rate, when that leaves a foreign holding without a value.
+             */
+            fx_missing_date?: string | null;
+            /**
              * Market Value
-             * @description Market value when a price is available; None for a holding with no price.
+             * @description Market value in INR when a price is available; None for a holding with no price.
              */
             market_value: string | null;
             /**
              * Day Change
-             * @description Day change from the feed previous close, or for funds from the previous stored NAV on a different date at most 5 calendar days earlier; None when unavailable.
+             * @description Day change in INR from the feed previous close (for foreign holdings, each session's close is converted at that session's own FX rate), or for funds from the previous stored NAV on a different date at most 5 calendar days earlier; None when unavailable.
              */
             day_change: string | null;
             /** Day Change Pct */
@@ -5606,6 +6624,56 @@ export interface components {
             unrealized_gain: string | null;
             /** Unrealized Gain Pct */
             unrealized_gain_pct: string | null;
+            /**
+             * Native Avg Cost
+             * @description Average cost per unit in the instrument's native currency (foreign holdings only).
+             */
+            native_avg_cost?: string | null;
+            /**
+             * Native Cost Basis
+             * @description Total cost basis in the instrument's native currency (foreign holdings only).
+             */
+            native_cost_basis?: string | null;
+            /**
+             * Native Latest Price
+             * @description Latest closing price in the instrument's native currency (foreign holdings only).
+             */
+            native_latest_price?: string | null;
+            /**
+             * Native Market Value
+             * @description Market value in the instrument's native currency (foreign holdings only).
+             */
+            native_market_value?: string | null;
+            /**
+             * Native Day Change
+             * @description Day change in the instrument's native currency (foreign holdings only).
+             */
+            native_day_change?: string | null;
+            /**
+             * Native Day Change Pct
+             * @description Day change percentage in the instrument's native currency (foreign holdings only).
+             */
+            native_day_change_pct?: string | null;
+            /**
+             * Native Unrealized Gain
+             * @description Unrealized gain in the instrument's native currency (foreign holdings only).
+             */
+            native_unrealized_gain?: string | null;
+            /**
+             * Native Unrealized Gain Pct
+             * @description Unrealized gain percentage in the instrument's native currency (foreign holdings only).
+             */
+            native_unrealized_gain_pct?: string | null;
+            /**
+             * Share Gain Inr
+             * @description Part of INR unrealized gain from the share's own price movement at the current FX rate.
+             */
+            share_gain_inr?: string | null;
+            /**
+             * Fx Gain Inr
+             * @description Part of INR unrealized gain from currency movement (`unrealized_gain - share_gain_inr`).
+             */
+            fx_gain_inr?: string | null;
             /** Xirr Pct */
             xirr_pct: string | null;
             /** Xirr Annualised */
@@ -5715,6 +6783,11 @@ export interface components {
             invested_quality: components["schemas"]["QualityDto"];
             market_value_quality: components["schemas"]["QualityDto"];
             gain_quality: components["schemas"]["QualityDto"];
+            /**
+             * Ledger Event Count
+             * @description All ledger events in this scope; `/api/events` gives the newest `limit`.
+             */
+            ledger_event_count: number;
         };
         /** IgnoredInstrumentDto */
         IgnoredInstrumentDto: {
@@ -5788,6 +6861,11 @@ export interface components {
             auto_applied: boolean;
             /** Producer Label */
             producer_label?: string | null;
+            /**
+             * Rows Not Added
+             * @default []
+             */
+            rows_not_added: string[];
         };
         /** ImportPreviewErrorResponse */
         ImportPreviewErrorResponse: {
@@ -5855,6 +6933,22 @@ export interface components {
              * @description Stored depository rows that this file's broker trades settle when it is committed.
              */
             settled_depository?: components["schemas"]["SettledDepositoryRowDto"][];
+            /**
+             * Instrument Questions
+             * @description ISIN-less ticker matches against Indian shares (or reverse matches) needing confirmation.
+             */
+            instrument_questions?: components["schemas"]["InstrumentMatchQuestionDto"][];
+            /**
+             * Foreign Isin Rupee Confirmation Needed
+             * @description True when non-Indian ISIN rows require explicit confirmation that amounts will be read as rupees.
+             * @default false
+             */
+            foreign_isin_rupee_confirmation_needed: boolean;
+            /**
+             * Foreign Isin Instruments
+             * @description Non-Indian ISIN holdings in this preview whose amounts will be read as rupees.
+             */
+            foreign_isin_instruments?: string[];
             /** Warnings */
             warnings: string[];
             /**
@@ -5896,7 +6990,20 @@ export interface components {
             /** Owner Pan */
             owner_pan: string | null;
             /** Amount */
-            amount: string;
+            amount: string | null;
+            /**
+             * Currency
+             * @default INR
+             */
+            currency: string;
+            /** Native Amount */
+            native_amount?: string | null;
+            /** Foreign Tax Withheld */
+            foreign_tax_withheld?: string | null;
+            /** Dividend Tax Date */
+            dividend_tax_date?: string | null;
+            /** Dividend Tax Country */
+            dividend_tax_country?: string | null;
             /**
              * Taxable Amount
              * @description None when the EPF tax-year split is not recorded.
@@ -5927,6 +7034,7 @@ export interface components {
              */
             rule_version: string;
             quality: components["schemas"]["QualityDto"];
+            foreign?: components["schemas"]["ForeignDividendDto"] | null;
         };
         /** IncomeResponse */
         IncomeResponse: {
@@ -5934,12 +7042,13 @@ export interface components {
             fy: string;
             /** Pan */
             pan: string | null;
+            foreign_tax?: components["schemas"]["ForeignTaxDto"] | null;
             /** Total Income */
-            total_income: string;
+            total_income: string | null;
             /** Taxable Dividend */
-            taxable_dividend: string;
+            taxable_dividend: string | null;
             /** Exempt Dividend */
-            exempt_dividend: string;
+            exempt_dividend: string | null;
             /** Taxable Interest */
             taxable_interest: string | null;
             /** Exempt Interest */
@@ -5974,16 +7083,10 @@ export interface components {
              * @default
              */
             rule_version: string;
-            /**
-             * Total Dividend
-             * @default 0.00
-             */
-            total_dividend: string;
-            /**
-             * Gross Interest
-             * @default 0.00
-             */
-            gross_interest: string;
+            /** Total Dividend */
+            total_dividend?: string | null;
+            /** Gross Interest */
+            gross_interest?: string | null;
             /** Epf Taxable Interest */
             epf_taxable_interest?: string | null;
             /** Epf Exempt Interest */
@@ -6044,7 +7147,10 @@ export interface components {
          * @description A sale left out of every total because its cost, date, price or earlier purchase is unknown.
          */
         IncompleteGainRowDto: {
-            /** Sell Event Id */
+            /**
+             * Sell Event Id
+             * @description Negative for a sale that a broker report shows but the ledger doesn't have.
+             */
             sell_event_id: number;
             /**
              * Lot Id
@@ -6081,7 +7187,7 @@ export interface components {
             /** Holding Days */
             holding_days: number | null;
             /** Units */
-            units: string;
+            units: string | null;
             /** Actual Cost */
             actual_cost: string | null;
             /**
@@ -6094,8 +7200,16 @@ export interface components {
              * @description Gain when both cost and sale amount are known (a custom asset sale left out for tax).
              */
             gain?: string | null;
-            /** Transfer Expenses */
-            transfer_expenses: string;
+            /**
+             * Figures Note
+             * @description Which exchange rate is behind the rupee figures, when they aren't tax figures.
+             */
+            figures_note?: string | null;
+            /**
+             * Transfer Expenses
+             * @description None when the sale isn't recorded, has fees and no exchange rate to convert them, or is an NPS one with no fee recorded.
+             */
+            transfer_expenses: string | null;
             /** Stt */
             stt: string;
             /** Term */
@@ -6109,7 +7223,7 @@ export interface components {
             tax_rate_pct?: string | null;
             /**
              * Status
-             * @description needs_sale_price | needs_cost | needs_purchase_date | needs_cost_and_purchase_date | needs_earlier_purchase | needs_sgb_details | needs_sgb_details_and_cost | nps_tax_unsupported | work_this_out_by_hand
+             * @description needs_sale_price | needs_cost | needs_purchase_date | needs_cost_and_purchase_date | needs_earlier_purchase | needs_earlier_sales | sale_not_recorded | needs_sgb_details | needs_sgb_details_and_cost | needs_fx_rate | nps_tax_unsupported | work_this_out_by_hand
              */
             status: string;
             /**
@@ -6148,6 +7262,12 @@ export interface components {
             unsupported_note?: string | null;
             /** @description The event that opened the lot, to enter its cost and purchase date with PATCH /api/events/{id}. */
             lot_event?: components["schemas"]["RecentEventDto"] | null;
+            /**
+             * Needs Employer Value
+             * @description The cost needs the rupee value per share the employer used for salary tax.
+             * @default false
+             */
+            needs_employer_value: boolean;
             quality: components["schemas"]["QualityDto"];
         };
         /**
@@ -6192,7 +7312,7 @@ export interface components {
             /** Events Count */
             events_count: number;
             /** Total Amount */
-            total_amount: string;
+            total_amount: string | null;
             /** Taxable Amount */
             taxable_amount: string | null;
             /** Exempt Amount */
@@ -6204,6 +7324,93 @@ export interface components {
              * @default 0.00
              */
             unknown_interest: string;
+        };
+        /** InstrumentListingBatchItem */
+        InstrumentListingBatchItem: {
+            /** Instrument Id */
+            instrument_id: number;
+            /** Indian Listed */
+            indian_listed?: boolean | null;
+        };
+        /** InstrumentListingBatchRequest */
+        InstrumentListingBatchRequest: {
+            /** Answers */
+            answers: components["schemas"]["InstrumentListingBatchItem"][];
+        };
+        /** InstrumentListingRequest */
+        InstrumentListingRequest: {
+            /**
+             * Indian Listed
+             * @description True if listed on an Indian exchange, False if not, null to clear the answer.
+             */
+            indian_listed?: boolean | null;
+        };
+        /** InstrumentListingResponse */
+        InstrumentListingResponse: {
+            /** Instrument Id */
+            instrument_id: number;
+            /** Name */
+            name: string;
+            /** Isin */
+            isin?: string | null;
+            /** Ticker */
+            ticker?: string | null;
+            /** Indian Listed */
+            indian_listed?: boolean | null;
+            /** Listing Status */
+            listing_status: string;
+        };
+        /** InstrumentMatchCandidateDto */
+        InstrumentMatchCandidateDto: {
+            /** Instrument Id */
+            instrument_id: number;
+            /** Name */
+            name: string;
+            /** Ticker */
+            ticker?: string | null;
+            /** Isin */
+            isin?: string | null;
+            /** Exchange */
+            exchange?: string | null;
+            /**
+             * Currency
+             * @default INR
+             */
+            currency: string;
+        };
+        /** InstrumentMatchQuestionDto */
+        InstrumentMatchQuestionDto: {
+            /** Instrument Key */
+            instrument_key: string;
+            /** Ticker */
+            ticker?: string | null;
+            /** Incoming Name */
+            incoming_name: string;
+            /** Incoming Isin */
+            incoming_isin?: string | null;
+            /** Kind */
+            kind: string;
+            /** Question Kind */
+            question_kind: string;
+            /** Prompt */
+            prompt: string;
+            /** Candidate Instrument Id */
+            candidate_instrument_id?: number | null;
+            /** Candidate Name */
+            candidate_name?: string | null;
+            /** Candidate Isin */
+            candidate_isin?: string | null;
+            /** Candidate Exchange */
+            candidate_exchange?: string | null;
+            /** Candidates */
+            candidates?: components["schemas"]["InstrumentMatchCandidateDto"][];
+            /**
+             * Blocking
+             * @default true
+             */
+            blocking: boolean;
+            /** Row Count */
+            row_count: number;
         };
         /** InstrumentSearchDto */
         InstrumentSearchDto: {
@@ -6223,6 +7430,12 @@ export interface components {
             name: string;
             /** Plan Type */
             plan_type: string | null;
+            /**
+             * Currency
+             * @description Native currency of the instrument (for example 'INR' or 'USD').
+             * @default INR
+             */
+            currency: string;
             /** Latest Price */
             latest_price?: string | null;
         };
@@ -6303,10 +7516,28 @@ export interface components {
             market_cap_allocation: components["schemas"]["BreakdownSliceDto"][];
             /** Plan Audit */
             plan_audit: components["schemas"]["PlanAuditRowDto"][];
-            /** Regular Plan Value */
-            regular_plan_value: string;
-            /** Estimated Annual Commission Drag */
-            estimated_annual_commission_drag: string;
+            /**
+             * Regular Plan Value
+             * @description Value of priced funds known to be in Regular plans; null when none of them has a price.
+             */
+            regular_plan_value: string | null;
+            /**
+             * Estimated Annual Commission Drag
+             * @description Yearly extra cost of Regular plans at published ratios: the sum of the funds where it is known (plan_audit_notes says how many are left out), 0 when every fund is Direct, null when none is known. Use all_direct, not 0, to say All Direct.
+             */
+            estimated_annual_commission_drag: string | null;
+            /**
+             * All Direct
+             * @description True when there is at least one mutual fund and every one is known to be Direct.
+             */
+            all_direct: boolean;
+            /**
+             * Plan Audit Notes
+             * @description Plain sentences on what the plan audit can't tell; show them as they are.
+             */
+            plan_audit_notes: string[];
+            /** @description Where the ratios shown in plan_audit come from, and their oldest and newest dates; null when none is shown. */
+            expense_ratio_source: components["schemas"]["ExpenseRatioSourceDto"] | null;
         };
         /** LostEditDto */
         LostEditDto: {
@@ -6393,6 +7624,11 @@ export interface components {
              * @description Set when the term rests on a reading marked not verified (a split lot, an SGB), or says why a split lot's term is unknown.
              */
             rule_note?: string | null;
+            /**
+             * Term Unknown Reason
+             * @description Why a foreign lot has no term, and what to answer, where that is known.
+             */
+            term_unknown_reason?: string | null;
             /** Market Value */
             market_value: string | null;
             /** Unrealized Gain */
@@ -6482,6 +7718,97 @@ export interface components {
             event_type: string;
             /** Trade Date */
             trade_date: string;
+            /**
+             * Currency
+             * @description ISO currency code for this share and entry (defaults to 'INR'; supported: 'INR', 'USD').
+             * @default INR
+             */
+            currency: string;
+            /**
+             * Foreign Tax Withheld
+             * @description Optional foreign tax withheld on a DIVIDEND in the entry's currency (<= gross amount).
+             */
+            foreign_tax_withheld?: string | null;
+            /**
+             * Dividend Tax Date
+             * @description Optional date foreign tax was withheld or paid on a DIVIDEND (YYYY-MM-DD).
+             */
+            dividend_tax_date?: string | null;
+            /**
+             * Dividend Tax Country
+             * @description Optional country that withheld tax on a DIVIDEND (e.g. 'US').
+             */
+            dividend_tax_country?: string | null;
+            /**
+             * Rsu Vest Key
+             * @description Optional stable source key for an RSU_VEST (auto-generated for manual vests when omitted).
+             */
+            rsu_vest_key?: string | null;
+            /**
+             * Linked Vest Key
+             * @description Optional rsu_vest_key linking a SELL to its RSU vest lot.
+             */
+            linked_vest_key?: string | null;
+            /**
+             * Vested Shares
+             * @description Gross shares vested on an RSU_VEST before any shares withheld for tax.
+             */
+            vested_shares?: string | null;
+            /**
+             * Withheld Shares
+             * @description Shares withheld for tax and never issued on an RSU_VEST (not a sale).
+             */
+            withheld_shares?: string | null;
+            /**
+             * Salary Tax Withheld
+             * @description Optional salary tax withheld on an RSU_VEST in the entry's currency.
+             */
+            salary_tax_withheld?: string | null;
+            /**
+             * Employer Tax Inr Per Share
+             * @description Optional full market value per share, in rupees, that the employer used for salary tax on an RSU_VEST or a foreign BUY (used for tax only).
+             */
+            employer_tax_inr_per_share?: string | null;
+            /**
+             * Grant Number
+             * @description Optional employer grant identifier for an RSU_VEST or cover SELL.
+             */
+            grant_number?: string | null;
+            /**
+             * Vest Date
+             * @description Optional vest date (YYYY-MM-DD) for an RSU_VEST or cover SELL.
+             */
+            vest_date?: string | null;
+            /**
+             * Cover Sale Date
+             * @description Sale date (YYYY-MM-DD) for shares sold to cover tax alongside a manual RSU_VEST.
+             */
+            cover_sale_date?: string | null;
+            /**
+             * Cover Sale Shares
+             * @description Number of shares sold to cover tax alongside a manual RSU_VEST.
+             */
+            cover_sale_shares?: string | null;
+            /**
+             * Cover Sale Price
+             * @description Per-share sale price in the entry's currency for shares sold to cover tax.
+             */
+            cover_sale_price?: string | null;
+            /**
+             * Cover Sale Amount
+             * @description Total sale proceeds in the entry's currency for shares sold to cover tax (derived from shares × price when omitted).
+             */
+            cover_sale_amount?: string | null;
+            /**
+             * Cover Sale Fees
+             * @description Optional brokerage/charges in the entry's currency on the cover sale.
+             */
+            cover_sale_fees?: string | null;
+            /**
+             * More Dates
+             * @description Further dates to add the same entry on, such as a monthly contribution. Only for a CONTRIBUTION or INTEREST of an EPF, a PPF or a fixed deposit. All dates are saved, or none.
+             */
+            more_dates?: string[];
             /** Fd Reference */
             fd_reference?: string | null;
             /** Fd Rate Pct */
@@ -6490,6 +7817,22 @@ export interface components {
             fd_maturity_date?: string | null;
             /** Fd Instrument Id */
             fd_instrument_id?: number | null;
+            /**
+             * Existing Instrument Id
+             * @description Existing instrument ID explicitly chosen by the user (e.g. from search or ticker confirmation).
+             */
+            existing_instrument_id?: number | null;
+            /**
+             * Confirm Different Instrument
+             * @description Set true when the user confirms an ISIN-less ticker is NOT the matching Indian NSE/BSE share.
+             * @default false
+             */
+            confirm_different_instrument: boolean;
+            /**
+             * Indian Listed
+             * @description Optional answer to 'Is this listed in India?' when saving a new share or ETF.
+             */
+            indian_listed?: boolean | null;
             /**
              * Quantity
              * @default 1
@@ -6572,6 +7915,44 @@ export interface components {
              * @default false
              */
             confirm_shared_folio: boolean;
+        };
+        /** ManualFxRateRequest */
+        ManualFxRateRequest: {
+            /**
+             * Base
+             * @default USD
+             */
+            base: string;
+            /** As Of */
+            as_of: string;
+            /** Rate */
+            rate: string;
+        };
+        /** ManualPriceRequest */
+        ManualPriceRequest: {
+            /**
+             * As Of
+             * @description Price date as YYYY-MM-DD (not after today).
+             */
+            as_of: string;
+            /**
+             * Price
+             * @description Closing price in the instrument's own currency as a plain decimal string.
+             */
+            price: string;
+        };
+        /** ManualPriceResponse */
+        ManualPriceResponse: {
+            /** Instrument Id */
+            instrument_id: number;
+            /** As Of */
+            as_of: string;
+            /** Price */
+            price: string;
+            /** Currency */
+            currency: string;
+            /** Source */
+            source: string;
         };
         /** MappingQuestionsDto */
         MappingQuestionsDto: {
@@ -6736,6 +8117,12 @@ export interface components {
              */
             active_alert_count: number;
             /**
+             * Other Alert Count
+             * @description Active alerts that aren't about an item waiting in To review.
+             * @default 0
+             */
+            other_alert_count: number;
+            /**
              * Alerts Version
              * @description Content version of Inbox alerts, deliveries, and webhook config.
              * @default
@@ -6747,6 +8134,43 @@ export interface components {
              * @default
              */
             plugins_version: string;
+        };
+        /** MissingAssetFactDto */
+        MissingAssetFactDto: {
+            /** Kind */
+            kind: string;
+            /** Instrument Id */
+            instrument_id: number;
+            /** Instrument Name */
+            instrument_name: string;
+            /** Columns */
+            columns: string[];
+            /** Dates */
+            dates: string[];
+            /** What To Do */
+            what_to_do: string;
+        };
+        /** MissingPricesRequest */
+        MissingPricesRequest: {
+            /** Pan Id */
+            pan_id: string;
+            /** Fy */
+            fy: string;
+        };
+        /** MissingPricesResponse */
+        MissingPricesResponse: {
+            /**
+             * Asked
+             * @description Shares Yahoo Finance was asked about.
+             */
+            asked: number;
+            /** Prices Saved */
+            prices_saved: number;
+            /**
+             * Message
+             * @description Why some or all prices could not be fetched.
+             */
+            message: string | null;
         };
         /** MonthlyCashflowDto */
         MonthlyCashflowDto: {
@@ -6779,15 +8203,15 @@ export interface components {
             /** Label */
             label: string;
             /** Taxable Dividend */
-            taxable_dividend: string;
+            taxable_dividend: string | null;
             /** Exempt Dividend */
-            exempt_dividend: string;
+            exempt_dividend: string | null;
             /** Taxable Interest */
             taxable_interest: string | null;
             /** Exempt Interest */
             exempt_interest: string | null;
             /** Total */
-            total: string;
+            total: string | null;
             /**
              * Unknown Interest
              * @default 0.00
@@ -7046,6 +8470,31 @@ export interface components {
              */
             nav_feed_enabled: boolean;
         };
+        /**
+         * OtherMethodDto
+         * @description Foreign share gains by the other common method. Not in the totals or the estimated tax.
+         */
+        OtherMethodDto: {
+            /** Short Gain */
+            short_gain: string | null;
+            /** Long Gain */
+            long_gain: string | null;
+            /**
+             * Employee Sales
+             * @description Employee share sales, counted at the same rupee cost.
+             */
+            employee_sales: number;
+            /**
+             * Missing Sales
+             * @description Sales with no figure by this method; the totals are then null.
+             */
+            missing_sales: number;
+            /**
+             * Note
+             * @description What the totals cover and what is missing; empty when they cover all.
+             */
+            note: string;
+        };
         /** OverlapCellDto */
         OverlapCellDto: {
             /** Scheme A Id */
@@ -7106,6 +8555,12 @@ export interface components {
             run_date: string;
             /** Generated At */
             generated_at: string;
+            /**
+             * Outdated
+             * @description The ledger changed after this card was made.
+             * @default false
+             */
+            outdated: boolean;
             /**
              * Stale Refresh
              * @default false
@@ -7212,6 +8667,12 @@ export interface components {
              * @default 0
              */
             market_cap_unpriced_count: number;
+            /**
+             * Market Cap Rate Missing Count
+             * @description Those of market_cap_unpriced_count left without a value because an exchange rate is missing.
+             * @default 0
+             */
+            market_cap_rate_missing_count: number;
             /** Sector Mix */
             sector_mix?: components["schemas"]["BreakdownSliceDto"][];
             /** Top Holdings */
@@ -7240,22 +8701,33 @@ export interface components {
             fd_snapshot_value?: string | null;
             /**
              * Unpriced Count
-             * @description Holdings with no current price, whatever their cost (they are not also counted in cost_unknown_count). Invested and gain leave them out; net worth has no value for them.
+             * @description Holdings with no current value, whatever their cost (they are not also counted in cost_unknown_count). Invested and gain leave them out; net worth has no value for them.
              * @default 0
              */
             unpriced_count: number;
             /**
+             * Rate Missing Count
+             * @description Those of unpriced_count left without a value because an exchange rate is missing.
+             * @default 0
+             */
+            rate_missing_count: number;
+            /**
              * Xirr Excluded Count
-             * @description Instruments XIRR leaves out in this scope: those with an unknown cost or purchase date, a sale with no known price, a transfer out with no value, a holding with no price, or a sale with no matching earlier purchase. The reasons are in `returns_left_out`.
+             * @description Instruments XIRR leaves out in this scope: those with an unknown cost or purchase date, a sale with no known price, a transfer out with no value, a holding with no price, a split that isn't recorded, or a sale with no matching earlier purchase. The reasons are in `returns_left_out`.
              * @default 0
              */
             xirr_excluded_count: number;
             /**
              * Twr Excluded Count
-             * @description Instruments TWR leaves out: those with a sale or transfer out that has no known price or value, a holding with no price, or a sale with no matching earlier purchase.
+             * @description Instruments TWR leaves out: those with a sale or transfer out that has no known price or value, a holding with no price, a sale with no matching earlier purchase, or no usable value in the period because a split isn't recorded or its recorded date needs checking.
              * @default 0
              */
             twr_excluded_count: number;
+            /**
+             * Twr Split Date Shares
+             * @description Shares this period's TWR leaves out because a split is recorded on a different day from the one the price source lists, so no price is usable when money moved.
+             */
+            twr_split_date_shares?: components["schemas"]["SplitDateShareDto"][];
             /**
              * Returns Left Out
              * @description Why instruments are left out of XIRR and TWR, with counts.
@@ -7303,6 +8775,11 @@ export interface components {
              * @description Cached Overview cards emitted by enabled, unpaused sandboxed WASM plugins (household scope only).
              */
             plugin_cards?: components["schemas"]["OverviewPluginCardDto"][];
+            /**
+             * Plugins Refresh Token
+             * @description Set when a plugin that is on last ran on older data. Post to `/api/extensions/plugins/refresh` once per value to run those plugins again.
+             */
+            plugins_refresh_token?: string | null;
         };
         /**
          * OwnerConflictDto
@@ -7404,14 +8881,46 @@ export interface components {
             scheme_name: string;
             /** Isin */
             isin: string | null;
-            /** Plan Type */
+            /**
+             * Plan Type
+             * @description direct, regular or unknown.
+             */
             plan_type: string;
-            /** Market Value */
-            market_value: string;
-            /** Ter */
+            /**
+             * Market Value
+             * @description Market value, or null when the fund has no price.
+             */
+            market_value: string | null;
+            /**
+             * Ter
+             * @description Published yearly expense ratio of the fund's own plan, in percent; null when unknown.
+             */
             ter: string | null;
-            /** Estimated Annual Drag */
+            /**
+             * Regular Ter
+             * @description Published ratio of the Regular plan, in percent.
+             */
+            regular_ter: string | null;
+            /**
+             * Direct Ter
+             * @description Published ratio of the Direct plan, in percent.
+             */
+            direct_ter: string | null;
+            /**
+             * Ter Date
+             * @description Date the published ratios took effect.
+             */
+            ter_date: string | null;
+            /**
+             * Estimated Annual Drag
+             * @description Yearly extra cost of a Regular plan at the published ratios; null when it isn't shown, with the reason in cost_note.
+             */
             estimated_annual_drag: string | null;
+            /**
+             * Cost Note
+             * @description Why no yearly extra cost is shown; show it as it is.
+             */
+            cost_note: string | null;
         };
         /** PluginActionResponse */
         PluginActionResponse: {
@@ -7530,6 +9039,11 @@ export interface components {
             settings_values: {
                 [key: string]: string | number | boolean;
             };
+            /**
+             * Settings Reset
+             * @description Labels of saved settings that this version refuses; they have their defaults.
+             */
+            settings_reset?: string[];
             /** Last Run At */
             last_run_at?: string | null;
             /** Last Run Status */
@@ -8013,6 +9527,7 @@ export interface components {
              */
             bonus_stripping_note?: string | null;
             quality: components["schemas"]["QualityDto"];
+            foreign?: components["schemas"]["ForeignGainDto"] | null;
         };
         /** ReassignPanRequest */
         ReassignPanRequest: {
@@ -8036,6 +9551,11 @@ export interface components {
              * @description Instrument kind, so edit forms know when to show EPF amounts.
              */
             instrument_kind?: string | null;
+            /**
+             * Account Id
+             * @description The account the row is in, so a copy of it lands in the same one.
+             */
+            account_id?: number | null;
             /** Account Label */
             account_label: string;
             /** Owner Pan */
@@ -8048,6 +9568,72 @@ export interface components {
             amount: string;
             /** Fees */
             fees: string;
+            /**
+             * Currency
+             * @description Stored native currency of the transaction row.
+             * @default INR
+             */
+            currency: string;
+            /**
+             * Foreign Tax Withheld
+             * @description Foreign tax withheld on a DIVIDEND in the row's currency, when recorded.
+             */
+            foreign_tax_withheld?: string | null;
+            /**
+             * Dividend Tax Date
+             * @description Date foreign tax was withheld or paid on a DIVIDEND (YYYY-MM-DD), when recorded.
+             */
+            dividend_tax_date?: string | null;
+            /**
+             * Dividend Tax Country
+             * @description Country that withheld tax on a DIVIDEND (e.g. 'US'), when recorded.
+             */
+            dividend_tax_country?: string | null;
+            /**
+             * Rsu Vest Key
+             * @description Stable source key identifying an RSU_VEST lot, when recorded.
+             */
+            rsu_vest_key?: string | null;
+            /**
+             * Linked Vest Key
+             * @description Stable rsu_vest_key targeted by a sell-to-cover SELL, when recorded.
+             */
+            linked_vest_key?: string | null;
+            /**
+             * Vested Shares
+             * @description Gross shares vested before tax withholding, when recorded on an RSU_VEST.
+             */
+            vested_shares?: string | null;
+            /**
+             * Withheld Shares
+             * @description Shares withheld for tax and never issued on an RSU_VEST, when recorded.
+             */
+            withheld_shares?: string | null;
+            /**
+             * Salary Tax Withheld
+             * @description Salary tax withheld on an RSU_VEST in the row's currency, when recorded.
+             */
+            salary_tax_withheld?: string | null;
+            /**
+             * Employer Tax Inr Per Share
+             * @description Full market value per share, in rupees, that the employer used for salary tax on an RSU_VEST or a foreign BUY, when recorded.
+             */
+            employer_tax_inr_per_share?: string | null;
+            /**
+             * Grant Number
+             * @description Employer grant identifier on an RSU_VEST or linked SELL, when recorded.
+             */
+            grant_number?: string | null;
+            /**
+             * Vest Date
+             * @description Vest date (YYYY-MM-DD) on an RSU_VEST or linked SELL, when recorded.
+             */
+            vest_date?: string | null;
+            /**
+             * Vest Period
+             * @description Vest period label on an RSU_VEST, when recorded.
+             */
+            vest_period?: string | null;
             /**
              * Employee Amount
              * @description Employee share of an EPF contribution, when recorded.
@@ -8971,6 +10557,8 @@ export interface components {
             account_label: string;
             /** Instrument Name */
             instrument_name: string;
+            /** Instrument Kind */
+            instrument_kind: string;
             /** Isin */
             isin?: string | null;
             /** Event Type */
@@ -8985,6 +10573,32 @@ export interface components {
             amount: string;
             /** Fees */
             fees: string;
+            /**
+             * Currency
+             * @default INR
+             */
+            currency: string;
+            /** Fx Rate */
+            fx_rate?: string | null;
+            /** Fx Date */
+            fx_date?: string | null;
+            /** Fx Source */
+            fx_source?: string | null;
+            /** Inr Amount */
+            inr_amount?: string | null;
+            /** Fx Missing Date */
+            fx_missing_date?: string | null;
+            /**
+             * Fx Not Fetched
+             * @default false
+             */
+            fx_not_fetched: boolean;
+            /** Foreign Tax Withheld */
+            foreign_tax_withheld?: string | null;
+            /** Dividend Tax Date */
+            dividend_tax_date?: string | null;
+            /** Dividend Tax Country */
+            dividend_tax_country?: string | null;
         };
         /** ReviewStatementPreviewDto */
         ReviewStatementPreviewDto: {
@@ -9031,6 +10645,15 @@ export interface components {
             depository_groups?: components["schemas"]["DepositoryGroupDto"][];
             /** Settled Depository */
             settled_depository?: components["schemas"]["SettledDepositoryRowDto"][];
+            /** Instrument Questions */
+            instrument_questions?: components["schemas"]["InstrumentMatchQuestionDto"][];
+            /**
+             * Foreign Isin Rupee Confirmation Needed
+             * @default false
+             */
+            foreign_isin_rupee_confirmation_needed: boolean;
+            /** Foreign Isin Instruments */
+            foreign_isin_instruments?: string[];
             /** Auto Apply Reasons */
             auto_apply_reasons?: string[];
             /** Warnings */
@@ -9185,6 +10808,11 @@ export interface components {
             last_attempt_status?: string | null;
             /** Same Device */
             same_device?: boolean | null;
+            /**
+             * Other Installation
+             * @default false
+             */
+            other_installation: boolean;
             /**
              * Encrypted
              * @description New copies are encrypted with a passphrase.
@@ -9381,6 +11009,11 @@ export interface components {
              */
             coupon_pct?: string | null;
         };
+        /** SignInLinkRequest */
+        SignInLinkRequest: {
+            /** Code */
+            code: string;
+        };
         /** SignOutOthersResponse */
         SignOutOthersResponse: {
             /** Signed Out */
@@ -9448,6 +11081,13 @@ export interface components {
             assumptions?: string[];
             /** Rule Evidence */
             rule_evidence?: string | null;
+        };
+        /** SplitDateShareDto */
+        SplitDateShareDto: {
+            /** Instrument Id */
+            instrument_id: number;
+            /** Name */
+            name: string;
         };
         /** SupportedFormatDto */
         SupportedFormatDto: {
@@ -9626,6 +11266,27 @@ export interface components {
             debt_50aa_label: string;
             /** Debt 50Aa Note */
             debt_50aa_note: string;
+        };
+        /** TaxResidencyRequest */
+        TaxResidencyRequest: {
+            /** Pan Id */
+            pan_id: string;
+            /** Fy */
+            fy: string;
+            /**
+             * Resident Ordinarily
+             * @description Null clears the answer.
+             */
+            resident_ordinarily: boolean | null;
+        };
+        /** TaxResidencyResponse */
+        TaxResidencyResponse: {
+            /** Pan Id */
+            pan_id: string;
+            /** Fy */
+            fy: string;
+            /** Resident Ordinarily */
+            resident_ordinarily: boolean | null;
         };
         /**
          * TaxRuleDto
@@ -9921,6 +11582,61 @@ export interface components {
              */
             still_held: boolean;
         };
+        /**
+         * UntiedAmountDto
+         * @description Dividends or proceeds of a share that belong to none of its lots. In the totals.
+         */
+        UntiedAmountDto: {
+            /** Instrument Id */
+            instrument_id: number;
+            /** Instrument Name */
+            instrument_name: string;
+            /**
+             * Column
+             * @enum {string}
+             */
+            column: "dividends" | "proceeds";
+            figure: components["schemas"]["AssetFigureDto"];
+            /** Payments */
+            payments: components["schemas"]["AssetPaymentDto"][];
+            /** Reason */
+            reason: string;
+        };
+        /** UpdateDto */
+        UpdateDto: {
+            /** Version */
+            version: string;
+            /**
+             * Kind
+             * @description How this copy was installed, which decides how it is updated.
+             * @enum {string}
+             */
+            kind: "docker" | "source" | "mac" | "deb" | "tar";
+            /**
+             * Download Url
+             * @description The file to install; null where commands do the update.
+             */
+            download_url?: string | null;
+            /** Commands */
+            commands: string[];
+            /** Release Url */
+            release_url: string;
+            /** Guide Url */
+            guide_url: string;
+        };
+        /** UpdateStatusResponse */
+        UpdateStatusResponse: {
+            /** Current Version */
+            current_version: string;
+            /**
+             * Checking
+             * @description True while a check runs in the background; ask again soon.
+             * @default false
+             */
+            checking: boolean;
+            /** @description The newer version, or null when there is none or it isn't known. */
+            update?: components["schemas"]["UpdateDto"] | null;
+        };
         /** ValidationError */
         ValidationError: {
             /** Location */
@@ -10197,6 +11913,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    auth_sign_in_link_api_auth_sign_in_link_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SignInLinkRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -10934,6 +12685,76 @@ export interface operations {
             };
         };
     };
+    put_manual_instrument_price_api_instruments__instrument_id__price_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                instrument_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ManualPriceRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ManualPriceResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_manual_instrument_price_api_instruments__instrument_id__price_delete: {
+        parameters: {
+            query: {
+                as_of: string;
+            };
+            header?: never;
+            path: {
+                instrument_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: boolean;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_nps_summary_api_nps_summary_get: {
         parameters: {
             query?: {
@@ -11478,6 +13299,107 @@ export interface operations {
             };
         };
     };
+    put_instruments_listing_batch_api_instruments_listing_batch_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InstrumentListingBatchRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InstrumentListingResponse"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_instrument_listing_api_instruments__instrument_id__listing_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                instrument_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InstrumentListingRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InstrumentListingResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_company_share_answers_api_instruments_company_share_batch_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CompanyShareRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CompanyShareAnswer"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_reconcile_api_reconcile_get: {
         parameters: {
             query?: {
@@ -11528,6 +13450,104 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PossibleDoubleCountDto"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_tax_residency_api_tax_residency_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TaxResidencyRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaxResidencyResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_foreign_worksheets_api_tax_foreign_worksheets_get: {
+        parameters: {
+            query?: {
+                fy?: string;
+                pan_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ForeignWorksheetsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    fetch_missing_foreign_prices_api_tax_foreign_worksheets_prices_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MissingPricesRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MissingPricesResponse"];
                 };
             };
             /** @description Validation Error */
@@ -11918,7 +13938,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/x-www-form-urlencoded": components["schemas"]["Body_api_reread_import_api_imports__import_file_id__reread_post"];
+                "multipart/form-data": components["schemas"]["Body_api_reread_import_api_imports__import_file_id__reread_post"];
             };
         };
         responses: {
@@ -12000,6 +14020,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ImportFileDto"][];
+                };
+            };
+        };
+    };
+    api_edits_lost_by_reverse_api_imports__import_file_id__lost_edits_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                import_file_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LostEditDto"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -14187,6 +16238,124 @@ export interface operations {
             };
         };
     };
+    get_fx_rates_api_fx_rates_get: {
+        parameters: {
+            query?: {
+                base?: string;
+                as_of?: string | null;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FxRatesOverviewResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_manual_fx_rate_api_fx_rates_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ManualFxRateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FxRateEntryDto"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_manual_fx_rate_api_fx_rates__base___as_of__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                base: string;
+                as_of: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeleteManualFxRateResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_update_status_api_update_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdateStatusResponse"];
+                };
+            };
+        };
+    };
     export_ledger_csv_api_export_ledger_csv_get: {
         parameters: {
             query?: {
@@ -14269,6 +16438,42 @@ export interface operations {
                     }[];
                 };
             };
+            /** @description A value or name in the request is wrong. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description No token, or it is unknown, revoked or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description The token is paused or lacks the permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description 409: the retry key was used for other content. 413: the request is too large. 503: access for connected apps is turned off in Settings, or the database is busy: try again in a moment. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
         };
     };
     ext_get_overview_api_ext_overview_get: {
@@ -14295,13 +16500,40 @@ export interface operations {
                     };
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description A value or name in the request is wrong. */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description No token, or it is unknown, revoked or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description The token is paused or lacks the permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description 409: the retry key was used for other content. 413: the request is too large. 503: access for connected apps is turned off in Settings, or the database is busy: try again in a moment. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
                 };
             };
         };
@@ -14330,13 +16562,40 @@ export interface operations {
                     };
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description A value or name in the request is wrong. */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description No token, or it is unknown, revoked or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description The token is paused or lacks the permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description 409: the retry key was used for other content. 413: the request is too large. 503: access for connected apps is turned off in Settings, or the database is busy: try again in a moment. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
                 };
             };
         };
@@ -14347,6 +16606,8 @@ export interface operations {
                 pan_id?: string | null;
                 bucket?: "all" | "mutual_funds" | "stocks" | "etfs" | "equity" | "nps" | "fixed_gold";
                 as_of?: string | null;
+                limit?: number;
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -14362,16 +16623,43 @@ export interface operations {
                 content: {
                     "application/json": {
                         [key: string]: unknown;
-                    }[];
+                    };
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description A value or name in the request is wrong. */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description No token, or it is unknown, revoked or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description The token is paused or lacks the permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description 409: the retry key was used for other content. 413: the request is too large. 503: access for connected apps is turned off in Settings, or the database is busy: try again in a moment. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
                 };
             };
         };
@@ -14400,13 +16688,40 @@ export interface operations {
                     }[];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description A value or name in the request is wrong. */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description No token, or it is unknown, revoked or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description The token is paused or lacks the permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description 409: the retry key was used for other content. 413: the request is too large. 503: access for connected apps is turned off in Settings, or the database is busy: try again in a moment. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
                 };
             };
         };
@@ -14418,6 +16733,8 @@ export interface operations {
                 instrument_id?: number | null;
                 bucket?: "all" | "mutual_funds" | "stocks" | "etfs" | "equity" | "nps" | "fixed_gold";
                 as_of?: string | null;
+                limit?: number;
+                offset?: number;
             };
             header?: never;
             path?: never;
@@ -14433,16 +16750,43 @@ export interface operations {
                 content: {
                     "application/json": {
                         [key: string]: unknown;
-                    }[];
+                    };
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description A value or name in the request is wrong. */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description No token, or it is unknown, revoked or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description The token is paused or lacks the permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description 409: the retry key was used for other content. 413: the request is too large. 503: access for connected apps is turned off in Settings, or the database is busy: try again in a moment. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
                 };
             };
         };
@@ -14472,16 +16816,43 @@ export interface operations {
                 content: {
                     "application/json": {
                         [key: string]: unknown;
-                    }[];
+                    };
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description A value or name in the request is wrong. */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description No token, or it is unknown, revoked or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description The token is paused or lacks the permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description 409: the retry key was used for other content. 413: the request is too large. 503: access for connected apps is turned off in Settings, or the database is busy: try again in a moment. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
                 };
             };
         };
@@ -14509,13 +16880,40 @@ export interface operations {
                     }[];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description A value or name in the request is wrong. */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description No token, or it is unknown, revoked or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description The token is paused or lacks the permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description 409: the retry key was used for other content. 413: the request is too large. 503: access for connected apps is turned off in Settings, or the database is busy: try again in a moment. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
                 };
             };
         };
@@ -14542,13 +16940,40 @@ export interface operations {
                     }[];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description A value or name in the request is wrong. */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description No token, or it is unknown, revoked or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description The token is paused or lacks the permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description 409: the retry key was used for other content. 413: the request is too large. 503: access for connected apps is turned off in Settings, or the database is busy: try again in a moment. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
                 };
             };
         };
@@ -14578,13 +17003,40 @@ export interface operations {
                     };
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description A value or name in the request is wrong. */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description No token, or it is unknown, revoked or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description The token is paused or lacks the permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description 409: the retry key was used for other content. 413: the request is too large. 503: access for connected apps is turned off in Settings, or the database is busy: try again in a moment. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
                 };
             };
         };
@@ -14614,13 +17066,40 @@ export interface operations {
                     };
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description A value or name in the request is wrong. */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description No token, or it is unknown, revoked or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description The token is paused or lacks the permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description 409: the retry key was used for other content. 413: the request is too large. 503: access for connected apps is turned off in Settings, or the database is busy: try again in a moment. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
                 };
             };
         };
@@ -14651,13 +17130,40 @@ export interface operations {
                     };
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description A value or name in the request is wrong. */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description No token, or it is unknown, revoked or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description The token is paused or lacks the permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description 409: the retry key was used for other content. 413: the request is too large. 503: access for connected apps is turned off in Settings, or the database is busy: try again in a moment. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
                 };
             };
         };
@@ -14685,13 +17191,103 @@ export interface operations {
                     };
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description A value or name in the request is wrong. */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description No token, or it is unknown, revoked or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description The token is paused or lacks the permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description 409: the retry key was used for other content. 413: the request is too large. 503: access for connected apps is turned off in Settings, or the database is busy: try again in a moment. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+        };
+    };
+    ext_get_foreign_tax_worksheets_api_ext_foreign_tax_worksheets_get: {
+        parameters: {
+            query?: {
+                pan_id?: string | null;
+                fy?: string | null;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description A value or name in the request is wrong. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description No token, or it is unknown, revoked or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description The token is paused or lacks the permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description 409: the retry key was used for other content. 413: the request is too large. 503: access for connected apps is turned off in Settings, or the database is busy: try again in a moment. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
                 };
             };
         };
@@ -14725,13 +17321,40 @@ export interface operations {
                     };
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description A value or name in the request is wrong. */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description No token, or it is unknown, revoked or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description The token is paused or lacks the permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description 409: the retry key was used for other content. 413: the request is too large. 503: access for connected apps is turned off in Settings, or the database is busy: try again in a moment. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
                 };
             };
         };
@@ -14754,6 +17377,42 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     };
+                };
+            };
+            /** @description A value or name in the request is wrong. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description No token, or it is unknown, revoked or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description The token is paused or lacks the permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description 409: the retry key was used for other content. 413: the request is too large. 503: access for connected apps is turned off in Settings, or the database is busy: try again in a moment. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
                 };
             };
         };
@@ -14780,13 +17439,40 @@ export interface operations {
                     "application/json": components["schemas"]["ExtSubmissionReceiptDto"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description A value or name in the request is wrong. */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description No token, or it is unknown, revoked or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description The token is paused or lacks the permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description 409: the retry key was used for other content. 413: the request is too large. 503: access for connected apps is turned off in Settings, or the database is busy: try again in a moment. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
                 };
             };
         };
@@ -14798,7 +17484,35 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "multipart/form-data": {
+                    /**
+                     * Format: binary
+                     * @description A .pdf, .csv or .xlsx file, at most 20 MiB.
+                     */
+                    file: string;
+                    /**
+                     * @description How the app got the file. Only `email` can be imported automatically, if the owner allows it.
+                     * @enum {string}
+                     */
+                    channel: "direct" | "email";
+                    /**
+                     * @description For `email`: whether the DKIM signature was verified.
+                     * @enum {string}
+                     */
+                    email_dkim_passed?: "true" | "false";
+                    /** @description For `email`: the domain of the From address. */
+                    email_from_domain?: string;
+                    /** @description For `email`: the domain that signed the message. */
+                    email_sender_domain?: string;
+                    /** @description Send the same key when you repeat a request, so that it isn't queued twice. */
+                    retry_key?: string;
+                    /** @description Shown to the owner in the Inbox. */
+                    title?: string;
+                };
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -14807,6 +17521,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ExtSubmissionReceiptDto"];
+                };
+            };
+            /** @description A value or name in the request is wrong. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description No token, or it is unknown, revoked or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description The token is paused or lacks the permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description 409: the retry key was used for other content. 413: the request is too large. 503: access for connected apps is turned off in Settings, or the database is busy: try again in a moment. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
                 };
             };
         };
@@ -14833,13 +17583,40 @@ export interface operations {
                     "application/json": components["schemas"]["ExtSubmissionReceiptDto"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description A value or name in the request is wrong. */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description No token, or it is unknown, revoked or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description The token is paused or lacks the permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description 409: the retry key was used for other content. 413: the request is too large. 503: access for connected apps is turned off in Settings, or the database is busy: try again in a moment. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
                 };
             };
         };
@@ -14866,13 +17643,40 @@ export interface operations {
                     "application/json": components["schemas"]["ExtSubmissionReceiptDto"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description A value or name in the request is wrong. */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description No token, or it is unknown, revoked or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description The token is paused or lacks the permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description 409: the retry key was used for other content. 413: the request is too large. 503: access for connected apps is turned off in Settings, or the database is busy: try again in a moment. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
                 };
             };
         };
@@ -14899,13 +17703,40 @@ export interface operations {
                     "application/json": components["schemas"]["ExtAppRunResponse"];
                 };
             };
-            /** @description Validation Error */
-            422: {
+            /** @description A value or name in the request is wrong. */
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description No token, or it is unknown, revoked or expired. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description The token is paused or lacks the permission. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
+                };
+            };
+            /** @description 409: the retry key was used for other content. 413: the request is too large. 503: access for connected apps is turned off in Settings, or the database is busy: try again in a moment. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtError"];
                 };
             };
         };
@@ -14963,9 +17794,33 @@ export interface operations {
             };
         };
     };
-    upload_plugin_zip_api_extensions_plugins_upload_post: {
+    refresh_outdated_plugins_api_extensions_plugins_refresh_post: {
         parameters: {
             query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: number;
+                    };
+                };
+            };
+        };
+    };
+    upload_plugin_zip_api_extensions_plugins_upload_post: {
+        parameters: {
+            query?: {
+                replace?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;

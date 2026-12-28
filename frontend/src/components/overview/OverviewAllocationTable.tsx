@@ -19,10 +19,10 @@ export const OverviewAllocationTable: React.FC<{
                 <thead>
                   <tr>
                     <th>Bucket</th>
-                    <th className="num">Invested</th>
+                    <th className="num hidden md:table-cell">Invested</th>
                     <th className="num">Current value</th>
-                    <th className="num">Weight</th>
-                    <th className="num">Unrealized gain</th>
+                    <th className="num hidden md:table-cell">Weight</th>
+                    <th className="num hidden md:table-cell">Unrealized gain</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -35,28 +35,46 @@ export const OverviewAllocationTable: React.FC<{
                           />
                           <span>{row.label}</span>
                         </span>
-                      </td>
-                      <td className="num">
-                        <span className="inline-flex items-center justify-end gap-1 flex-wrap">
-                          <Money value={row.cost_basis} privacy={privacy} />
+                        <div className="pl-4 text-xs font-normal text-ink-muted md:hidden">
+                          {row.pct !== null ? `${row.pct}%` : "—"}{" "}
                           <QualityBadge
                             quality={row.quality}
                             subject={`${row.label} allocation`}
                             compact
                           />
+                        </div>
+                      </td>
+                      <td className="num hidden md:table-cell">
+                        <span className="inline-flex items-center justify-end gap-1 flex-wrap">
+                          <QualityBadge
+                            quality={row.quality}
+                            subject={`${row.label} allocation`}
+                            compact
+                          />
+                          <Money value={row.cost_basis} privacy={privacy} />
                         </span>
                       </td>
                       <td className="num font-semibold">
                         <Money value={row.market_value} privacy={privacy} />
+                        <div className="text-xs font-normal md:hidden">
+                          <Money
+                            value={row.unrealized_gain}
+                            privacy={privacy}
+                            signed
+                            showArrow
+                            pct={row.unrealized_gain_pct}
+                          />
+                        </div>
                       </td>
-                      <td className="num">{row.pct !== null ? `${row.pct}%` : "—"}</td>
-                      <td className="num">
+                      <td className="num hidden md:table-cell">{row.pct !== null ? `${row.pct}%` : "—"}</td>
+                      <td className="num hidden md:table-cell">
                         <Money
                           value={row.unrealized_gain}
                           privacy={privacy}
                           signed
                           showArrow
                           pct={row.unrealized_gain_pct}
+                          inColumn
                         />
                       </td>
                     </tr>
@@ -65,20 +83,30 @@ export const OverviewAllocationTable: React.FC<{
                 <tfoot>
                   <tr>
                     <td>Total</td>
-                    <td className="num">
+                    <td className="num hidden md:table-cell">
                       <Money value={data.total_invested} privacy={privacy} />
                     </td>
                     <td className="num">
                       <Money value={data.net_worth} privacy={privacy} />
+                      <div className="text-xs font-normal md:hidden">
+                        <Money
+                          value={data.total_gain}
+                          privacy={privacy}
+                          signed
+                          showArrow
+                          pct={data.total_gain_pct}
+                        />
+                      </div>
                     </td>
-                    <td className="num">{Number(data.net_worth ?? 0) > 0 ? "100.0%" : "—"}</td>
-                    <td className="num">
+                    <td className="num hidden md:table-cell">{Number(data.net_worth ?? 0) > 0 ? "100.0%" : "—"}</td>
+                    <td className="num hidden md:table-cell">
                       <Money
                         value={data.total_gain}
                         privacy={privacy}
                         signed
                         showArrow
                         pct={data.total_gain_pct}
+                        inColumn
                       />
                     </td>
                   </tr>

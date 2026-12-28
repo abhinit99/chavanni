@@ -21,6 +21,7 @@ from chavanni.core.ingest.parsers.mapped_columns import (
 from chavanni.core.ingest.parsers.status_columns import (
     status_word_suggestion as _status_word_suggestion,
 )
+from chavanni.core.ledger.models import validate_trade_currency
 from chavanni.core.log_redaction import _PAN_SHAPED
 
 RECIPE_SCHEMA_VERSION = 1
@@ -49,6 +50,7 @@ ALLOWED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "charges_are_credits",
         "words",
         "status_words",
+        "currency",
     }
 )
 FILE_KIND_MAP: dict[str, str] = {"csv": "csv", "xlsx": "excel"}
@@ -63,16 +65,6 @@ ALLOWED_STATUS_MEANINGS: frozenset[str] = frozenset({"use", "leave_out"})
 
 class RecipeValidationError(IngestionError):
     """Raised when a broker recipe TOML fails schema or safety validation."""
-
-
-def normalize_raw_heading(cell: str) -> str:
-    """Normalize only UTF-8 BOM and embedded line breaks, preserving exact case/whitespace."""
-    return (
-        cell.lstrip("\ufeff")
-        .replace("\r\n", " ")
-        .replace("\r", " ")
-        .replace("\n", " ")
-    )
 
 
 def recipe_signature(file_kind: str, raw_columns: Sequence[str]) -> str:
@@ -162,6 +154,7 @@ class BrokerRecipe:
     words: dict[str, str]
     status_words: dict[str, dict[str, str]]
     signature: str
+    currency: str = "INR"
     created_at: str | None = None
 
     def applied_info(self) -> AppliedRecipe:
@@ -192,7 +185,7 @@ class BrokerRecipe:
             if not matched_any and raw_col_name in cols:
                 mapped_status_words[raw_col_name] = dict(word_map)
         account_name = self.default_account or self.broker or self.name
-        return {
+        mapping = {
             "file_kind": self.table_kind,
             "columns": cols,
             "fields": list(self.fields),
@@ -208,6 +201,9 @@ class BrokerRecipe:
             "charges_are_credits": self.charges_are_credits,
             "_amount_basis_supplied": self.amount_basis is not None,
         }
+        if self.currency != "INR":
+            mapping["currency"] = self.currency
+        return mapping
 
 
 def parse_recipe_toml(
@@ -434,6 +430,18 @@ def parse_recipe_toml(
                 clean_map[word] = meaning
             status_words[col_name] = clean_map
 
+    try:
+        currency = validate_trade_currency(_optional_str(data, "currency", max_len=8))
+    except ValueError as exc:
+        raise RecipeValidationError(f"Recipe 'currency': {exc}") from exc
+    if currency != "INR":
+        if kind != "shares_etf":
+            raise RecipeValidationError(f"A recipe in {currency} must have kind = 'shares_etf'.")
+        if "ticker" not in counts or "isin" in counts or "stt" in counts:
+            raise RecipeValidationError(
+                f"A recipe in {currency} must map a 'ticker' column, and no 'isin' or 'stt' column."
+            )
+
     sig = recipe_signature(file_kind, columns)
     return BrokerRecipe(
         schema_version=schema_version,
@@ -458,5 +466,6 @@ def parse_recipe_toml(
         words=words,
         status_words=status_words,
         signature=sig,
+        currency=currency,
         created_at=created_at,
     )

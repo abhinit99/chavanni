@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from mcp.server.mcpserver.exceptions import ToolError
 
+from chavanni.core.clock import today_ist
 from chavanni.core.config import Config
 from chavanni.core.db.connect import connect_rw
 from chavanni.core.db.migrate import migrate
@@ -179,6 +180,7 @@ def test_mcp_readonly_tools(tmp_path: Path) -> None:
         "get_tax_harvesting",
         "get_look_through",
         "get_income_summary",
+        "get_foreign_tax_worksheets",
     }.issubset(tools_by_name.keys())
 
     for tname in ("get_overview", "get_holdings", "get_lots", "get_reconcile_status"):
@@ -199,6 +201,102 @@ def test_mcp_readonly_tools(tmp_path: Path) -> None:
     res = asyncio.run(mcp.call_tool("get_overview", {}))
     ov = _tool_payload(res)
     assert isinstance(ov, dict) and ov["scope"] == "Family" and ov["priced_holdings_count"] > 0
+
+
+def test_plan_audit_sends_unknown_amounts_as_null_over_rest_and_mcp(tmp_path: Path) -> None:
+    cfg = Config.load(data_dir=tmp_path / "data", config_dir=tmp_path / "cfg")
+    cfg.ensure_dirs()
+    migrate(cfg.db_path)
+    conn = connect_rw(cfg.db_path)
+    with conn:
+        conn.execute(
+            "INSERT INTO pans (pan, label, is_primary, created_at) "
+            "VALUES ('ABCDE1234F', 'Me', 1, '2026-01-01')"
+        )
+        acc = conn.execute(
+            "INSERT INTO accounts (kind, institution, external_id, owner_pan, created_at) "
+            "VALUES ('mf_folio', 'Sample AMC', 'F1', 'ABCDE1234F', '2026-01-01')"
+        ).lastrowid
+        fund = conn.execute(
+            "INSERT INTO instruments (kind, isin, name, plan_type) VALUES "
+            "('mutual_fund', 'INF000A02011', 'Unpriced Fund - Regular Plan - Growth', 'regular')"
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO ledger_events (event_type, account_id, instrument_id, trade_date, quantity, "
+            "price, amount, fees, source_kind, dedup_key, created_at) "
+            "VALUES ('BUY', ?, ?, '2026-04-10', '10', '80', '800', '0', 'manual', 'u1', '2026-04-10')",
+            (acc, fund),
+        )
+    sess = create_session(conn, scope="full")
+    conn.close()
+
+    client = TestClient(create_app(cfg), base_url="https://localhost")
+    client.cookies.set(session_cookie_name(cfg), sess.session_id)
+    rest = client.get("/api/analytics/look-through")
+    assert rest.status_code == 200
+    mcp = _tool_payload(asyncio.run(create_mcp_server(cfg).call_tool("get_look_through", {})))
+    for payload in (rest.json(), mcp):
+        assert [(p["plan_type"], p["market_value"]) for p in payload["plan_audit"]] == [("regular", None)]
+        assert payload["regular_plan_value"] is None
+        assert payload["estimated_annual_commission_drag"] is None
+        assert payload["all_direct"] is False
+        assert payload["plan_audit_notes"][1] == "The Regular total leaves out 1 fund with no price."
+
+
+def test_plan_audit_sends_published_ratios_over_rest_and_mcp(tmp_path: Path) -> None:
+    cfg = Config.load(data_dir=tmp_path / "data", config_dir=tmp_path / "cfg")
+    cfg.ensure_dirs()
+    migrate(cfg.db_path)
+    conn = connect_rw(cfg.db_path)
+    with conn:
+        conn.execute(
+            "INSERT INTO pans (pan, label, is_primary, created_at) "
+            "VALUES ('ABCDE1234F', 'Me', 1, '2026-01-01')"
+        )
+        acc = conn.execute(
+            "INSERT INTO accounts (kind, institution, external_id, owner_pan, created_at) "
+            "VALUES ('mf_folio', 'Sample AMC', 'F1', 'ABCDE1234F', '2026-01-01')"
+        ).lastrowid
+        fund = conn.execute(
+            "INSERT INTO instruments (kind, isin, name) VALUES "
+            "('mutual_fund', 'INF000A02011', 'Sample Fund - Regular Plan - Growth')"
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO ledger_events (event_type, account_id, instrument_id, trade_date, quantity, "
+            "price, amount, fees, source_kind, dedup_key, created_at) "
+            "VALUES ('BUY', ?, ?, '2026-04-10', '10', '80', '800', '0', 'manual', 'u1', '2026-04-10')",
+            (acc, fund),
+        )
+        conn.execute(
+            "INSERT INTO prices (instrument_id, as_of, source, price, currency) "
+            "VALUES (?, ?, 'amfi_nav', '10000', 'INR')",
+            (fund, today_ist().isoformat()),
+        )
+        conn.execute(
+            "INSERT INTO fund_expense_ratios (scheme_code, isin, ter_regular, ter_direct, ter_date, "
+            "fetched_at) VALUES ('1', 'INF000A02011', '1.20', '0.60', ?, '2026-01-01')",
+            (today_ist().isoformat(),),
+        )
+    sess = create_session(conn, scope="full")
+    conn.close()
+
+    client = TestClient(create_app(cfg), base_url="https://localhost")
+    client.cookies.set(session_cookie_name(cfg), sess.session_id)
+    rest = client.get("/api/analytics/look-through")
+    assert rest.status_code == 200
+    mcp = _tool_payload(asyncio.run(create_mcp_server(cfg).call_tool("get_look_through", {})))
+    for payload in (rest.json(), mcp):
+        row = payload["plan_audit"][0]
+        assert (
+            row["regular_ter"],
+            row["direct_ter"],
+            row["ter"],
+            row["ter_date"],
+            row["estimated_annual_drag"],
+            row["cost_note"],
+        ) == ("1.20", "0.60", "1.20", today_ist().isoformat(), "600.00", None)
+        assert payload["estimated_annual_commission_drag"] == "600.00"
+        assert payload["expense_ratio_source"]["newest_date"] == today_ist().isoformat()
 
 
 def test_mcp_enhancements_pan_resolution_family_tax_and_filters(tmp_path: Path) -> None:
@@ -260,18 +358,22 @@ def test_mcp_enhancements_pan_resolution_family_tax_and_filters(tmp_path: Path) 
     assert len(lt["sector_allocation"]) >= 1
     assert len(lt["market_cap_allocation"]) >= 1
     assert len(lt["plan_audit"]) >= 5
+    assert {p["plan_type"] for p in lt["plan_audit"]} == {"regular", "direct"}
+    assert all(p["estimated_annual_drag"] is None for p in lt["plan_audit"])
+    assert lt["estimated_annual_commission_drag"] is None and lt["all_direct"] is False
+    assert lt["plan_audit_notes"] == ["Expense ratios are missing, so the yearly extra cost isn't known."]
     assert len(lt["high_overlap_pairs"]) >= 1
     assert "sector" in lt["underlying_stocks"][0] and "via_names" in lt["underlying_stocks"][0]
     assert lt["total_value"] is not None and lt["covered_value"] is not None
     assert lt["base_description"] and lt["coverage_description"]
 
     # 5. Enriched holdings & lots (with tax_term, days_to_ltcg, market_value)
-    holdings = _tool_payload(asyncio.run(mcp.call_tool("get_holdings", {"bucket": "stocks"})))
+    holdings = _tool_payload(asyncio.run(mcp.call_tool("get_holdings", {"bucket": "stocks"})))["rows"]
     assert len(holdings) >= 1
     assert all("sector" in h and "unrealized_gain" in h and "owner_pans" in h for h in holdings)
     assert all(all(p.startswith("******") for p in h["owner_pans"]) for h in holdings)
 
-    lots = _tool_payload(asyncio.run(mcp.call_tool("get_lots", {"bucket": "mutual_funds"})))
+    lots = _tool_payload(asyncio.run(mcp.call_tool("get_lots", {"bucket": "mutual_funds"})))["rows"]
     assert len(lots) >= 1
     first_lot = lots[0]
     assert {"owner_pan", "account_label", "tax_term", "tax_section", "days_to_ltcg", "market_value", "unrealized_gain"}.issubset(
@@ -280,13 +382,13 @@ def test_mcp_enhancements_pan_resolution_family_tax_and_filters(tmp_path: Path) 
     assert first_lot["owner_pan"] in ("******234F", "******678K")
 
     # 6. list_events filtering, offset pagination, and date validation
-    divs = _tool_payload(asyncio.run(mcp.call_tool("list_events", {"event_type": "DIVIDEND", "limit": 10})))
+    divs = _tool_payload(asyncio.run(mcp.call_tool("list_events", {"event_type": "DIVIDEND", "limit": 10})))["rows"]
     assert len(divs) >= 5 and all(e["event_type"] == "DIVIDEND" for e in divs)
     assert all("fees" in e and e["owner_pan"] in ("******234F", "******678K") for e in divs)
 
     divs_page2 = _tool_payload(
         asyncio.run(mcp.call_tool("list_events", {"event_type": "DIVIDEND", "limit": 2, "offset": 2}))
-    )
+    )["rows"]
     assert [e["id"] for e in divs_page2] == [e["id"] for e in divs[2:4]]
 
     target_inst = divs[0]["instrument_id"]
@@ -303,7 +405,7 @@ def test_mcp_enhancements_pan_resolution_family_tax_and_filters(tmp_path: Path) 
                 },
             )
         )
-    )
+    )["rows"]
     assert len(filtered) >= 1 and all(e["instrument_id"] == target_inst for e in filtered)
 
     with pytest.raises(ToolError, match="Invalid ISO date"):

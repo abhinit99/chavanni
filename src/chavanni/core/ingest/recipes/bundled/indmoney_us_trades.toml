@@ -1,0 +1,44 @@
+schema_version = 1
+id = "indmoney_us_trades"
+name = "INDmoney — US Stocks Transaction Report"
+broker = "INDmoney"
+report_name = "Transaction Report"
+status = "confirmed"
+file_kind = "xlsx"
+sheet = "Trades Report"
+kind = "shares_etf"
+currency = "USD"
+default_account = "INDmoney"
+download_hint = "INDmoney -> Settings -> Tax and other reports -> Download Report -> Other reports -> US Stocks -> Transaction Report"
+columns = [
+  "Trade Date",
+  "Ticker",
+  "Side",
+  "Quantity",
+  "($) Price",
+  "($) Amount",
+  "($) Commission",
+  "Status",
+  "Broker",
+]
+fields = [
+  "date",
+  "ticker",
+  "type",
+  "quantity",
+  "price",
+  "amount",
+  "fees",
+  "ignore",
+  "ignore",
+]
+type_source = "column"
+amount_basis = "before_charges"
+charges_are_credits = false
+
+[words]
+Buy = "buy"
+Sell = "sell"
+
+[status_words.Status]
+FILLED = "use"

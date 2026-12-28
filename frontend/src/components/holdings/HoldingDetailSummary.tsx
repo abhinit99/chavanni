@@ -1,6 +1,9 @@
 import { Plus } from "../ui/icons";
-import React from "react";
+import React, { useEffect, useState } from "react";
 import type { components } from "../../api/schema";
+import { apiJson } from "../../lib/api";
+import { todayIst } from "../../lib/istDate";
+import { currencySymbol } from "../../lib/manualEntry";
 import { QualityBadge } from "../common/QualityBadge";
 import { Money, ReturnBadge } from "../money/Money";
 import { unmatchedSectionTitle } from "../../lib/unmatched";
@@ -8,7 +11,431 @@ import { accountNameWithOwner } from "../../lib/pan";
 import { Fmv2018Panel } from "./Fmv2018Panel";
 import { SgbDetailsPanel } from "./SgbDetailsPanel";
 import { TaxClassPanel } from "./TaxClassPanel";
-import { Button, Callout } from "../ui";
+import { Button, Callout, Field, Input } from "../ui";
+import { eventTypeLabel, PRICE_SOURCE_LABELS } from "../../lib/labels";
+import { maskInrText } from "../../lib/privacy";
+const IndianListingControl: React.FC<{
+  instrumentId: number;
+  isin: string | null;
+  listingStatus: string;
+  indianListed: boolean | null;
+  onChanged: () => Promise<void>;
+}> = ({ instrumentId, isin, listingStatus, indianListed, onChanged }) => {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  if (listingStatus === "not_applicable") return null;
+
+  const isForeignIsin = Boolean(isin && !isin.toUpperCase().startsWith("IN"));
+
+  const save = async (next: boolean | null) => {
+    setBusy(true);
+    setErr(null);
+    try {
+      await apiJson(`/api/instruments/${instrumentId}/listing`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ indian_listed: next }),
+      });
+      await onChanged();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Could not update Indian listing status.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const label =
+    listingStatus === "listed_in_india"
+      ? "Listed in India"
+      : listingStatus === "not_listed_in_india"
+        ? "Not listed in India"
+        : "Listing not known";
+
+  return (
+    <div
+      className="p-3 rounded-box border border-rule bg-surface-sunken/50 space-y-2"
+      data-testid="indian-listing-control"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-sm">
+          <span className="font-medium text-ink">Indian exchange listing:</span>{" "}
+          <span className="text-ink-muted">{label}</span>
+        </div>
+        {!isForeignIsin && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              size="sm"
+              variant={listingStatus === "listed_in_india" ? "primary" : "secondary"}
+              disabled={busy || listingStatus === "listed_in_india"}
+              onClick={() => void save(true)}
+            >
+              Listed in India
+            </Button>
+            <Button
+              size="sm"
+              variant={listingStatus === "not_listed_in_india" ? "primary" : "secondary"}
+              disabled={busy || listingStatus === "not_listed_in_india"}
+              onClick={() => void save(false)}
+            >
+              Not listed
+            </Button>
+            {indianListed !== null && (
+              <Button size="sm" disabled={busy} onClick={() => void save(null)}>
+                Reset
+              </Button>
+            )}
+          </div>
+        )}
+      </div>
+      {err && <Callout tone="error">{err}</Callout>}
+    </div>
+  );
+};
+
+const CompanyShareControl: React.FC<{
+  instrumentId: number;
+  status: string;
+  onChanged: () => Promise<void>;
+}> = ({ instrumentId, status, onChanged }) => {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const save = async (companyShare: boolean) => {
+    setBusy(true);
+    setErr(null);
+    try {
+      await apiJson("/api/instruments/company-share/batch", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          answers: [{ instrument_id: instrumentId, company_share: companyShare }],
+        }),
+      });
+      await onChanged();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Could not save the answer.");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="p-3 rounded-box border border-rule bg-surface-sunken/50 space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-sm font-medium text-ink">Company share, or ETF or fund?</span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {([["company_share", true, "Company share"], ["fund", false, "ETF or fund"]] as const).map(
+            ([value, answer, label]) => (
+              <Button
+                key={value}
+                size="sm"
+                variant={status === value ? "primary" : "secondary"}
+                aria-pressed={status === value}
+                disabled={busy || status === value}
+                onClick={() => void save(answer)}
+              >
+                {label}
+              </Button>
+            )
+          )}
+        </div>
+      </div>
+      {err && <Callout tone="error">{err}</Callout>}
+    </div>
+  );
+};
+
+const MIN_PRICE_DATE = [1900, "01", "01"].join("-");
+
+const ManualPricePanel: React.FC<{
+  holding: components["schemas"]["HoldingDto"];
+  corporateActions: components["schemas"]["CorporateActionDto"][];
+  privacy: boolean;
+  openSignal: number;
+  containerRef?: React.RefObject<HTMLDivElement | null>;
+  onChanged: () => Promise<void>;
+}> = ({ holding, corporateActions, privacy, openSignal, containerRef, onChanged }) => {
+  const currency = (holding.currency || "INR").toUpperCase();
+  const isForeign = currency !== "INR";
+  const isManualPrice = holding.price_source === "manual";
+  const canManualPrice = holding.takes_manual_price;
+  // The price is saved; only the rate to turn it into rupees is missing.
+  const rateMissing = Boolean(holding.fx_missing_date);
+  const priceMissing =
+    canManualPrice && !rateMissing && holding.market_value === null && Number(holding.units) > 0;
+  // After a split or bonus, the price shown is no longer the one that was typed.
+  const splitSince = corporateActions.some(
+    (ca) =>
+      ["SPLIT", "BONUS"].includes(ca.action_kind) &&
+      ca.ex_date > (holding.price_date ?? "") &&
+      ca.ex_date <= todayIst()
+  );
+  const startFromTyped = isManualPrice && !splitSince;
+  const defaultDate = startFromTyped && holding.price_date ? holding.price_date : todayIst();
+  const defaultPrice = startFromTyped
+    ? (isForeign ? holding.native_latest_price : holding.latest_price) || ""
+    : "";
+  const [editing, setEditing] = useState(false);
+  const [asOf, setAsOf] = useState(() => defaultDate);
+  const [price, setPrice] = useState(() => defaultPrice);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    setEditing(false);
+    setErr(null);
+    setAsOf(defaultDate);
+    setPrice(defaultPrice);
+  }, [holding.instrument_id, defaultDate, defaultPrice]);
+
+  useEffect(() => {
+    if (openSignal > 0 && canManualPrice) {
+      setAsOf(defaultDate);
+      setPrice(defaultPrice);
+      setEditing(true);
+      setErr(null);
+    }
+  }, [openSignal, canManualPrice, defaultDate, defaultPrice]);
+
+  if (!isForeign && !editing && !isManualPrice && !priceMissing) return null;
+
+  const sym = currencySymbol(currency);
+  const sourceLabel = holding.price_source
+    ? (PRICE_SOURCE_LABELS[holding.price_source] ?? holding.price_source)
+    : null;
+
+  const savePrice = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setErr(null);
+    try {
+      await apiJson(`/api/instruments/${holding.instrument_id}/price`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ as_of: asOf, price: price.trim() }),
+      });
+      setEditing(false);
+      await onChanged();
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : "Could not save price.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const deleteManual = async () => {
+    if (!holding.price_date) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      await apiJson(
+        `/api/instruments/${holding.instrument_id}/price?as_of=${encodeURIComponent(holding.price_date)}`,
+        { method: "DELETE" }
+      );
+      setEditing(false);
+      await onChanged();
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : "Could not remove typed price.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div
+      ref={containerRef}
+      className="p-3 rounded-box border border-rule bg-surface space-y-2.5"
+      data-testid={isForeign ? "foreign-price-summary" : "manual-price-panel"}
+    >
+      {isForeign && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="space-y-0.5 min-w-0">
+            <div className="text-xs label-case tracking-wider font-semibold text-ink-muted">
+              Latest price ({currency})
+            </div>
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <span className="text-base font-semibold">
+                <Money
+                  value={holding.native_latest_price ?? null}
+                  currency={currency}
+                  privacy={privacy}
+                  decimals={2}
+                />
+              </span>
+              {holding.latest_price != null && (
+                <span className="text-xs text-ink-muted">
+                  (<Money value={holding.latest_price} privacy={privacy} decimals={2} />)
+                </span>
+              )}
+            </div>
+            <div className="text-xs text-ink-muted space-y-0.5">
+              {holding.price_date ? (
+                <div>
+                  Price date: <span className="font-mono-code">{holding.price_date}</span>
+                  {sourceLabel ? ` · ${sourceLabel}` : ""}
+                </div>
+              ) : rateMissing ? null : (
+                <div>No price stored</div>
+              )}
+              {rateMissing && (
+                <div>
+                  No {currency} exchange rate for{" "}
+                  <span className="font-mono-code">{holding.fx_missing_date}</span>, so there is no
+                  rupee value.
+                </div>
+              )}
+              {holding.fx_rate_date && (
+                <div>
+                  FX rate:{" "}
+                  <span className="font-mono-code">
+                    {holding.fx_rate ? `1 ${currency} = ₹${Number(holding.fx_rate).toFixed(2)}` : "—"}
+                  </span>{" "}
+                  (<span className="font-mono-code">{holding.fx_rate_date}</span>)
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="space-y-0.5 min-w-0">
+            <div
+              className="text-xs label-case tracking-wider font-semibold text-ink-muted"
+              title="Each session's close is converted at that session's SBI rate, so this can differ from the rupee value change when today's rate moves."
+            >
+              Day&apos;s change
+            </div>
+            <div className="text-base font-semibold">
+              {holding.day_change !== null ? (
+                <Money
+                  value={holding.day_change}
+                  privacy={privacy}
+                  decimals={2}
+                  signed
+                  showArrow
+                  pct={holding.day_change_pct}
+                  wrapPct
+                />
+              ) : (
+                <span className="text-ink-muted">—</span>
+              )}
+            </div>
+            {holding.native_day_change != null && (
+              <div className="text-xs text-ink-muted">
+                <Money
+                  value={holding.native_day_change}
+                  currency={currency}
+                  privacy={privacy}
+                  decimals={2}
+                  signed
+                  showArrow
+                  pct={holding.native_day_change_pct}
+                  wrapPct
+                />
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {!isForeign && isManualPrice && !editing && (
+        <div className="text-xs text-ink-muted">
+          Typed price:{" "}
+          <span className="font-semibold text-ink">
+            <Money value={holding.latest_price} privacy={privacy} decimals={2} />
+          </span>
+          {holding.price_date ? (
+            <>
+              {" "}
+              on <span className="font-mono-code">{holding.price_date}</span>
+            </>
+          ) : null}
+        </div>
+      )}
+
+      {!isForeign && priceMissing && !editing && (
+        <div className="text-xs text-ink-muted">No price stored</div>
+      )}
+
+      {canManualPrice && !editing && (
+        <div className="flex flex-wrap items-center gap-2 pt-0.5">
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => {
+              setErr(null);
+              setEditing(true);
+            }}
+          >
+            {holding.price_date || rateMissing ? "Enter price by hand" : "Set price"}
+          </Button>
+          {holding.price_source === "manual" && holding.price_date && (
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => void deleteManual()}>
+              Remove typed price
+            </Button>
+          )}
+        </div>
+      )}
+
+      {canManualPrice && editing && (
+        <form onSubmit={savePrice} className="space-y-2 pt-1 border-t border-rule">
+          <div className="text-xs font-semibold text-ink">
+            Enter closing price ({currency})
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <Field label="Price date">
+              <Input
+                type="date"
+                required
+                min={MIN_PRICE_DATE}
+                max={todayIst()}
+                value={asOf}
+                onChange={(e) => setAsOf(e.target.value)}
+              />
+            </Field>
+            <Field label={`Closing price (${sym})`}>
+              <Input
+                type="text"
+                inputMode="decimal"
+                required
+                placeholder="0.00"
+                value={price}
+                onChange={(e) => setPrice(e.target.value)}
+              />
+            </Field>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="submit" size="sm" variant="primary" disabled={busy}>
+              {busy ? "Saving…" : "Save price"}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              disabled={busy}
+              onClick={() => {
+                setEditing(false);
+                setErr(null);
+              }}
+            >
+              Cancel
+            </Button>
+            {holding.price_source === "manual" && holding.price_date && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={busy}
+                onClick={() => void deleteManual()}
+              >
+                Remove typed price
+              </Button>
+            )}
+          </div>
+        </form>
+      )}
+      {err && <Callout tone="error">{err}</Callout>}
+    </div>
+  );
+};
+
 export const HoldingDetailSummary: React.FC<{
   detail: components["schemas"]["HoldingDetailResponse"];
   privacy: boolean;
@@ -20,6 +447,8 @@ export const HoldingDetailSummary: React.FC<{
   taxClassRef: React.RefObject<HTMLDivElement | null>;
   fmvRef: React.RefObject<HTMLDivElement | null>;
   fmvEditSignal: number;
+  priceRef?: React.RefObject<HTMLDivElement | null>;
+  priceEditSignal?: number;
   onSgbDetailsChanged: (instrumentId: number, payload: Record<string, string>) => Promise<void>;
   onTaxClassChanged: () => Promise<void>;
   onFmvChanged: () => Promise<void>;
@@ -36,12 +465,17 @@ export const HoldingDetailSummary: React.FC<{
   taxClassRef,
   fmvRef,
   fmvEditSignal,
+  priceRef,
+  priceEditSignal = 0,
   onSgbDetailsChanged,
   onTaxClassChanged,
   onFmvChanged,
   onQuickAddTransaction,
   ownerByAccount = new Map(),
-}) => (
+}) => {
+  const holdingCcy = (detail.holding.currency || "INR").toUpperCase();
+  const isForeign = holdingCcy !== "INR";
+  return (
   <>
           <div className="grid grid-cols-2 gap-3 p-3.5 rounded-box border border-rule bg-surface">
             <div className="space-y-0.5 min-w-0">
@@ -62,6 +496,16 @@ export const HoldingDetailSummary: React.FC<{
                   <Money value={detail.holding.market_value} privacy={privacy} decimals={2} />
                 )}
               </div>
+              {isForeign && !isSoldOut && detail.holding.native_market_value != null && (
+                <div className="text-xs text-ink-muted">
+                  <Money
+                    value={detail.holding.native_market_value}
+                    currency={holdingCcy}
+                    privacy={privacy}
+                    decimals={2}
+                  />
+                </div>
+              )}
             </div>
             <div className="space-y-0.5 min-w-0">
               <div className="text-xs label-case tracking-wider font-semibold text-ink-muted">
@@ -89,6 +533,48 @@ export const HoldingDetailSummary: React.FC<{
                   />
                 )}
               </div>
+              {isForeign && !isSoldOut && detail.holding.native_unrealized_gain != null && (
+                <div className="text-xs text-ink-muted">
+                  <Money
+                    value={detail.holding.native_unrealized_gain}
+                    currency={holdingCcy}
+                    privacy={privacy}
+                    decimals={2}
+                    signed
+                    showArrow
+                    pct={detail.holding.native_unrealized_gain_pct}
+                    wrapPct
+                  />
+                </div>
+              )}
+              {isForeign &&
+                !isSoldOut &&
+                detail.holding.share_gain_inr != null &&
+                detail.holding.fx_gain_inr != null && (
+                  <div
+                    className="text-2xs text-ink-muted space-y-0.5 pt-0.5"
+                    data-testid="foreign-gain-split"
+                  >
+                    <div>
+                      Share price:{" "}
+                      <Money
+                        value={detail.holding.share_gain_inr}
+                        privacy={privacy}
+                        decimals={2}
+                        signed
+                      />
+                    </div>
+                    <div>
+                      Rupee (FX):{" "}
+                      <Money
+                        value={detail.holding.fx_gain_inr}
+                        privacy={privacy}
+                        decimals={2}
+                        signed
+                      />
+                    </div>
+                  </div>
+                )}
             </div>
             <div className="space-y-0.5 min-w-0">
               <div className="text-xs label-case tracking-wider font-semibold text-ink-muted">
@@ -108,6 +594,29 @@ export const HoldingDetailSummary: React.FC<{
                   <Money value={detail.holding.cost_basis} privacy={privacy} decimals={2} />
                 )}
               </div>
+              {isForeign && !isSoldOut && detail.holding.native_cost_basis != null && (
+                <div className="text-xs text-ink-muted">
+                  <Money
+                    value={detail.holding.native_cost_basis}
+                    currency={holdingCcy}
+                    privacy={privacy}
+                    decimals={2}
+                  />
+                  {detail.holding.native_avg_cost != null && (
+                    <span>
+                      {" "}
+                      (avg{" "}
+                      <Money
+                        value={detail.holding.native_avg_cost}
+                        currency={holdingCcy}
+                        privacy={privacy}
+                        decimals={2}
+                      />
+                      )
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
             <div className="space-y-0.5 min-w-0">
               <div className="text-xs label-case tracking-wider font-semibold text-ink-muted">
@@ -125,11 +634,22 @@ export const HoldingDetailSummary: React.FC<{
             </div>
           </div>
 
+          <ManualPricePanel
+            holding={detail.holding}
+            corporateActions={detail.corporate_actions}
+            privacy={privacy}
+            openSignal={priceEditSignal}
+            containerRef={priceRef}
+            onChanged={onFmvChanged}
+          />
+
 
 
           {detail.holding.quality_note && (
             <div role="note">
-              <Callout tone="info">{detail.holding.quality_note}</Callout>
+              <Callout tone="info">
+                {privacy ? maskInrText(detail.holding.quality_note) : detail.holding.quality_note}
+              </Callout>
             </div>
           )}
 
@@ -174,7 +694,9 @@ export const HoldingDetailSummary: React.FC<{
                 </p>
                 {detail.holding.bonus_stripping_note && (
                   <p className="mt-1 text-sm leading-snug">
-                    {detail.holding.bonus_stripping_note}
+                    {privacy
+                      ? maskInrText(detail.holding.bonus_stripping_note)
+                      : detail.holding.bonus_stripping_note}
                   </p>
                 )}
               </Callout>
@@ -235,7 +757,7 @@ export const HoldingDetailSummary: React.FC<{
                     {Number(sale.units).toLocaleString("en-IN", {
                       maximumFractionDigits: 4,
                     })}{" "}
-                    units ({sale.event_type}) · {accountNameWithOwner(sale.account_label, ownerByAccount.get(sale.account_id))}
+                    units ({eventTypeLabel(sale.event_type)}) · {accountNameWithOwner(sale.account_label, ownerByAccount.get(sale.account_id))}
                     <span className="block text-sm text-ink-muted">
                       {sale.cause}
                     </span>
@@ -256,6 +778,24 @@ export const HoldingDetailSummary: React.FC<{
             </Button>
           )}
 
+          {detail.listing_status && detail.listing_status !== "not_applicable" && (
+            <IndianListingControl
+              instrumentId={detail.holding.instrument_id}
+              isin={detail.holding.isin ?? null}
+              listingStatus={detail.listing_status}
+              indianListed={detail.indian_listed ?? null}
+              onChanged={onTaxClassChanged}
+            />
+          )}
+
+          {detail.foreign_company_share && (
+            <CompanyShareControl
+              instrumentId={detail.holding.instrument_id}
+              status={detail.foreign_company_share}
+              onChanged={onTaxClassChanged}
+            />
+          )}
+
           {(detail.fmv_2018_applicable ||
             detail.fmv_2018_01_31 !== null ||
             fmvMissingDetail) && (
@@ -274,4 +814,5 @@ export const HoldingDetailSummary: React.FC<{
             </div>
           )}
   </>
-);
+  );
+};

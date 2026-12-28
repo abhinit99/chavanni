@@ -117,11 +117,11 @@ class AuthRateLimits:
     def _now(self) -> float:
         return self._clock()
 
-    def set_clock(self, clock: Clock) -> None:
+    def set_clock(self, clock: Clock) -> None:  # noqa: V105 -- lets tests move time
         """Replace the time source (tests use a fixed, hand-advanced clock)."""
         self._clock = clock
 
-    def retry_after(self, action: str, address: str) -> int:
+    def retry_after(self, action: str, address: str) -> int:  # noqa: V105 -- tests read the wait here
         """Whole seconds the caller must wait; 0 if it may try now."""
         with self._lock:
             wait = max(
@@ -177,13 +177,6 @@ def _raise_limited(wait: int) -> None:
 def reserve_attempt(request: Request, action: str) -> None:
     """Refuse with `429` if locked, otherwise count this attempt before the slow check runs."""
     wait = auth_limits(request).begin_attempt(action, client_address(request))
-    if wait:
-        _raise_limited(wait)
-
-
-def refuse_if_limited(request: Request, action: str) -> None:
-    """Raise `429` with `Retry-After` while the caller (or everyone) is in a wait."""
-    wait = auth_limits(request).retry_after(action, client_address(request))
     if wait:
         _raise_limited(wait)
 

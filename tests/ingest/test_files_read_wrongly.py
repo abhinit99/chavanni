@@ -11,21 +11,35 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from chavanni.core.ingest.file_guidance import SUPPORTED_FORMATS, UnknownFileError
+from chavanni.core.ingest.file_guidance import (
+    SUPPORTED_FORMATS,
+    UnknownFileError,
+    decode_csv_text,
+)
 from chavanni.core.ingest.models import IngestionError
+from chavanni.core.ingest.parsers.csv_guard import decode_head_text
 from chavanni.core.ingest.parsers.mapped import analyze_mapping
 from chavanni.core.ingest.pipeline import commit_import, preview_import
 from chavanni.core.ingest.recipes.store import set_recipe_enabled
+from chavanni.core.ledger_export import export_ledger_archive
 from chavanni.core.review_queue import submit_external_file
 from chavanni.core.settings import create_mcp_token
 from chavanni.web.app import create_app
 from chavanni.web.auth import create_session, session_cookie_name
+from tests.support.app import client_for
 from tests.support.mfcentral_pdf_builder import (
     SyntheticScheme,
     SyntheticTxn,
     build_mfcentral_detailed_pdf,
 )
-from tests.support.statement_import_helpers import CHAV_HEADER, PAN, REL, setup
+from tests.support.statement_import_helpers import (
+    CHAV_HEADER,
+    INFY,
+    PAN,
+    REL,
+    ZERODHA_HEADER,
+    setup,
+)
 
 ORIGIN = {"Origin": "https://localhost"}
 BS_FILE = (
@@ -233,3 +247,137 @@ def test_an_unknown_file_in_to_review_can_be_fetched_matched_and_undone(db) -> N
     assert client.get("/api/review-items/1/file").status_code == 404
     undone = client.post("/api/review-items/1/undo", headers=ORIGIN)
     assert undone.json()["applied_result"]["undo"]["reversed_events"] == 2
+
+
+# 7. Numbers out of range -------------------------------------------------------------------------
+
+
+def _tradebook(quantity: str, price: str = "10") -> bytes:
+    row = f"INFY,{INFY},2026-01-05,NSE,EQ,buy,{quantity},{price},T1\n"
+    return (ZERODHA_HEADER + row).encode()
+
+
+def _dpc9(units: str) -> bytes:
+    return (
+        f"01~12081600~1208160012345678~{PAN}~01012026~31032026\n"
+        f"02~{INFY}~INFOSYS LTD~S1~0~EQ\n"
+        "03~01012026~Opening Balance~~~10.000\n"
+        f"04~05022026~MOVE Txn:1~C~{units}~15.000~~~~\n"
+        "05~31032026~Closing Balance~~~15.000\n"
+    ).encode()
+
+
+@pytest.mark.parametrize(
+    ("filename", "raw", "message"),
+    [
+        # An account number in the units column.
+        ("t.csv", _tradebook("1208160012345678"), "quantity for INFY on 2026-01-05"),
+        ("d.txt", _dpc9("1208160012345678"), "quantity for INFOSYS LTD on 2026-02-05"),
+        # Each number fits, but quantity times price doesn't.
+        ("t.csv", _tradebook("100000000000000"), "amount for INFY on 2026-01-05"),
+        ("d.txt", _dpc9("1e400"), "quantity for INFOSYS LTD"),
+        ("d.txt", _dpc9("1e999999"), "can't be read or is out of range"),
+        ("d.txt", _dpc9("1e-999999"), "can't be read or is out of range"),
+        ("d.txt", _dpc9("1e-61"), "quantity for INFOSYS LTD.*too many decimal places"),
+        # These fail in the parser's own arithmetic.
+        ("t.csv", _tradebook("1e-1000080"), "can't be read or is out of range"),
+        ("t.csv", _tradebook("1e30"), "can't be read or is out of range"),
+        ("d.txt", _dpc9("1e1000000"), "can't be read or is out of range"),
+    ],
+)
+def test_a_number_out_of_range_is_refused_with_a_message(
+    db, filename: str, raw: bytes, message: str
+) -> None:
+    with pytest.raises(IngestionError, match=message):
+        preview_import(db[1], raw, filename)
+
+
+def test_a_tax_charge_out_of_range_is_refused(db) -> None:
+    sale = SyntheticTxn(
+        date="10-Feb-2024",
+        description="Redemption",
+        amount="(1,000.00)",
+        units="(10.000)",
+        nav="100.0000",
+        balance="90.000",
+    )
+    stt = SyntheticTxn(date="10-Feb-2024", description="STT Paid", amount="1208160012345678.00")
+    with pytest.raises(IngestionError, match="STT for Parag Parikh"):
+        preview_import(db[1], _mfcentral(sale, stt, closing="90.000"), "mf.pdf")
+
+
+@pytest.mark.parametrize(
+    ("filename", "raw"),
+    [("t.csv", _tradebook("99999999999999", "9.99")), ("d.txt", _dpc9("999999999999999.999"))],
+)
+def test_the_largest_accepted_numbers_can_be_exported_and_read_back(
+    db, filename: str, raw: bytes
+) -> None:
+    cfg, conn = db
+    preview = preview_import(conn, raw, filename)
+    pans = {u.account_key: PAN for u in preview.unconfirmed_accounts}
+    assert commit_import(conn, cfg, preview, raw, pan_confirmations=pans).inserted_events == 1
+    # The export reads its own file back and raises if it can't.
+    assert export_ledger_archive(conn)
+
+
+# 8. A file marked as UTF-8 with a damaged byte -----------------------------------------------
+
+NESTLE = "INE239A01024"
+BROKER_HEADING = "Dt,Company,ISIN No,B/S,Qty,Rate,Amt\n"
+
+
+def _marked_and_damaged(text: str) -> bytes:
+    """The text saved with the UTF-8 mark, each "?" swapped for a byte UTF-8 never uses."""
+    return text.encode("utf-8-sig").replace(b"?", b"\xff")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        ZERODHA_HEADER
+        + f"INFY,{INFY},2026-01-05,NSE,EQ,buy,1,10,T?1\n"
+        + f"NESTLÉ,{NESTLE},2026-01-06,NSE,EQ,buy,1,10,T2\n",
+        ROWS.replace("15005,0", "15005,?") + ROWS.removeprefix(CHAV_HEADER),
+        BROKER_HEADING.replace("Company", "Comp?ny") + f"05-01-2026,NESTLÉ,{NESTLE},B,1,10,10\n",
+        BROKER_HEADING + f"05-01-2026,Rel?ance,{REL},B,1,10,10\n",
+    ],
+    ids=["zerodha", "chavanni-csv", "unknown-heading", "unknown-row"],
+)
+def test_a_damaged_utf8_file_is_refused_and_says_which_line(db, text: str) -> None:
+    cfg, conn = db
+    raw = _marked_and_damaged(text)
+    line = 1 + next(i for i, row in enumerate(raw.splitlines()) if b"\xff" in row)
+
+    client = client_for(cfg, conn)
+    for url, name in (
+        ("/api/imports/preview", "trades.csv"),
+        ("/api/imports/preview", "trades.tsv"),
+        ("/api/imports/preview", "trades"),
+        ("/api/imports/mapping/plan", "trades.csv"),
+    ):
+        files = {"file": (name, raw, "text/csv")}
+        refused = client.post(url, files=files, headers=ORIGIN)
+        assert refused.status_code == 400, refused.text
+        assert refused.json()["detail"] == (
+            f"Line {line} has a damaged character. The file is marked as UTF-8 text, so "
+            "Chavanni won't guess at it. Download it again, or correct that line and save it "
+            "as UTF-8."
+        )
+
+
+def test_a_windows_1252_file_without_the_mark_can_still_be_matched_by_columns(db) -> None:
+    raw = BS_FILE.decode().replace("Reliance", "NESTLÉ").encode("cp1252")
+    mapping = dict(analyze_mapping(db[1], raw, "trades.csv")["mapping"])
+    mapping.update(kind="shares_etf", account_name="Broker", date_order="dmy")
+    rows = preview_import(db[1], raw, "trades.csv", mapping=mapping).diff_events
+    assert [r.instrument_name for r in rows] == ["NESTLÉ", "NESTLÉ"]
+
+
+def test_a_marked_file_damaged_or_cut_short_is_still_recognised_by_its_start() -> None:
+    whole = (BROKER_HEADING + "05-01-2026,NESTLÉ\n").encode("utf-8-sig")
+    inside_a_letter = len(whole) - 2
+    damaged = _marked_and_damaged(BROKER_HEADING + "?\n")
+    for raw, size in ((whole, inside_a_letter), (damaged, len(damaged))):
+        for decode in (decode_csv_text, decode_head_text):
+            assert decode(raw, max_bytes=size).startswith(BROKER_HEADING)

@@ -111,12 +111,6 @@ def write_active_mode(config: Config, mode: str) -> None:
         ) from exc
 
 
-def sample_data_dir(config: Config) -> Path:
-    if config.sample_mode:
-        return config.data_dir
-    return config.data_dir / SAMPLE_DIRNAME
-
-
 def sample_config(config: Config) -> Config:
     """The derived Config for the disposable sample data set, with its own folders and key."""
     if config.sample_mode:
@@ -132,10 +126,6 @@ def sample_config(config: Config) -> Config:
         locks_dir=sdir / "locks",
         sample_mode=True,
     )
-
-
-def is_sample_config(config: Config) -> bool:
-    return bool(config.sample_mode)
 
 
 def guard_sample_write(config: Config, path: Path) -> Path:
@@ -330,18 +320,13 @@ def _drop_sample_folder(config: Config) -> None:
     shutil.rmtree(sdir)
 
 
-def drop_sample_database(config: Config) -> None:
-    """Delete the sample database and every derived sample file, only when the app made it."""
-    _drop_sample_folder(config)
-
-
 def _sample_is_usable(config: Config) -> bool:
     cfg = sample_config(config)
     if not _sample_marker_ok(cfg.data_dir):
         return False
     try:
         state = inspect_database(cfg.db_path)
-    except Exception:
+    except Exception:  # an unreadable sample is made again
         return False
     if not state.exists or state.is_new or state.version != SCHEMA_VERSION:
         return False
@@ -356,7 +341,7 @@ def _sample_is_usable(config: Config) -> bool:
             is not None
         )
         return str(problems) == "ok" and has_ledger
-    except sqlite3.Error:
+    except sqlite3.Error:  # an unreadable sample is made again
         return False
     finally:
         if conn is not None:
@@ -375,6 +360,16 @@ def ensure_sample_database(config: Config, *, fresh: bool = False) -> Config:
     cfg = sample_config(real_cfg)
     if not fresh and _sample_is_usable(real_cfg):
         cfg.ensure_dirs()
+        try:
+            from chavanni.core.seed_demo import refresh_sample_us_data
+
+            conn = connect_rw(cfg.db_path)
+            try:
+                refresh_sample_us_data(conn)
+            finally:
+                conn.close()
+        except Exception:
+            log.debug("Could not top up sample US prices/rates", exc_info=True)
         return cfg
     _check_sample_folder_for_creation(real_cfg)
     _drop_sample_folder(real_cfg)
@@ -384,17 +379,18 @@ def ensure_sample_database(config: Config, *, fresh: bool = False) -> Config:
         _write_sample_marker(real_cfg.data_dir / SAMPLE_DIRNAME)
         cfg.ensure_dirs()
         migrate(cfg.db_path)
-        from chavanni.core.seed_demo import seed_demo_data
+        from chavanni.core.seed_demo import add_sample_examples, seed_demo_data
 
         conn = connect_rw(cfg.db_path)
         try:
             seed_demo_data(conn)
+            add_sample_examples(conn, cfg)
         finally:
             conn.close()
     except Exception:
         try:
             _drop_sample_folder(real_cfg)
-        except Exception:
+        except Exception:  # report the first error, raised below
             pass
         raise
     return cfg
@@ -506,7 +502,7 @@ class DataModeController:
             except Exception:
                 try:
                     _drop_sample_folder(self.real_config)
-                except Exception:
+                except Exception:  # report the first error, raised below
                     pass
                 raise
             return "sample"
@@ -540,7 +536,7 @@ class DataModeController:
         try:
             if cache is not None:
                 cache.close()
-            drop_sample_database(self.real_config)
+            _drop_sample_folder(self.real_config)
             return "real"
         finally:
             with self._cond:

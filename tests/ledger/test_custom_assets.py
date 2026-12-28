@@ -35,6 +35,7 @@ from chavanni.core.ledger.engine import (
     replay_lots,
 )
 from chavanni.core.ledger.mutations import edit_event
+from chavanni.core.ledger.quality import MISSING_SPLIT_HINT
 from chavanni.core.tax.gains import realized_gains
 from chavanni.web.app import create_app
 from chavanni.web.auth import create_session, session_cookie_name
@@ -1102,19 +1103,7 @@ def test_custom_split_and_bonus_adjust_price_and_refuse_bad_valuation_and_archiv
         commit_import(conn_blank, cfg_blank, prev, data)
     assert "amount" in str(exc.value).lower()
 
-    def bad_valuation(rows):
-        for row in rows:
-            if row["event_type"] == "VALUATION":
-                row["price"] = "999"
-                break
-        else:
-            rows.append({**rows[0], "id": str(max(int(r["id"]) for r in rows) + 1), "event_type": "VALUATION", "quantity": "1", "price": "999", "amount": "1000"})
-
-    cfg_val, conn_val = setup(tmp_path / "archive_val")
-    conn = connect_rw(cfg_val.db_path)
-    _manual_val_client = TestClient(create_app(cfg_val), base_url="https://localhost")
-    conn.close()
-    # The archive helper test above needs a VALUATION row; build one through the API instead.
+    # A VALUATION row with a wrong price is refused too. Build the archive through the API.
     cfg_v, client_v = _api(tmp_path / "val_build")
     _manual(client_v, name="Val", event_type="BUY", trade_date="2025-01-01", quantity="1", price="10", amount="10")
     _manual(client_v, name="Val", event_type="VALUATION", trade_date="2025-02-01", quantity="1", amount="100")
@@ -1272,7 +1261,8 @@ def _equivalence_snapshot(
                 s.sell_date,
                 s.units,
                 s.event_type,
-                s.cause,
+                # Only a share can be short because of a split.
+                s.cause.removesuffix(f" {MISSING_SPLIT_HINT}"),
             )
             for s in compute_unmatched_sales(ledger, rep)
         )

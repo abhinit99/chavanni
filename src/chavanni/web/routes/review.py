@@ -18,12 +18,12 @@ from chavanni.core.ingest.models import (
     ColumnMappingSuggestedError,
     IngestionError,
     PasswordRequiredError,
+    PreviewOutdatedError,
     RecipeAmbiguousError,
 )
 from chavanni.core.ingest.parsers.mapped import MappingQuestionsError
 from chavanni.core.ingest.parsers.standard_statement import parse_standard_statement_dict
 from chavanni.core.ingest.pipeline.common import (
-    group_question_prompt,
     pan_confirmation_required,
     pan_required_message,
 )
@@ -46,7 +46,7 @@ from chavanni.core.review_queue import (
     reopen_review_item,
     undo_review_item,
 )
-from chavanni.core.secrets import mask_pan, mask_pran
+from chavanni.core.secrets import mask_pran
 from chavanni.web.auth import require_full_session
 from chavanni.web.presenters import _s
 from chavanni.web.routes.common import (
@@ -55,8 +55,10 @@ from chavanni.web.routes.common import (
     get_config,
     schedule_price_refresh_if_needed,
 )
+from chavanni.web.routes.imports import depository_group_dtos, settled_depository_dtos
 from chavanni.web.schemas import (
-    DepositoryGroupDto,
+    InstrumentMatchCandidateDto,
+    InstrumentMatchQuestionDto,
     ReviewApproveRequest,
     ReviewChangeSetPreviewDto,
     ReviewItemDetailDto,
@@ -67,7 +69,6 @@ from chavanni.web.schemas import (
     ReviewStatementDiffEventDto,
     ReviewStatementPreviewDto,
     ReviewStatementUnconfirmedAccountDto,
-    SettledDepositoryRowDto,
 )
 
 router = APIRouter()
@@ -85,6 +86,43 @@ def needs_columns_matched(exc: Exception) -> bool:
     return isinstance(
         exc, (ColumnMappingSuggestedError, MappingQuestionsError, RecipeAmbiguousError)
     )
+
+
+def _review_action_error(
+    exc: Exception, *, allow_corporate_action: bool = False
+) -> JSONResponse:
+    if isinstance(exc, ReviewItemNotFoundError):
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if isinstance(exc, PasswordRequiredError):
+        return JSONResponse(
+            status_code=400,
+            content={"detail": str(exc), "code": "password_required"},
+        )
+    if isinstance(exc, PreviewOutdatedError):
+        return JSONResponse(
+            status_code=409,
+            content={"detail": str(exc), "code": "preview_stale"},
+        )
+    if isinstance(exc, ReviewConflictError):
+        return JSONResponse(
+            status_code=409,
+            content={"detail": str(exc), "code": exc.code},
+        )
+    bad_types: tuple[type[Exception], ...] = (
+        ReviewQueueError,
+        IngestionError,
+        ChangeSetValidationError,
+    )
+    if allow_corporate_action:
+        bad_types += (CorporateActionError, CorporateActionNotFound, CorporateActionConflict)
+    if isinstance(exc, bad_types):
+        if needs_columns_matched(exc):
+            return JSONResponse(
+                status_code=400,
+                content={"detail": COLUMNS_MESSAGE, "code": "column_mapping_required"},
+            )
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    raise exc
 
 
 def _data_mode_gen(ctx: DataContextDep) -> str:
@@ -285,25 +323,8 @@ def api_preview_review_item(
             password=body.password,
             data_mode_generation=_data_mode_gen(ctx),
         )
-    except ReviewItemNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except PasswordRequiredError as exc:
-        return JSONResponse(
-            status_code=400,
-            content={"detail": str(exc), "code": "password_required"},
-        )
-    except ReviewConflictError as exc:
-        return JSONResponse(
-            status_code=409,
-            content={"detail": str(exc), "code": exc.code},
-        )
-    except (ReviewQueueError, IngestionError, ChangeSetValidationError) as exc:
-        if needs_columns_matched(exc):
-            return JSONResponse(
-                status_code=400,
-                content={"detail": COLUMNS_MESSAGE, "code": "column_mapping_required"},
-            )
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        return _review_action_error(exc)
 
     stmt_dto: ReviewStatementPreviewDto | None = None
     cs_dto: ReviewChangeSetPreviewDto | None = None
@@ -358,6 +379,7 @@ def api_preview_review_item(
                     account_key=int_to_opq.get(d.account_key, opaque_account_key(d.account_key)),
                     account_label=d.account_label,
                     instrument_name=d.instrument_name,
+                    instrument_kind=d.instrument_kind,
                     isin=d.isin,
                     event_type=d.event_type,
                     trade_date=d.trade_date.isoformat(),
@@ -365,42 +387,130 @@ def api_preview_review_item(
                     price=_s(d.price) or "0.00",
                     amount=_s(d.amount) or "0.00",
                     fees=_s(d.fees) or "0.00",
+                    currency=d.currency,
+                    fx_rate=format(d.fx_rate, "f") if d.fx_rate is not None else None,
+                    fx_date=d.fx_date.isoformat() if d.fx_date is not None else None,
+                    fx_source=d.fx_source,
+                    inr_amount=_s(d.inr_amount),
+                    fx_missing_date=(
+                        d.fx_missing_date.isoformat() if d.fx_missing_date is not None else None
+                    ),
+                    fx_not_fetched=d.fx_not_fetched,
+                    foreign_tax_withheld=(
+                        str(d.event.detail["foreign_tax_withheld"])
+                        if isinstance(d.event.detail, dict)
+                        and d.event.detail.get("foreign_tax_withheld") not in (None, "")
+                        else None
+                    ),
+                    dividend_tax_date=(
+                        str(d.event.detail["dividend_tax_date"])
+                        if isinstance(d.event.detail, dict)
+                        and d.event.detail.get("dividend_tax_date") not in (None, "")
+                        else None
+                    ),
+                    dividend_tax_country=(
+                        str(d.event.detail["dividend_tax_country"])
+                        if isinstance(d.event.detail, dict)
+                        and d.event.detail.get("dividend_tax_country") not in (None, "")
+                        else None
+                    ),
+                    rsu_vest_key=(
+                        redact_text(str(d.event.detail["rsu_vest_key"]))
+                        if isinstance(d.event.detail, dict)
+                        and d.event.detail.get("rsu_vest_key") not in (None, "")
+                        else None
+                    ),
+                    linked_vest_key=(
+                        redact_text(str(d.event.detail["linked_vest_key"]))
+                        if isinstance(d.event.detail, dict)
+                        and d.event.detail.get("linked_vest_key") not in (None, "")
+                        else None
+                    ),
+                    vested_shares=(
+                        str(d.event.detail["vested_shares"])
+                        if isinstance(d.event.detail, dict)
+                        and d.event.detail.get("vested_shares") not in (None, "")
+                        else None
+                    ),
+                    withheld_shares=(
+                        str(d.event.detail["withheld_shares"])
+                        if isinstance(d.event.detail, dict)
+                        and d.event.detail.get("withheld_shares") not in (None, "")
+                        else None
+                    ),
+                    salary_tax_withheld=(
+                        str(d.event.detail["salary_tax_withheld"])
+                        if isinstance(d.event.detail, dict)
+                        and d.event.detail.get("salary_tax_withheld") not in (None, "")
+                        else None
+                    ),
+                    employer_tax_inr_per_share=(
+                        str(d.event.detail["employer_tax_inr_per_share"])
+                        if isinstance(d.event.detail, dict)
+                        and d.event.detail.get("employer_tax_inr_per_share") not in (None, "")
+                        else None
+                    ),
+                    grant_number=(
+                        redact_text(str(d.event.detail["grant_number"]))
+                        if isinstance(d.event.detail, dict)
+                        and d.event.detail.get("grant_number") not in (None, "")
+                        else None
+                    ),
+                    vest_date=(
+                        str(d.event.detail["vest_date"])
+                        if isinstance(d.event.detail, dict)
+                        and d.event.detail.get("vest_date") not in (None, "")
+                        else None
+                    ),
+                    vest_period=(
+                        redact_text(str(d.event.detail["vest_period"]))
+                        if isinstance(d.event.detail, dict)
+                        and d.event.detail.get("vest_period") not in (None, "")
+                        else None
+                    ),
                 )
                 for d in prev.diff_events
             ],
-            depository_groups=[
-                DepositoryGroupDto(
-                    group_key=grp_int_to_opq.get(g.group_key, opaque_group_key(g.group_key)),
-                    pan=mask_pan(g.pan) if g.pan else None,
-                    instrument_key=g.instrument_key,
-                    instrument_name=g.instrument_name,
-                    isin=g.isin,
-                    row_indices=list(g.row_indices),
-                    add_units=f"{g.add_units:.4f}",
-                    skip_units=f"{g.skip_units:.4f}",
-                    question_kind=g.question_kind,
-                    needs_answer=g.needs_answer,
-                    reason=redact_text(g.reason),
-                    has_broker_trades=g.has_broker_trades,
-                    question_prompt=group_question_prompt(g) if g.needs_answer else None,
-                    suggested_answer=g.suggested_answer,
-                    add_keeps_cost=g.add_keeps_cost,
+            depository_groups=depository_group_dtos(
+                prev.depository_groups,
+                lambda k: grp_int_to_opq.get(k, opaque_group_key(k)),
+            ),
+            settled_depository=settled_depository_dtos(
+                prev.settled_depository, redact_reason=True
+            ),
+            instrument_questions=[
+                InstrumentMatchQuestionDto(
+                    instrument_key=q.instrument_key,
+                    ticker=q.ticker,
+                    incoming_name=q.incoming_name,
+                    incoming_isin=q.incoming_isin,
+                    kind=q.kind,
+                    question_kind=q.question_kind,
+                    prompt=redact_text(q.prompt),
+                    candidate_instrument_id=q.candidate_instrument_id,
+                    candidate_name=q.candidate_name,
+                    candidate_isin=q.candidate_isin,
+                    candidate_exchange=q.candidate_exchange,
+                    candidates=[
+                        InstrumentMatchCandidateDto(
+                            instrument_id=c.instrument_id,
+                            name=c.name,
+                            ticker=c.ticker,
+                            isin=c.isin,
+                            exchange=c.exchange,
+                            currency=c.currency,
+                        )
+                        for c in q.candidates
+                    ],
+                    blocking=q.blocking,
+                    row_count=q.row_count,
                 )
-                for g in prev.depository_groups
+                for q in prev.instrument_questions
             ],
-            settled_depository=[
-                SettledDepositoryRowDto(
-                    event_id=st.event_id,
-                    account_label=st.account_label,
-                    event_type=st.event_type,
-                    trade_date=st.trade_date.isoformat(),
-                    quantity=f"{st.quantity:.4f}",
-                    settled_quantity=f"{st.settled_quantity:.4f}",
-                    remainder=f"{st.remainder:.4f}",
-                    reason=redact_text(st.reason),
-                )
-                for st in prev.settled_depository
-            ],
+            foreign_isin_rupee_confirmation_needed=bool(
+                prev.foreign_isin_rupee_confirmation_needed
+            ),
+            foreign_isin_instruments=list(prev.foreign_isin_instruments),
             auto_apply_reasons=list(res.get("auto_apply_reasons") or []),
             warnings=list(prev.warnings),
         )
@@ -454,32 +564,8 @@ def api_approve_review_item(
             password=body.password,
             data_mode_generation=_data_mode_gen(ctx),
         )
-    except ReviewItemNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except PasswordRequiredError as exc:
-        return JSONResponse(
-            status_code=400,
-            content={"detail": str(exc), "code": "password_required"},
-        )
-    except ReviewConflictError as exc:
-        return JSONResponse(
-            status_code=409,
-            content={"detail": str(exc), "code": exc.code},
-        )
-    except (
-        ReviewQueueError,
-        IngestionError,
-        ChangeSetValidationError,
-        CorporateActionError,
-        CorporateActionNotFound,
-        CorporateActionConflict,
-    ) as exc:
-        if needs_columns_matched(exc):
-            return JSONResponse(
-                status_code=400,
-                content={"detail": COLUMNS_MESSAGE, "code": "column_mapping_required"},
-            )
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        return _review_action_error(exc, allow_corporate_action=True)
     schedule_price_refresh_if_needed(cfg, conn)
     return ReviewItemDetailDto(**_mask_detail_choices(conn, item_id, data))
 

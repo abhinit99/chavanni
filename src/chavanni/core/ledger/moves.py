@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from decimal import ROUND_DOWN, Decimal, localcontext
 
+from chavanni.core.labels import join_notes as _join_notes_local
 from chavanni.core.ledger.cash import CASH_LEDGER_KINDS
 from chavanni.core.ledger.models import (
     ZERO,
@@ -38,12 +39,13 @@ from chavanni.core.ledger.settlement import (
 )
 
 
-def _join_notes_local(*notes: str | None) -> str | None:
-    kept = [n for n in notes if n]
-    return " ".join(kept) if kept else None
+def split_fill_value(total: Decimal, slice_units: Sequence[Decimal]) -> list[Decimal]:
+    """Split a fill amount/fee/STT across slices by quantity, losing no paise.
 
-
-def _split_value(total: Decimal, slice_units: Sequence[Decimal]) -> list[Decimal]:
+    Every slice except the last is rounded to paise; the last slice (the delivered remainder when
+    there is one, otherwise the last intraday pair slice) takes the rounding difference, so the
+    slices always add up to ``total`` exactly.
+    """
     total_qty = sum(slice_units, ZERO)
     if not slice_units:
         return []
@@ -67,8 +69,10 @@ def _split_value(total: Decimal, slice_units: Sequence[Decimal]) -> list[Decimal
 _UNIT_QUANTUM = Decimal("0.00000001")
 
 
-def _split_units(total: Decimal, weights: Sequence[Decimal]) -> list[Decimal]:
-    """Split ``total`` units in proportion to ``weights``, rounded down to 8 decimals.
+def _split_units(
+    total: Decimal, weights: Sequence[Decimal], *, quantum: Decimal = _UNIT_QUANTUM
+) -> list[Decimal]:
+    """Split units in proportion to the weights, rounding down to the given precision.
 
     The last slice takes the exact remaining quantity, so the parts always add up to ``total``.
     """
@@ -85,7 +89,7 @@ def _split_units(total: Decimal, weights: Sequence[Decimal]) -> list[Decimal]:
         ctx.prec = 60
         for weight in weights[:-1]:
             part = (total * weight / weight_total).quantize(
-                _UNIT_QUANTUM, rounding=ROUND_DOWN
+                quantum, rounding=ROUND_DOWN
             )
             if part < ZERO:
                 part = ZERO
@@ -120,16 +124,24 @@ _MERGER_BLOCKED_WORDS_RE = re.compile(
 
 @dataclass(frozen=True, slots=True)
 class EventPairMatches:
-    """Outgoing -> incoming event ids matched between accounts/folios (one-to-one)."""
+    """Each debit links to one credit. Keep all sources of each credit together."""
 
     out_to_in: dict[int, int] = field(default_factory=dict)
-    in_to_out: dict[int, int] = field(default_factory=dict)
-    # out event id -> "own_transfer" | "fund_merger"
     kinds: dict[int, str] = field(default_factory=dict)
+    in_to_outs: dict[int, tuple[int, ...]] = field(init=False)
 
-    @property
-    def matched_event_ids(self) -> set[int]:
-        return set(self.out_to_in) | set(self.in_to_out)
+    def __post_init__(self) -> None:
+        sources: dict[int, list[int]] = defaultdict(list)
+        for out_id, in_id in self.out_to_in.items():
+            sources[in_id].append(out_id)
+        object.__setattr__(self, "in_to_outs", {k: tuple(v) for k, v in sources.items()})
+
+    def slice_key(self, out_id: int) -> int:
+        # An own transfer and a merger can claim the same credit. They historically
+        # share one slot, with the last debit replayed supplying the slices.
+        if self.kinds.get(out_id) == "nps_scheme_change":
+            return out_id
+        return self.in_to_outs[self.out_to_in[out_id]][-1]
 
 
 def row_words(ev: LedgerEvent) -> str:
@@ -278,7 +290,6 @@ def match_own_transfers(ledger: Ledger, cutoff: date | None = None) -> EventPair
     pairs = mutual_unique(outs, ins, accepts)
     result = EventPairMatches(
         out_to_in=pairs,
-        in_to_out={in_id: out_id for out_id, in_id in pairs.items()},
         kinds={out_id: "own_transfer" for out_id in pairs},
     )
     ledger.memo[key] = result
@@ -397,7 +408,7 @@ def match_fund_mergers(ledger: Ledger, cutoff: date | None = None) -> EventPairM
     ) -> bool:
         if not accepts_base(lev, lacc, rev, racc):
             return False
-        a, b = abs(lev.amount), abs(rev.amount)
+        a, b = abs(lev.raw_amount), abs(rev.raw_amount)
         if a > ZERO and b > ZERO and abs(a - b) > max(a, b) * Decimal("0.01"):
             return False
         return True
@@ -432,7 +443,6 @@ def match_fund_mergers(ledger: Ledger, cutoff: date | None = None) -> EventPairM
     pairs = _drop_cycle_mergers(pairs, events_by_id)
     result = EventPairMatches(
         out_to_in=pairs,
-        in_to_out={in_id: out_id for out_id, in_id in pairs.items()},
         kinds={out_id: "fund_merger" for out_id in pairs},
     )
     ledger.memo[key] = result
@@ -440,11 +450,7 @@ def match_fund_mergers(ledger: Ledger, cutoff: date | None = None) -> EventPairM
 
 
 def match_nps_scheme_changes(ledger: Ledger, cutoff: date | None = None) -> EventPairMatches:
-    """Link the two rows of one NPS scheme change by their exact ``change_id``.
-
-    A scheme change is one TRANSFER_OUT and one TRANSFER_IN sharing a change_id. Units may differ
-    (different NAVs), so this never guesses from quantity/date/account; it links only the exact pair.
-    """
+    """Link each debit to the sole credit by change_id, never by dates or units."""
     cut = cutoff or ledger.as_of
     key = ("nps_scheme_change_matches", cut)
     cached = ledger.memo.get(key)
@@ -468,11 +474,11 @@ def match_nps_scheme_changes(ledger: Ledger, cutoff: date | None = None) -> Even
         groups[cid]["out" if ev.event_type == "TRANSFER_OUT" else "in"].append(ev)
     pairs: dict[int, int] = {}
     for group in groups.values():
-        if len(group["out"]) == 1 and len(group["in"]) == 1:
-            pairs[group["out"][0].id] = group["in"][0].id
+        if len(group["in"]) == 1:
+            for debit in group["out"]:
+                pairs[debit.id] = group["in"][0].id
     result = EventPairMatches(
         out_to_in=pairs,
-        in_to_out={in_id: out_id for out_id, in_id in pairs.items()},
         kinds={out_id: "nps_scheme_change" for out_id in pairs},
     )
     ledger.memo[key] = result
@@ -492,7 +498,6 @@ def move_matches(ledger: Ledger, cutoff: date | None = None) -> EventPairMatches
     pairs = {**own.out_to_in, **mergers.out_to_in, **nps.out_to_in}
     result = EventPairMatches(
         out_to_in=pairs,
-        in_to_out={in_id: out_id for out_id, in_id in pairs.items()},
         kinds={**own.kinds, **mergers.kinds, **nps.kinds},
     )
     ledger.memo[key] = result
@@ -531,6 +536,11 @@ def lot_sell_order_key(lot: OpenLot, selling_account_id: int) -> tuple[object, .
 
 
 _GIFT_WORDS_RE = re.compile(r"\b(?:gift|transmission)\b", re.IGNORECASE)
+
+
+def says_gift(ev: LedgerEvent) -> bool:
+    """Whether the row itself says it is a gift or an inheritance (`transfer_reason` or its words)."""
+    return _GIFT_WORDS_RE.search(row_words(ev)) is not None
 
 
 def unmatched_own_transfer_candidate(ledger: Ledger, ev: LedgerEvent) -> bool:
@@ -593,13 +603,10 @@ def acquisition_transfer_rules(
     own-account move. Matched own transfers add their rule in `carried_incoming_lots`, and an
     unmatched row with an own-account counterpart on record cites the own-account rule.
     """
+    if says_gift(ev):
+        return ("gift_or_inheritance",)
     detail = ev.detail if isinstance(ev.detail, dict) else {}
-    reason = detail.get("transfer_reason")
-    if reason in ("gift", "transmission"):
-        return ("gift_or_inheritance",)
     text = row_words(ev)
-    if _GIFT_WORDS_RE.search(text):
-        return ("gift_or_inheritance",)
     if ev.event_type == "SWITCH_IN_MERGER" or (
         ev.event_type == "TRANSFER_IN"
         and (detail.get("merger") or _MERGER_TEXT_RE.search(text))
@@ -642,6 +649,8 @@ class CarriedSlice:
     transfer_rule_ids: tuple[str, ...]
     statement_bonus_credit_id: int | None
     fifo_key: tuple[object, ...] = ()
+    cost_fx_missing_date: date | None = None
+    rsu_vest_key: str | None = None
 
     @classmethod
     def from_match(
@@ -683,6 +692,8 @@ class CarriedSlice:
             transfer_rule_ids=m.transfer_rule_ids,
             statement_bonus_credit_id=m.statement_bonus_credit_id,
             fifo_key=getattr(m, "fifo_key", ()),
+            cost_fx_missing_date=getattr(m, "cost_fx_missing_date", None),
+            rsu_vest_key=getattr(m, "rsu_vest_key", None),
         )
 
 
@@ -732,7 +743,47 @@ def incoming_main_lot(
             else None
         ),
         fifo_key=fifo_key,
+        cost_fx_missing_date=ev.fx_missing_date,
+        rsu_vest_key=(
+            str(ev.detail.get("rsu_vest_key")).strip() or None
+            if ev.event_type == "RSU_VEST"
+            and isinstance(ev.detail, dict)
+            and ev.detail.get("rsu_vest_key")
+            else None
+        ),
     )
+
+
+def _split_nps_units(qty: Decimal, weights: Sequence[Decimal]) -> list[Decimal]:
+    parts = _split_units(qty, weights)
+    if ZERO not in parts or qty <= ZERO or not all(weight > ZERO for weight in weights):
+        return parts
+    # Keep even a tiny purchase separate. Reserve one fractional unit per lot,
+    # then split the rest at fixed precision so FIFO subtraction leaves no dust.
+    quantum = Decimal("1e-12")
+    while quantum * len(weights) > qty:
+        quantum /= 10
+    rest = _split_units(qty - quantum * len(weights), weights, quantum=quantum)
+    return [quantum + part for part in rest]
+
+
+def incoming_sources(
+    matches: EventPairMatches,
+    events: Mapping[int, LedgerEvent],
+    credit_id: int,
+    qty: Decimal,
+) -> list[tuple[LedgerEvent, Decimal]]:
+    """Split the credit by rupees before splitting each source by its purchase units."""
+    ids = matches.in_to_outs[credit_id]
+    if len(ids) == 1 or matches.kinds.get(ids[-1]) != "nps_scheme_change":
+        # An own transfer and a merger can overlap. Keep the last match as before.
+        debit = events.get(ids[-1])
+        return [(debit, qty)] if debit is not None else []
+    debits = sorted(
+        (events[i] for i in ids), key=lambda ev: (ev.trade_date, ev.instrument_id)
+    )
+    weights = [Decimal(str(ev.detail["change_amount"])) for ev in debits]
+    return list(zip(debits, _split_nps_units(qty, weights), strict=True))
 
 
 def carried_incoming_lots(
@@ -763,7 +814,8 @@ def carried_incoming_lots(
     base_rules = tuple(
         dict.fromkeys((*acquisition_transfer_rules(ev, matched_move=True), pair_rule))
     )
-    if not slices:
+
+    def _fallback() -> list[OpenLot]:
         return [
             incoming_main_lot(
                 ev,
@@ -782,6 +834,9 @@ def carried_incoming_lots(
             )
         ]
 
+    if not slices:
+        return _fallback()
+
     slice_units = [sl.source_units for sl in slices]
     consumed_units = sum(slice_units, ZERO)
     effective_out_qty = out_qty if out_qty > ZERO else consumed_units
@@ -789,7 +844,10 @@ def carried_incoming_lots(
     weights = list(slice_units)
     if has_remainder:
         weights.append(effective_out_qty - consumed_units)
-    target_units = _split_units(qty, weights)
+    target_units = (
+        _split_nps_units(qty, weights) if match_kind == "nps_scheme_change"
+        else _split_units(qty, weights)
+    )
     entries: list[tuple[CarriedSlice | None, Decimal]] = []
     dropped: list[CarriedSlice] = []
     for idx, sl in enumerate(slices):
@@ -802,27 +860,11 @@ def carried_incoming_lots(
         if rem > ZERO:
             entries.append((None, rem))
     if not entries:
-        return [
-            incoming_main_lot(
-                ev,
-                instrument_id=instrument_id,
-                account_id=account_id,
-                owner_pan=owner_pan,
-                qty=qty,
-                amount=amount,
-                fees=fees,
-                facts=facts,
-                acq_date=acq_date,
-                split_date=split_date,
-                lot_id=ev.id,
-                transfer_rule_ids=base_rules,
-                statement_bonus_credit_id=None,
-            )
-        ]
+        return _fallback()
 
     unit_parts = [u for _sl, u in entries]
-    row_amount_parts = _split_value(amount, unit_parts)
-    row_fee_parts = _split_value(fees, unit_parts)
+    row_amount_parts = split_fill_value(amount, unit_parts)
+    row_fee_parts = split_fill_value(fees, unit_parts)
     row_cost_known = facts.cost_known
     row_acq_known = facts.acquired_known
     new_lots: list[OpenLot] = []
@@ -845,14 +887,21 @@ def carried_incoming_lots(
             cost = row_part_cost
             acq_fee = row_part_fee
             cost_known = True
+            lot_fx_missing_date = None
         elif sl is not None and sl.cost_known:
             cost = sl.cost_amount
             acq_fee = sl.fees
             cost_known = True
+            lot_fx_missing_date = None
         else:
             cost = row_part_cost
             acq_fee = row_part_fee
             cost_known = False
+            lot_fx_missing_date = (
+                ev.fx_missing_date
+                if ev.fx_missing_date is not None
+                else (sl.cost_fx_missing_date if sl is not None else None)
+            )
 
         if row_acq_known:
             lot_acq_date = acq_date
@@ -867,7 +916,10 @@ def carried_incoming_lots(
         note_parts: list[str | None] = []
         if sl is not None:
             if not cost_known:
-                note_parts.append(facts.note)
+                # Units sent with only a rate missing have a known cost and date, so the
+                # receiving row's "no cost or date" note would be wrong.
+                rate_only = ev.fx_missing_date is None and sl.cost_fx_missing_date is not None
+                note_parts.append(sl.quality_note if rate_only else facts.note)
             elif not row_cost_known:
                 note_parts.append(sl.quality_note)
             if not acquired_known and row_acq_known is False:
@@ -945,7 +997,6 @@ def carried_incoming_lots(
                 remaining_cost=cost,
                 remaining_fees=acq_fee,
                 is_sgb_primary=(sl.is_sgb_primary if sl is not None else False),
-                is_epf_taxable=False,
                 cost_known=cost_known,
                 acquired_known=acquired_known,
                 quality_note=quality_note,
@@ -964,6 +1015,8 @@ def carried_incoming_lots(
                 ),
                 fifo_key=(sl.fifo_key if sl is not None else ()),
                 queue_date=ev.trade_date,
+                cost_fx_missing_date=lot_fx_missing_date,
+                rsu_vest_key=(sl.rsu_vest_key if sl is not None else None),
             )
         )
     _keep_senders_order(new_lots)
@@ -1040,21 +1093,40 @@ def order_replay_groups(
 def build_matched_moves(
     matches: EventPairMatches,
     events_by_id: Mapping[int, LedgerEvent],
-    carried_slices: Mapping[int, list[CarriedSlice]],
+    carried_slices: Mapping[int, Sequence[CarriedSlice]],
     carry_moves: bool,
 ) -> tuple[MatchedMove, ...]:
-    """ReplayResult.matched_moves: dates/units/kind, covered units and known cost/date flags."""
+    """One move per debit, with separate coverage and quality for each NPS source."""
     out: list[MatchedMove] = []
     for out_id, in_id in matches.out_to_in.items():
         out_ev, in_ev = events_by_id.get(out_id), events_by_id.get(in_id)
         if out_ev is None or in_ev is None:
             continue
-        slices = carried_slices.get(in_id, [])
+        slices = carried_slices.get(matches.slice_key(out_id), [])
         out_qty = abs(out_ev.quantity)
         covered_units = sum((sl.source_units for sl in slices), ZERO)
         complete = carry_moves and bool(slices) and covered_units == out_qty
         known = complete and all(sl.cost_known for sl in slices)
         date_known = complete and all(sl.acquired_known for sl in slices)
+        fx_missing_dates = tuple(
+            sorted(
+                {
+                    sl.cost_fx_missing_date
+                    for sl in slices
+                    if getattr(sl, "cost_fx_missing_date", None) is not None
+                }
+            )
+        )
+        fx_missing_only = (
+            complete
+            and not known
+            and date_known
+            and bool(fx_missing_dates)
+            and all(
+                sl.cost_known or getattr(sl, "cost_fx_missing_date", None) is not None
+                for sl in slices
+            )
+        )
         out.append(
             MatchedMove(
                 out_event_id=out_id,
@@ -1065,10 +1137,11 @@ def build_matched_moves(
                 out_instrument_id=out_ev.instrument_id,
                 in_instrument_id=in_ev.instrument_id,
                 out_units=out_qty,
-                in_units=abs(in_ev.quantity),
                 cost_known=known,
                 acquired_known=date_known,
                 covered_units=covered_units,
+                fx_missing_only=fx_missing_only,
+                fx_missing_dates=fx_missing_dates,
             )
         )
     out.sort(key=lambda m: (m.out_date, m.in_date, m.out_event_id, m.in_event_id))

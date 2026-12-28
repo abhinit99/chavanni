@@ -20,7 +20,6 @@ type ReconcileRowDto = components["schemas"]["ReconcileRowDto"];
 type PossibleDoubleCountDto = components["schemas"]["PossibleDoubleCountDto"];
 type LookThroughResponse = components["schemas"]["LookThroughResponse"];
 type ImportFileDto = components["schemas"]["ImportFileDto"];
-type JobRunDto = components["schemas"]["JobRunDto"];
 type IncomeResponse = components["schemas"]["IncomeResponse"];
 type TaxLabelsResponse = components["schemas"]["TaxLabelsResponse"];
 type SettingsSummaryResponse = components["schemas"]["SettingsSummaryResponse"];
@@ -57,7 +56,6 @@ type TabPayload =
   | {
       tab: "inbox";
       imports: ImportFileDto[];
-      jobs: JobRunDto[];
       settingsSummary: SettingsSummaryResponse;
     }
   | {
@@ -66,7 +64,6 @@ type TabPayload =
       mcpTokens: McpTokenDto[];
       passkeys: PasskeyDto[];
       secretNames: string[];
-      jobs: JobRunDto[];
       sessions: SessionDto[];
       recoveryKeyStatus: RecoveryKeyStatusDto;
     };
@@ -204,12 +201,11 @@ async function fetchTabPayload(
     return { tab: "tax", income: incRes, gains: null, harvest: null, labels };
   }
   if (targetTab === "inbox") {
-    const [impList, jobList, setSum] = await Promise.all([
+    const [impList, setSum] = await Promise.all([
       apiJson<ImportFileDto[]>("/api/imports", reqInit),
-      apiJson<JobRunDto[]>("/api/jobs", reqInit),
       apiJson<SettingsSummaryResponse>("/api/settings/summary", reqInit),
     ]);
-    return { tab: "inbox", imports: impList, jobs: jobList, settingsSummary: setSum };
+    return { tab: "inbox", imports: impList, settingsSummary: setSum };
   }
   if (targetTab === "reconcile") {
     const [rec, doubles] = await Promise.all([
@@ -228,12 +224,11 @@ async function fetchTabPayload(
     );
     return { tab: "overlap", data: ltRes };
   }
-  const [setSum, tokList, pkList, secList, jobList, sessList, recStatus] = await Promise.all([
+  const [setSum, tokList, pkList, secList, sessList, recStatus] = await Promise.all([
     apiJson<SettingsSummaryResponse>("/api/settings/summary", reqInit),
     apiJson<McpTokenDto[]>("/api/settings/mcp-tokens", reqInit),
     apiJson<PasskeyDto[]>("/api/settings/passkeys", reqInit),
     apiJson<string[]>("/api/settings/secrets", reqInit),
-    apiJson<JobRunDto[]>("/api/jobs", reqInit),
     apiJson<SessionDto[]>("/api/settings/sessions", reqInit),
     apiJson<RecoveryKeyStatusDto>("/api/settings/recovery-key", reqInit),
   ]);
@@ -243,7 +238,6 @@ async function fetchTabPayload(
     mcpTokens: tokList,
     passkeys: pkList,
     secretNames: secList,
-    jobs: jobList,
     sessions: sessList,
     recoveryKeyStatus: recStatus,
   };
@@ -292,7 +286,6 @@ export function useLedgerData({
   const [doubleCounts, setDoubleCounts] = useState<PossibleDoubleCountDto[]>([]);
   const [lookThrough, setLookThrough] = useState<LookThroughResponse | null>(null);
   const [imports, setImports] = useState<ImportFileDto[]>([]);
-  const [jobs, setJobs] = useState<JobRunDto[]>([]);
   const [settingsSummary, setSettingsSummary] = useState<SettingsSummaryResponse | null>(null);
   const [mcpTokens, setMcpTokens] = useState<McpTokenDto[]>([]);
   const [passkeys, setPasskeys] = useState<PasskeyDto[]>([]);
@@ -319,7 +312,6 @@ export function useLedgerData({
 
   const epochRef = useRef(0);
   const loadedEpochsRef = useRef<Partial<Record<NavTab, number>>>({});
-  const loadedScopesRef = useRef<Partial<Record<NavTab, string>>>({});
   const retainedTabRef = useRef<{ tab: NavTab; epoch: number; scope: string } | null>(null);
   const metaEpochRef = useRef(-1);
   const metaRef = useRef<MetaResponse | null>(null);
@@ -327,6 +319,8 @@ export function useLedgerData({
   dataModeRef.current = dataMode;
   const ledgerVersionRef = useRef<string | null>(null);
   const pluginsVersionRef = useRef<string | null>(null);
+  const pluginsTokenRef = useRef<string | null>(null);
+  const [failedPluginsToken, setFailedPluginsToken] = useState<string | null>(null);
   const cacheRef = useRef<Map<string, CacheEntry>>(new Map());
   const cacheUnitsRef = useRef(0);
   const resetDataRef = useRef<() => void>(() => {});
@@ -431,7 +425,6 @@ export function useLedgerData({
           break;
         case "inbox":
           setImports(payload.imports);
-          setJobs(payload.jobs);
           setSettingsSummary(payload.settingsSummary);
           break;
         case "settings":
@@ -439,7 +432,6 @@ export function useLedgerData({
           setMcpTokens(payload.mcpTokens);
           setPasskeys(payload.passkeys);
           setSecretNames(payload.secretNames);
-          setJobs(payload.jobs);
           setSessions(payload.sessions);
           setRecoveryKeyStatus(payload.recoveryKeyStatus);
           break;
@@ -448,10 +440,6 @@ export function useLedgerData({
         loadedEpochsRef.current[targetTab] === epoch
           ? loadedEpochsRef.current
           : { ...loadedEpochsRef.current, [targetTab]: epoch };
-      loadedScopesRef.current =
-        loadedScopesRef.current[targetTab] === scope
-          ? loadedScopesRef.current
-          : { ...loadedScopesRef.current, [targetTab]: scope };
       setLoadedEpochs((prev) =>
         prev[targetTab] === epoch ? prev : { ...prev, [targetTab]: epoch }
       );
@@ -1024,10 +1012,6 @@ export function useLedgerData({
   ]);
 
   useEffect(() => {
-    return () => cancelPanPrefetch();
-  }, [selectedPan, selectedBucket, selectedPeriod, selectedFy, cancelPanPrefetch]);
-
-  useEffect(() => {
     const onContextChange = () => {
       const allowed =
         document.visibilityState !== "hidden" && window.innerWidth >= 640;
@@ -1156,35 +1140,28 @@ export function useLedgerData({
     }
   }, [refreshData, fetchForTab]);
 
-  const noteLedgerVersion = useCallback(
-    (version: string | null | undefined) => {
+  const noteVersionChange = useCallback(
+    (ref: { current: string | null }, version: string | null | undefined) => {
       if (!version) return;
-      if (ledgerVersionRef.current === null) {
-        ledgerVersionRef.current = version;
+      if (ref.current === null) {
+        ref.current = version;
         return;
       }
-      if (ledgerVersionRef.current === version) return;
-      ledgerVersionRef.current = version;
-      // Another tab, MCP or a scheduled job changed the ledger: mark every cached scope stale
-      // and revalidate the open page (and the overview badge data).
+      if (ref.current === version) return;
+      ref.current = version;
       void refreshAfterWrite();
     },
     [refreshAfterWrite]
   );
 
+  const noteLedgerVersion = useCallback(
+    (version: string | null | undefined) => noteVersionChange(ledgerVersionRef, version),
+    [noteVersionChange]
+  );
+
   const notePluginsVersion = useCallback(
-    (version: string | null | undefined) => {
-      if (!version) return;
-      if (pluginsVersionRef.current === null) {
-        pluginsVersionRef.current = version;
-        return;
-      }
-      if (pluginsVersionRef.current === version) return;
-      pluginsVersionRef.current = version;
-      // Scheduled or background plugin runs updated state/cards: revalidate open Overview & Data Health.
-      void refreshAfterWrite();
-    },
-    [refreshAfterWrite]
+    (version: string | null | undefined) => noteVersionChange(pluginsVersionRef, version),
+    [noteVersionChange]
   );
 
   useEffect(() => {
@@ -1198,14 +1175,15 @@ export function useLedgerData({
     setSyncing(true);
     setBannerError(null);
     try {
-      const res = await apiJson<{ summary?: { sync_benchmark?: { error?: string } } }>(
+      const res = await apiJson<{ failed_parts?: { label: string; error: string }[] }>(
         "/api/jobs/sync-all/run",
         { method: "POST" }
       );
       await refreshData();
-      if (res?.summary?.sync_benchmark?.error) {
+      const failed = res?.failed_parts ?? [];
+      if (failed.length > 0) {
         setBannerError(
-          `AMFI & NSE synced, but Nifty 50 benchmark failed: ${res.summary.sync_benchmark.error}`
+          `Some feeds couldn't be updated: ${failed.map((p) => `${p.label} (${p.error})`).join("; ")}. The others were synced.`
         );
       }
     } catch (e) {
@@ -1246,7 +1224,6 @@ export function useLedgerData({
     healthPromiseRef.current.clear();
     setDataEpoch(nextEpoch);
     loadedEpochsRef.current = {};
-    loadedScopesRef.current = {};
     retainedTabRef.current = null;
     setLoadedEpochs({});
     setRetainedTab(null);
@@ -1271,7 +1248,6 @@ export function useLedgerData({
     setDoubleCounts([]);
     setLookThrough(null);
     setImports([]);
-    setJobs([]);
     setSettingsSummary(null);
     setMcpTokens([]);
     setPasskeys([]);
@@ -1336,32 +1312,27 @@ export function useLedgerData({
   const scopedTab = tab !== "inbox" && tab !== "settings";
   const effectiveLoadedTabs: Partial<Record<NavTab, boolean>> = modeChanged
     ? {}
-    : {
-        overview:
-          (Boolean(loadedTabs.overview) || (tab === "overview" && Boolean(activePayload))) &&
-          isTabVisibleForEpoch("overview"),
-        holdings:
-          (Boolean(loadedTabs.holdings) || (tab === "holdings" && Boolean(activePayload))) &&
-          isTabVisibleForEpoch("holdings"),
-        health:
-          (Boolean(loadedTabs.health) || Boolean(healthEntry)) &&
-          isTabVisibleForEpoch("health"),
-        tax:
-          (Boolean(loadedTabs.tax) || (tab === "tax" && Boolean(activePayload))) &&
-          isTabVisibleForEpoch("tax"),
-        reconcile:
-          (Boolean(loadedTabs.reconcile) || (tab === "reconcile" && Boolean(activePayload))) &&
-          isTabVisibleForEpoch("reconcile"),
-        overlap:
-          (Boolean(loadedTabs.overlap) || (tab === "overlap" && Boolean(activePayload))) &&
-          isTabVisibleForEpoch("overlap"),
-        inbox:
-          (Boolean(loadedTabs.inbox) || (tab === "inbox" && Boolean(activePayload))) &&
-          isTabVisibleForEpoch("inbox"),
-        settings:
-          (Boolean(loadedTabs.settings) || (tab === "settings" && Boolean(activePayload))) &&
-          isTabVisibleForEpoch("settings"),
-      };
+    : (() => {
+        const out: Partial<Record<NavTab, boolean>> = {
+          health:
+            (Boolean(loadedTabs.health) || Boolean(healthEntry)) &&
+            isTabVisibleForEpoch("health"),
+        };
+        for (const t of [
+          "overview",
+          "holdings",
+          "tax",
+          "reconcile",
+          "overlap",
+          "inbox",
+          "settings",
+        ] as const) {
+          out[t] =
+            (Boolean(loadedTabs[t]) || (tab === t && Boolean(activePayload))) &&
+            isTabVisibleForEpoch(t);
+        }
+        return out;
+      })();
   const tabDataStaleForChoice =
     scopedTab &&
     effectiveLoadedTabs[tab] === true &&
@@ -1585,7 +1556,6 @@ export function useLedgerData({
   let shownDoubleCounts = reconcileVisible ? doubleCounts : [];
   let shownLookThrough = overlapVisible ? lookThrough : null;
   let shownImports = inboxVisible ? imports : [];
-  let shownJobs = inboxVisible || settingsVisible ? jobs : [];
   let shownSettingsSummary = inboxVisible || settingsVisible ? settingsSummary : null;
   let shownMcpTokens = settingsVisible ? mcpTokens : [];
   let shownPasskeys = settingsVisible ? passkeys : [];
@@ -1621,7 +1591,6 @@ export function useLedgerData({
         break;
       case "inbox":
         shownImports = activePayload.imports;
-        shownJobs = activePayload.jobs;
         shownSettingsSummary = activePayload.settingsSummary;
         break;
       case "settings":
@@ -1629,39 +1598,42 @@ export function useLedgerData({
         shownMcpTokens = activePayload.mcpTokens;
         shownPasskeys = activePayload.passkeys;
         shownSecretNames = activePayload.secretNames;
-        shownJobs = activePayload.jobs;
         shownSessions = activePayload.sessions;
         shownRecoveryKeyStatus = activePayload.recoveryKeyStatus;
         break;
     }
   }
 
-  if (modeChanged) {
-    shownOverview = null;
-    shownHoldings = [];
-    shownLots = [];
-    shownEvents = [];
-    shownUnmatchedSales = [];
-    shownHoldingsSummary = null;
-    shownGains = null;
-    shownHarvest = null;
-    shownIncome = null;
-    shownTaxLabels = null;
-    shownReconcileRows = [];
-    shownDoubleCounts = [];
-    shownLookThrough = null;
-    shownImports = [];
-    shownJobs = [];
-    shownSettingsSummary = null;
-    shownMcpTokens = [];
-    shownPasskeys = [];
-    shownSessions = [];
-    shownRecoveryKeyStatus = null;
-    shownSecretNames = [];
-  }
+  // Plugin cards older than the ledger are made again once, while Summary is open.
+  const pluginsToken =
+    (tab === "overview" &&
+      effectiveLoadedTabs.overview &&
+      !tabDataStaleForChoice &&
+      shownOverview?.plugins_refresh_token) ||
+    null;
+  useEffect(() => {
+    if (!pluginsToken || pluginsTokenRef.current === pluginsToken) return;
+    pluginsTokenRef.current = pluginsToken;
+    void (async () => {
+      try {
+        await apiJson("/api/extensions/plugins/refresh", { method: "POST" });
+        await refreshAfterWrite();
+      } catch {
+        // The card says it is out of date.
+      }
+      // Seen only if the page still has this token, so nothing was made again.
+      setFailedPluginsToken(pluginsToken);
+    })();
+  }, [pluginsToken, refreshAfterWrite]);
+  const pluginsRefresh = !pluginsToken
+    ? null
+    : pluginsToken === failedPluginsToken
+    ? ("failed" as const)
+    : ("updating" as const);
 
   return {
     meta: modeChanged ? null : meta,
+    pluginsRefresh,
     overview: shownOverview,
     dataHealth: shownHealth,
     holdings: shownHoldings,
@@ -1677,7 +1649,6 @@ export function useLedgerData({
     doubleCounts: shownDoubleCounts,
     lookThrough: shownLookThrough,
     imports: shownImports,
-    jobs: shownJobs,
     settingsSummary: shownSettingsSummary,
     mcpTokens: shownMcpTokens,
     passkeys: shownPasskeys,
@@ -1695,7 +1666,6 @@ export function useLedgerData({
     refreshAfterWrite,
     noteLedgerVersion,
     notePluginsVersion,
-    fetchTab: fetchForTab,
     prefetchBucket,
     cancelBucketPrefetch,
     prefetchPanChoices,

@@ -31,6 +31,7 @@ from chavanni.core.ingest.models import (
     ImportPreview,
     ImportResult,
     IngestionError,
+    ParsedInstrument,
     UndoDecision,
 )
 from chavanni.core.ingest.pipeline.commit import (
@@ -43,11 +44,11 @@ from chavanni.core.ingest.pipeline.undo import (
     _load_commit,
     reverse_import_in_transaction,
 )
-from chavanni.core.ledger.cash import FIXED_DEPOSIT_KIND
+from chavanni.core.ledger.cash import CASH_LEDGER_KINDS, FIXED_DEPOSIT_KIND
 from chavanni.core.ledger.engine import load_ledger, replay_lots
 from chavanni.core.ledger.fixed_deposits import deposit_terms, find_deposit
-from chavanni.core.ledger.quality import plain_units
 from chavanni.core.nps import nps_change_id
+from chavanni.core.number_format import format_inr, plain_decimal
 from chavanni.core.rounding import without_noise
 from chavanni.core.secrets import mask_pan
 from chavanni.core.statement_files import store_statement
@@ -89,6 +90,7 @@ class HoldingChange:
     name: str
     units_before: Decimal
     units_after: Decimal
+    instrument_kind: str
 
 
 @dataclass(slots=True)
@@ -98,6 +100,7 @@ class RereadContext:
     confirmations: dict[str, str] = field(default_factory=dict)
     account_overrides: dict[str, int] = field(default_factory=dict)
     account_pins: dict[str, int] = field(default_factory=dict)
+    instrument_pins: dict[str, int] = field(default_factory=dict)
     pin_saved_confirmations: dict[str, str] = field(default_factory=dict)
     pin_detected_pans: dict[str, str] = field(default_factory=dict)
     conflict_resolutions: dict[int, str] = field(default_factory=dict)
@@ -119,7 +122,7 @@ class _LedgerView:
     snapshots: tuple[tuple[object, ...], ...]
     account_lists: tuple[tuple[object, ...], ...]
     accounts: dict[int, tuple[str | None, str, str, str]]
-    instruments: dict[int, str]
+    instruments: dict[int, tuple[str, str]]  # id -> (name, kind)
     pan_labels: dict[str, str]
 
     def semantic(self) -> tuple[object, ...]:
@@ -136,8 +139,9 @@ def _fingerprint_rows(conn: sqlite3.Connection, table: str) -> list[tuple[object
     """The rows a person or an import writes; feed refresh noise is left out.
 
     Feed syncs write instrument catalogue/classification columns, unused catalogue rows, official
-    31-Jan-2018 values, portfolio disclosure rows and feed-state settings. Those never change what
-    a re-read of a saved statement means, so they are ignored here. Everything else (including a
+    31-Jan-2018 values, portfolio disclosure rows and feed-state settings, and give a listed
+    security its company name. Those never change what a re-read of a saved statement means, so
+    they are ignored here. Everything else (including a
     user's own metadata, FMV, class, settings and every imported ledger row) is compared.
     """
     if table == "instruments":
@@ -164,8 +168,10 @@ def _fingerprint_rows(conn: sqlite3.Connection, table: str) -> list[tuple[object
                 parsed = None
             if isinstance(parsed, dict):
                 parsed.pop("amfi_name", None)
+                parsed.pop("amfi_plan", None)
                 meta = json.dumps(parsed, sort_keys=True, separators=(",", ":"), default=str)
-            out.append((row["id"], row["kind"], row["isin"], row["exchange"], row["name"], row["currency"], meta))
+            name = None if row["kind"] in ("equity", "etf", "sgb") and row["isin"] else row["name"]
+            out.append((row["id"], row["kind"], row["isin"], row["exchange"], name, row["currency"], meta))
         return out
     if table == "nav_2018_01_31":
         return [
@@ -195,10 +201,7 @@ def state_fingerprint(conn: sqlite3.Connection) -> str:
     """Stable digest of the ledger data a re-read preview saw (any write since makes it stale)."""
     digest = hashlib.sha256()
     for table in _FINGERPRINT_TABLES:
-        try:
-            rows = _fingerprint_rows(conn, table)
-        except sqlite3.Error:
-            continue
+        rows = _fingerprint_rows(conn, table)
         digest.update(table.encode())
         for row in rows:
             try:
@@ -221,10 +224,10 @@ def _event_sig(row: sqlite3.Row) -> tuple[object, ...]:
         str(row["event_type"]),
         str(row["trade_date"]),
         str(row["settle_date"] or ""),
-        plain_units(Decimal(str(row["quantity"]))),
-        plain_units(Decimal(str(row["price"]))),
-        plain_units(Decimal(str(row["amount"]))),
-        plain_units(Decimal(str(row["fees"]))),
+        plain_decimal(Decimal(str(row["quantity"]))),
+        plain_decimal(Decimal(str(row["price"]))),
+        plain_decimal(Decimal(str(row["amount"]))),
+        plain_decimal(Decimal(str(row["fees"]))),
         str(row["currency"]),
         json.dumps(detail, sort_keys=True, separators=(",", ":"), default=str),
     )
@@ -238,7 +241,7 @@ def _change_id(row: sqlite3.Row) -> str:
 
 
 def _exact(value: Decimal) -> str:
-    return plain_units(without_noise(value))
+    return plain_decimal(without_noise(value))
 
 
 def _ledger_view(conn: sqlite3.Connection) -> _LedgerView:
@@ -299,8 +302,8 @@ def _ledger_view(conn: sqlite3.Connection) -> _LedgerView:
         for r in conn.execute("SELECT id, owner_pan, kind, institution, external_id FROM accounts")
     }
     instruments = {
-        int(r["id"]): str(r["name"])
-        for r in conn.execute("SELECT id, name FROM instruments")
+        int(r["id"]): (str(r["name"]), str(r["kind"]))
+        for r in conn.execute("SELECT id, name, kind FROM instruments")
     }
     pan_labels = {
         str(r["pan"]): str(r["label"]) for r in conn.execute("SELECT pan, label FROM pans")
@@ -316,7 +319,7 @@ def _ledger_view(conn: sqlite3.Connection) -> _LedgerView:
                 "held",
                 str(lot.acq_date),
                 "",
-                plain_units(lot.remaining_units),
+                plain_decimal(lot.remaining_units),
                 _exact(lot.remaining_cost),
                 _exact(lot.remaining_fees),
                 lot.cost_known,
@@ -329,7 +332,7 @@ def _ledger_view(conn: sqlite3.Connection) -> _LedgerView:
                 "sold",
                 str(sold.acq_date),
                 str(sold.sell_date),
-                plain_units(sold.units),
+                plain_decimal(sold.units),
                 _exact(sold.cost_amount),
                 _exact(sold.allocated_acq_fees),
                 _exact(sold.sale_amount),
@@ -346,7 +349,7 @@ def _ledger_view(conn: sqlite3.Connection) -> _LedgerView:
                 "speculative",
                 str(spec.trade_date),
                 "",
-                plain_units(spec.units),
+                plain_decimal(spec.units),
                 _exact(spec.buy_amount),
                 _exact(spec.buy_fees),
                 _exact(spec.buy_stt),
@@ -380,7 +383,26 @@ def _account_instrument_text(
     return instrument, account
 
 
-def _edit_effects(conn: sqlite3.Connection) -> dict[int, LostEdit]:
+REREAD_LOSES_EDIT = " would be lost: the file will be imported as parsed again."
+
+
+def _row_figure(conn: sqlite3.Connection, row: sqlite3.Row) -> str:
+    """What tells a saved row apart: its quantity, or for a balance the rupee amount.
+
+    A balance's quantity can be the amount or a placeholder 1, and privacy mode only masks it
+    when it is written as money.
+    """
+    kind = conn.execute(
+        "SELECT kind FROM instruments WHERE id = ?", (int(row["instrument_id"]),)
+    ).fetchone()
+    if kind is not None and kind["kind"] in CASH_LEDGER_KINDS:
+        return format_inr(Decimal(str(row["amount"])), 2)
+    return f"quantity {plain_decimal(Decimal(str(row['quantity'])))}"
+
+
+def _edit_effects(
+    conn: sqlite3.Connection, ending: str = REREAD_LOSES_EDIT
+) -> dict[int, LostEdit]:
     effects: dict[int, LostEdit] = {}
     for action in conn.execute(
         "SELECT seq, instrument_id, content FROM user_actions WHERE kind = 'edit' ORDER BY seq"
@@ -412,8 +434,7 @@ def _edit_effects(conn: sqlite3.Connection) -> dict[int, LostEdit]:
         by_text = f" (proposed by {proposed_by})" if proposed_by else ""
         message = (
             f"Your edit{by_text} to {instrument} in {account} on {row['trade_date']} "
-            f"(quantity {plain_units(Decimal(str(row['quantity'])))}) would be lost: "
-            "the file will be imported as parsed again."
+            f"({_row_figure(conn, row)}){ending}"
         )
         effects[seq] = LostEdit(kind="edit", instrument=instrument, account=account, message=message)
     return effects
@@ -497,7 +518,7 @@ def _deletions_at_risk(
         by_text = f" (proposed by {proposed_by})" if proposed_by else ""
         message = (
             f"You deleted{by_text} {instrument} in {account} on {row['trade_date']} "
-            f"(quantity {plain_units(Decimal(str(row['quantity'])))}). "
+            f"({_row_figure(conn, row)}). "
             "Reading the file again can bring it back."
         )
         found[message] = LostEdit(
@@ -533,9 +554,9 @@ def _holding_changes(before: _LedgerView, after: _LedgerView) -> tuple[HoldingCh
             account = account_label(meta[2], meta[3], meta[1])
         else:
             account = f"account #{account_id}"
-        name = after.instruments.get(instrument_id) or before.instruments.get(
+        name, kind = after.instruments.get(instrument_id) or before.instruments.get(
             instrument_id
-        ) or f"instrument #{instrument_id}"
+        ) or (f"instrument #{instrument_id}", "")
         labels = {**before.pan_labels, **after.pan_labels}
         if pan:
             label = labels.get(pan)
@@ -549,6 +570,7 @@ def _holding_changes(before: _LedgerView, after: _LedgerView) -> tuple[HoldingCh
                 name=name,
                 units_before=units_before,
                 units_after=units_after,
+                instrument_kind=kind,
             )
         )
     changes.sort(key=lambda c: (c.person, c.account, c.name))
@@ -557,6 +579,25 @@ def _holding_changes(before: _LedgerView, after: _LedgerView) -> tuple[HoldingCh
 
 def _lost_edits(conn: sqlite3.Connection, before: Mapping[int, LostEdit]) -> tuple[LostEdit, ...]:
     after = _edit_effects(conn)
+    return tuple(value for seq, value in sorted(before.items()) if seq not in after)
+
+
+def edits_lost_by_undo(conn: sqlite3.Connection, import_file_id: int) -> tuple[LostEdit, ...]:
+    """The hand edits that undoing this import would take away; nothing is written.
+
+    If there are any and the undo itself would be refused, this raises the same error.
+    """
+    before = _edit_effects(conn, ending=".")
+    if not before:
+        return ()
+    # A read transaction, like the undo's own: the replay can take seconds and must not hold up
+    # other writers.
+    conn.execute("BEGIN")
+    try:
+        reverse_import_in_transaction(conn, import_file_id)
+        after = _edit_effects(conn)
+    finally:
+        conn.execute("ROLLBACK")
     return tuple(value for seq, value in sorted(before.items()) if seq not in after)
 
 
@@ -586,7 +627,7 @@ def _match_saved_choices(
             continue
         key = (
             diff.event.account_key,
-            incoming_fingerprint(diff.event, partner=preview_partners.get(id(diff.event))),
+            incoming_fingerprint(diff.event, partners=preview_partners.get(id(diff.event), ())),
         )
         saved = saved_conflicts.get(key)
         if saved is None:
@@ -615,13 +656,34 @@ def _match_saved_choices(
             row is not None
             and (
                 row.event.account_key,
-                incoming_fingerprint(row.event, partner=preview_partners.get(id(row.event))),
+                incoming_fingerprint(row.event, partners=preview_partners.get(id(row.event), ())),
             )
             in saved_event_keys
             for row in rows
         ):
             answers[group.group_key] = saved
     return resolutions, answers
+
+
+def _saved_file_bytes(config: Config, row: sqlite3.Row) -> bytes:
+    saved_path = config.imports_dir / str(row["sha256"])
+    if saved_path.is_symlink():
+        raise IngestionError(
+            f"The saved file for import #{row['id']} ({row['filename']}) is a symbolic link; "
+            "it was not read."
+        )
+    if not saved_path.is_file():
+        raise IngestionError(
+            f"The saved file for import #{row['id']} ({row['filename']}) is no longer in the "
+            "imports folder. Upload the file again to preview it."
+        )
+    raw_bytes = saved_path.read_bytes()
+    if hashlib.sha256(raw_bytes).hexdigest() != str(row["sha256"]):
+        raise IngestionError(
+            f"The saved file for import #{row['id']} ({row['filename']}) has changed since it "
+            "was imported (its hash differs). Upload the file again to preview it."
+        )
+    return raw_bytes
 
 
 def reread_import_preview(
@@ -637,8 +699,11 @@ def reread_import_preview(
     depository_answers: Mapping[str, str] | None = None,
     answer_key: Callable[[str], str] = str,
     use_saved_choices: bool = True,
+    file_bytes: bytes | None = None,
 ) -> tuple[ImportPreview, bytes, RereadContext]:
     """Preview undo-then-import from the bytes saved in the imports folder (nothing is written).
+
+    `file_bytes` is the same file from the user, for those who don't keep a saved copy.
 
     The units before and after hold for exactly these answers; `commit_reread_import` refuses
     answers that give other units. `answer_key` turns a group key into the key its answer has in
@@ -652,23 +717,12 @@ def reread_import_preview(
     ).fetchone()
     if row is None:
         raise IngestionError(f"Import #{import_file_id} was not found.")
-    saved_path = config.imports_dir / str(row["sha256"])
-    if saved_path.is_symlink():
-        raise IngestionError(
-            f"The saved file for import #{import_file_id} ({row['filename']}) is a symbolic link; "
-            "it was not read."
-        )
-    if not saved_path.is_file():
-        raise IngestionError(
-            f"The saved file for import #{import_file_id} ({row['filename']}) is no longer in the "
-            "imports folder. Upload the file again to preview it."
-        )
-    raw_bytes = saved_path.read_bytes()
-    if hashlib.sha256(raw_bytes).hexdigest() != str(row["sha256"]):
-        raise IngestionError(
-            f"The saved file for import #{import_file_id} ({row['filename']}) has changed since it "
-            "was imported (its hash differs). Upload the file again to preview it."
-        )
+    if file_bytes is not None:
+        if hashlib.sha256(file_bytes).hexdigest() != str(row["sha256"]):
+            raise IngestionError(f"This is not the file of import #{import_file_id}.")
+        raw_bytes = file_bytes
+    else:
+        raw_bytes = _saved_file_bytes(config, row)
 
     fingerprint = state_fingerprint(conn)
     now = datetime.now(UTC).isoformat()
@@ -684,9 +738,11 @@ def reread_import_preview(
         saved_confirmations: dict[str, str] = {}
         saved_overrides: dict[str, int] = {}
         saved_account_ids: dict[str, int] = {}
+        saved_instrument_ids: dict[str, int] = {}
         saved_fd_instruments: dict[str, tuple[str | None, int]] = {}
         saved_detected_pans: dict[str, str] = {}
         saved_conflicts: dict[tuple[str, str], tuple[str, str | None]] = {}
+        saved_instruments: dict[str, tuple[ParsedInstrument, int]] = {}
         saved_answers: dict[str, str] = {}
         saved_event_keys: set[tuple[str, str]] = set()
         for commit in saved_commits:
@@ -695,11 +751,15 @@ def reread_import_preview(
                 if str(key) not in commit.joint_copies:
                     saved_account_ids[str(key)] = int(pack)
             for inst_key, inst in commit.statement.instruments.items():
-                if inst.kind == FIXED_DEPOSIT_KIND and inst_key in commit.instrument_ids:
-                    saved_fd_instruments[inst_key] = (
-                        inst.fd_account_key,
-                        int(commit.instrument_ids[inst_key]),
-                    )
+                if inst_key in commit.instrument_ids:
+                    if inst.kind == FIXED_DEPOSIT_KIND:
+                        saved_fd_instruments[inst_key] = (
+                            inst.fd_account_key,
+                            int(commit.instrument_ids[inst_key]),
+                        )
+                    else:
+                        saved_instrument_ids[str(inst_key)] = int(commit.instrument_ids[inst_key])
+                        saved_instruments[str(inst_key)] = (inst, int(commit.instrument_ids[inst_key]))
             for acc in commit.statement.accounts:
                 if acc.detected_pan:
                     saved_detected_pans[str(acc.account_key)] = acc.detected_pan.strip().upper()
@@ -723,7 +783,7 @@ def reread_import_preview(
             for idx, ev in enumerate(commit.statement.events):
                 event_key = (
                     ev.account_key,
-                    incoming_fingerprint(ev, partner=saved_partners.get(id(ev))),
+                    incoming_fingerprint(ev, partners=saved_partners.get(id(ev), ())),
                 )
                 saved_event_keys.add(event_key)
                 act = commit.resolutions.get(str(idx))
@@ -828,6 +888,30 @@ def reread_import_preview(
                         continue
             fd_instrument_pins[inst_key] = inst_id
 
+        instrument_pins: dict[str, int] = {}
+        if saved_instrument_ids:
+            from chavanni.core.ingest.pipeline.common import stored_instrument_matches_parsed
+
+            stored_inst_rows = {
+                int(r["id"]): r
+                for r in conn.execute(
+                    "SELECT id, isin, amfi_code, ticker, currency, metadata FROM instruments"
+                )
+            }
+            for inst_key, inst_id in saved_instrument_ids.items():
+                stored_row = stored_inst_rows.get(inst_id)
+                if stored_row is None:
+                    continue
+                saved_pair = saved_instruments.get(inst_key)
+                if saved_pair is not None and not stored_instrument_matches_parsed(
+                    stored_row, saved_pair[0]
+                ):
+                    # If the file gave an ISIN that does not match the stored row's ISIN (for
+                    # example an old ticker bug filed it to the wrong company), do NOT pin so
+                    # re-read can move its rows to the right share (#327).
+                    continue
+                instrument_pins[inst_key] = inst_id
+
         before_view = _ledger_view(conn)
         before_edit = _edit_effects(conn)
         undo_result = reverse_import_in_transaction(conn, import_file_id, now=now)
@@ -845,6 +929,8 @@ def reread_import_preview(
             mapping=saved_mapping,
             account_pins=account_pins or None,
             fd_instrument_pins=fd_instrument_pins or None,
+            instrument_pins=instrument_pins or None,
+            is_reread=True,
         )
         preview.transcribed_by_agent = bool(
             preview.transcribed_by_agent
@@ -875,8 +961,10 @@ def reread_import_preview(
         }
         matched_overrides = {k: v for k, v in merged_overrides.items() if k in account_keys}
         matched_pins = {k: v for k, v in account_pins.items() if k in account_keys}
+        matched_inst_pins = {k: v for k, v in instrument_pins.items() if k in preview.instruments}
         preview.account_overrides = dict(matched_overrides)
         preview.account_pins = dict(matched_pins)
+        preview.instrument_pins = dict(matched_inst_pins)
         starting_resolutions, starting_answers = _match_saved_choices(
             conn, preview, saved_conflicts, saved_answers, saved_event_keys
         )
@@ -912,6 +1000,7 @@ def reread_import_preview(
                     group_answers=sim_answers,
                     account_overrides=matched_overrides,
                     account_pins=matched_pins,
+                    instrument_pins=matched_inst_pins or None,
                     force_reparse=False,
                     record=True,
                 )
@@ -935,6 +1024,7 @@ def reread_import_preview(
             confirmations=matched_confirmations,
             account_overrides=matched_overrides,
             account_pins=matched_pins,
+            instrument_pins=matched_inst_pins,
             pin_saved_confirmations={
                 k: saved_confirmations.get(k, "") for k in matched_pins
             },
@@ -1033,7 +1123,6 @@ def commit_reread_import(
         conn,
         preview,
         pan_confirmations=merged_confirmations,
-        include_conflicts=include_conflicts,
         conflict_resolutions=merged_resolutions,
         depository_answers=merged_answers,
         account_overrides=effective_overrides,
@@ -1092,6 +1181,7 @@ def commit_reread_import(
             group_answers=group_answers,
             account_overrides=overrides,
             account_pins=effective_pins,
+            instrument_pins=context.instrument_pins or None,
             force_reparse=False,
             extra_summary=preserved_summary or None,
         )

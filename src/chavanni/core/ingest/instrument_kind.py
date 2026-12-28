@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import re
 
-from chavanni.core.ledger.disclosure_rows import isin_security_kind, valid_isin
+from chavanni.core.ledger.disclosure_rows import (
+    is_government_security_isin,
+    isin_security_kind,
+    valid_isin,
+)
 from chavanni.core.ledger.models import is_etf_instrument, is_fund_isin
 from chavanni.core.sgb import tranche_for_isin
 
@@ -16,6 +20,20 @@ def kind_for_isin(kind: str, isin: str | None) -> str:
     if kind in ("equity", "etf", "mutual_fund", "custom") and tranche_for_isin(isin) is not None:
         return "sgb"
     return kind
+
+
+def is_mislabelled_gold_bond(
+    kind: str, isin: str | None, name: str | None, ticker: str | None
+) -> bool:
+    """An ordinary government bond saved as `sgb`, as CDSL and CAS imports once did."""
+    text = f"{name or ''} {ticker or ''}".upper()
+    return (
+        kind == "sgb"
+        and is_government_security_isin(isin)
+        and tranche_for_isin(isin) is None
+        and "GOLD" not in text
+        and "SGB" not in text
+    )
 
 
 def sgb_instrument(
@@ -103,16 +121,11 @@ def instrument_kind_for_row(
                 return "", "is an ordinary mutual fund, not a share or ETF"
             # Shares, trusts (REIT/InvIT), bonds/debentures and foreign ISINs follow the
             # Zerodha tradebook's fallback rule: a listed share entry.
-            security_kind = isin_security_kind(code)
-            if security_kind in ("share", "trust", "not_share", "foreign"):
-                return "equity", None
             return "equity", None
         if existing_kind == "mutual_fund":
             return "", "is an ordinary mutual fund, not a share or ETF"
-        if etf or existing_kind == "etf":
+        if etf:
             return "etf", None
-        if existing_kind == "sgb":
-            return "sgb", None
         return "equity", None
 
     # A mapped file always passes one of the two kinds above; fall back like Zerodha.
@@ -121,4 +134,9 @@ def instrument_kind_for_row(
     return ("etf" if etf else "equity"), None
 
 
-__all__ = ["instrument_kind_for_row", "kind_for_isin", "sgb_instrument"]
+__all__ = [
+    "instrument_kind_for_row",
+    "is_mislabelled_gold_bond",
+    "kind_for_isin",
+    "sgb_instrument",
+]

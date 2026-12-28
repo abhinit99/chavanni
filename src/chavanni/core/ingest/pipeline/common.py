@@ -5,11 +5,12 @@ from __future__ import annotations
 import dataclasses
 import heapq
 import json
+import re
 import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from datetime import date, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from chavanni.core.account_labels import account_label
@@ -22,7 +23,6 @@ from chavanni.core.ingest.depository import (
     DEPOSITORY_EVENT_TYPES,
     CapturedState,
     StoredSettlement,
-    qty_text,
 )
 from chavanni.core.ingest.models import (
     GroupSnapshot,
@@ -42,6 +42,7 @@ from chavanni.core.ledger.settlement import (
     KIND_UNKNOWN,
     classify_narration,
 )
+from chavanni.core.number_format import format_units
 from chavanni.core.secrets import mask_pan
 
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
@@ -180,9 +181,173 @@ def commit_blockers(
     return missing
 
 
+def _instrument_live_record_kinds(conn: sqlite3.Connection, instrument_id: int) -> list[str]:
+    """Return active record categories keeping an instrument (or its ISIN-link group) live."""
+    from chavanni.core.ledger.isin_history import instrument_group_ids
+
+    group = sorted(instrument_group_ids(conn, instrument_id))
+    placeholders = ",".join("?" for _ in group)
+    kinds: list[str] = []
+    live_ev = conn.execute(
+        f"""
+        SELECT 1 FROM ledger_events le
+        WHERE le.instrument_id IN ({placeholders}) AND le.event_type != 'REVERSAL'
+          AND NOT EXISTS (
+              SELECT 1 FROM ledger_events r
+              WHERE r.event_type = 'REVERSAL' AND r.related_event_id = le.id
+          )
+        LIMIT 1
+        """,
+        tuple(group),
+    ).fetchone()
+    if live_ev is not None:
+        kinds.append("transactions")
+    snap = conn.execute(
+        f"SELECT 1 FROM statement_snapshots WHERE instrument_id IN ({placeholders}) LIMIT 1",
+        tuple(group),
+    ).fetchone()
+    if snap is not None:
+        kinds.append("statement balances")
+    action = conn.execute(
+        f"""
+        SELECT 1 FROM corporate_actions
+        WHERE retired_at IS NULL
+          AND (instrument_id IN ({placeholders}) OR new_instrument_id IN ({placeholders}))
+        LIMIT 1
+        """,
+        tuple(group) + tuple(group),
+    ).fetchone()
+    if action is not None:
+        kinds.append("corporate actions")
+    return kinds
+
+
+def check_or_release_isin_currency_conflict(
+    conn: sqlite3.Connection,
+    isin: str,
+    wanted_currency: str,
+    *,
+    release: bool = False,
+) -> bool:
+    """Handle an existing instrument carrying `isin` in another currency.
+
+    - If it (or its ISIN-link group) still has active events, snapshots, or unretired corporate
+      actions, refuse with a plain message naming what remains.
+    - If every prior row was undone/deleted, optionally clear its ISIN (when `release=True`) and
+      record `released_isin` in metadata so undo replay of dead imports still recognises the row
+      without altering trigger 012.
+    Returns True if a dead other-currency row was found (and released when `release=True`).
+    """
+    clean_isin = str(isin or "").strip().upper()
+    if not clean_isin:
+        return False
+    row = stored_instrument_row_by_isin(conn, clean_isin)
+    if row is None:
+        return False
+    row_ccy = str(row["currency"] or "INR").strip().upper() or "INR"
+    want_ccy = str(wanted_currency or "INR").strip().upper() or "INR"
+    if row_ccy == want_ccy:
+        return False
+    live_kinds = _instrument_live_record_kinds(conn, int(row["id"]))
+    if live_kinds:
+        if len(live_kinds) == 1:
+            what = live_kinds[0]
+        else:
+            what = ", ".join(live_kinds[:-1]) + f" and {live_kinds[-1]}"
+        raise IngestionError(
+            f"{row['name']} ({clean_isin}) is already recorded in {row_ccy} "
+            f"(it still has active {what}). "
+            f"Remove or undo those {row_ccy} records first, then add it in {want_ccy}."
+        )
+    if release:
+        conn.execute(
+            """
+            UPDATE instruments
+            SET isin = NULL,
+                metadata = json_set(
+                    CASE WHEN json_valid(coalesce(metadata, '')) THEN metadata ELSE '{}' END,
+                    '$.released_isin',
+                    ?
+                )
+            WHERE id = ?
+            """,
+            (clean_isin, int(row["id"])),
+        )
+    return True
+
+
+def stored_instrument_matches_parsed(stored: sqlite3.Row | None, inst: ParsedInstrument) -> bool:
+    """Whether a stored `instruments` row still represents `inst` for undo / re-read pinning (#327).
+
+    Shared by undo replay and re-read pinning so both:
+    - keep historical ticker-matched imports (including `-EQ`/`.NS`/`.BO` suffixes) pinned,
+    - allow two fund ISINs sharing an AMFI code and legacy empty-ISIN rows matched by ticker/AMFI,
+    - recognise dead rows whose ISIN was released to another currency (`metadata.released_isin`),
+    - refuse / unpin when currency changed or an ISIN-bearing file was filed onto a different ISIN.
+    """
+    if stored is None:
+        return False
+    from chavanni.core.ledger.listing import _normalize_ticker
+
+    keys = stored.keys()
+    stored_ccy = (
+        str(stored["currency"] or "INR").strip().upper()
+        if "currency" in keys
+        else "INR"
+    ) or "INR"
+    inst_ccy = str(inst.currency or "INR").strip().upper() or "INR"
+    if stored_ccy != inst_ccy:
+        return False
+    stored_isin = str(stored["isin"] or "").strip().upper()
+    stored_amfi = str(stored["amfi_code"] or "").strip()
+    stored_ticker = _normalize_ticker(stored["ticker"])
+    released_isin = ""
+    if not stored_isin and "metadata" in keys and stored["metadata"]:
+        try:
+            meta = json.loads(str(stored["metadata"]))
+        except (TypeError, ValueError):
+            meta = {}
+        if isinstance(meta, dict):
+            released_isin = str(meta.get("released_isin") or "").strip().upper()
+    if inst.isin:
+        wanted_isin = inst.isin.strip().upper()
+        if stored_isin:
+            return stored_isin == wanted_isin or (
+                bool(inst.amfi_code) and stored_amfi == inst.amfi_code.strip()
+            )
+        return (
+            released_isin == wanted_isin
+            or (bool(inst.amfi_code) and stored_amfi == inst.amfi_code.strip())
+            or (bool(inst.ticker) and stored_ticker == _normalize_ticker(inst.ticker))
+        )
+    if inst.amfi_code:
+        return stored_amfi == inst.amfi_code.strip()
+    if inst.ticker:
+        return stored_ticker == _normalize_ticker(inst.ticker)
+    return True
+
+
 def _find_existing_instrument(
-    conn: sqlite3.Connection, inst: ParsedInstrument, fd_account_id: int | None = None,
+    conn: sqlite3.Connection,
+    inst: ParsedInstrument,
+    fd_account_id: int | None = None,
+    *,
+    pinned_id: int | None = None,
 ) -> sqlite3.Row | None:
+    def _same_ccy(row: sqlite3.Row | None) -> sqlite3.Row | None:
+        if row is None:
+            return None
+        row_ccy = str(row["currency"] or "INR").strip().upper() or "INR"
+        inst_ccy = str(inst.currency or "INR").strip().upper() or "INR"
+        return row if row_ccy == inst_ccy else None
+
+    if pinned_id is not None:
+        row = conn.execute(
+            "SELECT * FROM instruments WHERE id = ?",
+            (int(pinned_id),),
+        ).fetchone()
+        if row is not None:
+            return row
     if inst.kind == "fixed_deposit":
         from chavanni.core.ledger.fixed_deposits import (
             deposit_terms,
@@ -230,21 +395,81 @@ def _find_existing_instrument(
         return None
     # Storage follows the ISIN the file names: an import with an old ISIN stays on the old
     # instrument even while an ISIN link makes both read as one share (issue #26).
+    inst_ccy = str(inst.currency or "INR").strip().upper() or "INR"
     if inst.isin:
         row = stored_instrument_row_by_isin(conn, inst.isin)
         if row:
-            return row
+            if _same_ccy(row) is not None:
+                return row
+            # Different currency on the same ISIN: refuse if active rows exist; if all prior
+            # rows were undone/deleted, leave unmatched so commit releases the dead ISIN.
+            check_or_release_isin_currency_conflict(conn, inst.isin, inst_ccy, release=False)
+            row = None
     if inst.amfi_code:
         row = conn.execute("SELECT * FROM instruments WHERE amfi_code = ?", (inst.amfi_code,)).fetchone()
         if row:
             return row
     if inst.ticker:
+        if inst.kind in ("equity", "etf"):
+            from chavanni.core.tax.fund_class import (
+                indian_listed_answer,
+                is_foreign_isin,
+                is_indian_isin,
+            )
+
+            if inst.isin:
+                # Reverse match (#327): an incoming Indian ISIN attaches to an existing ISIN-less
+                # row ONLY when the user explicitly marked that row listed in India; an incoming
+                # foreign ISIN attaches ONLY when marked NOT listed in India (or already non-INR).
+                want_answer: bool | None = None
+                if is_indian_isin(inst.isin):
+                    want_answer = True
+                elif is_foreign_isin(inst.isin):
+                    want_answer = False
+                if want_answer is not None:
+                    row = conn.execute(
+                        "SELECT * FROM instruments WHERE upper(trim(coalesce(ticker, ''))) = ? "
+                        "AND kind = ? AND coalesce(trim(isin), '') = '' "
+                        "AND upper(trim(coalesce(currency, 'INR'))) = ? ORDER BY id LIMIT 1",
+                        (inst.ticker.strip().upper(), inst.kind, inst_ccy),
+                    ).fetchone()
+                    if row is not None:
+                        if inst_ccy != "INR" and want_answer is False:
+                            return row
+                        try:
+                            meta = json.loads(row["metadata"] or "{}")
+                        except (TypeError, ValueError):
+                            meta = {}
+                        if indian_listed_answer(meta if isinstance(meta, dict) else {}) is want_answer:
+                            return row
+                return None
+            # Incoming row has no ISIN: only auto-match an existing ISIN-less row; never silently
+            # attach to an Indian-ISIN catalogue row (#327).
+            row = conn.execute(
+                "SELECT * FROM instruments WHERE upper(trim(coalesce(ticker, ''))) = ? "
+                "AND kind = ? AND coalesce(trim(isin), '') = '' "
+                "AND upper(trim(coalesce(currency, 'INR'))) = ? ORDER BY id LIMIT 1",
+                (
+                    inst.ticker.strip().upper(),
+                    inst.kind,
+                    inst_ccy,
+                ),
+            ).fetchone()
+            if row:
+                return row
+            return None
         # A ticker stays when a split or merger changes the ISIN, so a share stored with another
         # ISIN isn't the file's: its units would be read as units of after the split.
         row = conn.execute(
             "SELECT * FROM instruments WHERE ticker = ? AND kind = ? "
-            "AND (? = 0 OR coalesce(trim(isin), '') = '') ORDER BY id LIMIT 1",
-            (inst.ticker, inst.kind, 1 if inst.isin else 0),
+            "AND (? = 0 OR coalesce(trim(isin), '') = '') "
+            "AND upper(trim(coalesce(currency, 'INR'))) = ? ORDER BY id LIMIT 1",
+            (
+                inst.ticker,
+                inst.kind,
+                1 if inst.isin else 0,
+                str(inst.currency or "INR").strip().upper() or "INR",
+            ),
         ).fetchone()
         if row:
             return row
@@ -253,36 +478,17 @@ def _find_existing_instrument(
         # kind and name so two CSV files for one EPF account land in one instrument/account.
         row = conn.execute(
             "SELECT * FROM instruments WHERE kind = ? AND lower(name) = lower(?) "
-            "AND isin IS NULL AND amfi_code IS NULL AND ticker IS NULL",
-            (inst.kind, inst.name.strip()),
+            "AND isin IS NULL AND amfi_code IS NULL AND ticker IS NULL "
+            "AND upper(trim(coalesce(currency, 'INR'))) = ?",
+            (
+                inst.kind,
+                inst.name.strip(),
+                str(inst.currency or "INR").strip().upper() or "INR",
+            ),
         ).fetchone()
         if row:
             return row
     return None
-
-
-def _has_active_history(
-    conn: sqlite3.Connection,
-    account_id: int,
-    instrument_id: int,
-    *,
-    exclude_openings_of: int | None = None,
-) -> bool:
-    row = conn.execute(
-        """
-        SELECT 1 FROM ledger_events le
-        WHERE le.account_id = ? AND le.instrument_id = ?
-          AND le.event_type != 'REVERSAL'
-          AND (? IS NULL OR le.event_type != 'OPENING_LOT' OR le.import_file_id IS NOT ?)
-          AND NOT EXISTS (
-              SELECT 1 FROM ledger_events rev
-              WHERE rev.event_type = 'REVERSAL' AND rev.related_event_id = le.id
-          )
-        LIMIT 1
-        """,
-        (account_id, instrument_id, exclude_openings_of, exclude_openings_of),
-    ).fetchone()
-    return row is not None
 
 
 def _stored_dedup_keys(conn: sqlite3.Connection, account_id: int) -> set[str]:
@@ -403,7 +609,7 @@ def _rows_text(conn: sqlite3.Connection, rows: Sequence[sqlite3.Row]) -> str:
             (int(row["id"]),),
         ).fetchone()
         said.append(
-            f"{qty_text(Decimal(row['quantity']))} units of {name} on {row['trade_date']}"
+            f"{format_units(Decimal(row['quantity']))} units of {name} on {row['trade_date']}"
             + (f" (from {filename})" if filename else "")
         )
     if len(rows) > len(said):
@@ -605,6 +811,411 @@ def _suppressed_count_for_dedup(
     return count
 
 
+_COMPANY_STOP_WORDS = frozenset(
+    {
+        "INC",
+        "INCORPORATED",
+        "CORP",
+        "CORPORATION",
+        "LTD",
+        "LIMITED",
+        "LLC",
+        "PLC",
+        "CO",
+        "COMPANY",
+        "THE",
+        "HOLDINGS",
+        "HOLDING",
+        "GROUP",
+        "TECHNOLOGIES",
+        "TECHNOLOGY",
+        "SYSTEMS",
+        "SERVICES",
+        "INTERNATIONAL",
+        "GLOBAL",
+        "ENTERPRISES",
+        "SOLUTIONS",
+        "FINANCIAL",
+        "PARTNERS",
+        "INDUSTRIES",
+        "LP",
+        "NV",
+        "SA",
+        "AG",
+    }
+)
+_BROAD_LEADING_WORDS = frozenset(
+    {
+        "AMERICAN",
+        "UNITED",
+        "NATIONAL",
+        "FIRST",
+        "GENERAL",
+        "STANDARD",
+        "PACIFIC",
+        "ATLANTIC",
+        "WESTERN",
+        "EASTERN",
+        "NORTHERN",
+        "SOUTHERN",
+        "NEW",
+        "ROYAL",
+        "CAPITAL",
+    }
+)
+
+
+def company_tokens_match_candidate(
+    company_name: str | None,
+    *,
+    cand_ticker: str | None,
+    cand_name: str | None,
+) -> bool:
+    """True when `cand_ticker` matches cleanly or all distinctive words of the shorter name match."""
+    raw_company = str(company_name or "").strip().upper()
+    if not raw_company:
+        return False
+    raw_tokens = re.findall(r"[A-Z0-9]+", raw_company)
+    if not raw_tokens:
+        return False
+    ticker = str(cand_ticker or "").strip().upper()
+    # One-letter tickers (V, F, S, T) only match when they are the entire name, so apostrophe-S
+    # ("MCDONALD'S") or "T ROWE PRICE" never false-match ticker S or T.
+    if ticker:
+        if len(ticker) == 1:
+            if raw_company == ticker:
+                return True
+        elif raw_company == ticker or ticker in raw_tokens:
+            return True
+
+    comp_words = [t for t in raw_tokens if t not in _COMPANY_STOP_WORDS]
+    cand_words = [
+        t for t in re.findall(r"[A-Z0-9]+", str(cand_name or "").upper()) if t not in _COMPANY_STOP_WORDS
+    ]
+    if not comp_words or not cand_words:
+        return False
+    # Require every distinctive word of the shorter name to match in order (and for multi-word
+    # names sharing only a single prefix like "BANK OF ..." or "APPLIED ...", require at least two
+    # matching words when both names have >=2 distinctive words).
+    shorter = min(len(comp_words), len(cand_words))
+    if shorter >= 2:
+        return comp_words[:shorter] == cand_words[:shorter]
+    # Single distinctive word on one side: must match leading word and not be a broad prefix.
+    if comp_words[0] != cand_words[0]:
+        return False
+    return comp_words[0] not in _BROAD_LEADING_WORDS
+
+
+def find_prior_usd_ticker_isin_pin(
+    conn: sqlite3.Connection,
+    *,
+    ticker: str,
+    currency: str,
+    owner_pan: str | None = None,
+) -> int | None:
+    """Reuse an earlier confirmed link from an ISIN-less non-INR ticker to an ISIN-bearing share."""
+    from chavanni.core.ledger.listing import _normalize_ticker
+
+    want_t = _normalize_ticker(ticker)
+    want_ccy = str(currency or "USD").strip().upper() or "USD"
+    if not want_t or want_ccy == "INR":
+        return None
+    clean_pan = str(owner_pan or "").strip().upper() or None
+    rows = conn.execute(
+        """
+        SELECT ic.content
+        FROM import_commits ic
+        JOIN import_files f ON f.id = ic.import_file_id
+        WHERE f.status = 'committed'
+          AND ic.seq = (
+              SELECT MAX(ic2.seq) FROM import_commits ic2
+              WHERE ic2.import_file_id = f.id
+          )
+        ORDER BY ic.seq DESC
+        """
+    ).fetchall()
+    for r in rows:
+        try:
+            content = json.loads(str(r["content"] or "{}"))
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(content, dict):
+            continue
+        inst_ids = content.get("instrument_ids")
+        stmt = content.get("statement")
+        insts = stmt.get("instruments") if isinstance(stmt, dict) else None
+        if not isinstance(inst_ids, dict) or not isinstance(insts, dict):
+            continue
+        if clean_pan:
+            acc_ids = content.get("account_ids")
+            if isinstance(acc_ids, dict) and acc_ids:
+                owners = set()
+                for aid in acc_ids.values():
+                    arow = conn.execute(
+                        "SELECT owner_pan FROM accounts WHERE id = ?", (int(aid),)
+                    ).fetchone()
+                    if arow and arow["owner_pan"]:
+                        owners.add(str(arow["owner_pan"]).strip().upper())
+                if owners and clean_pan not in owners:
+                    continue
+        for ikey, iid in inst_ids.items():
+            spec = insts.get(ikey)
+            if not isinstance(spec, dict):
+                continue
+            if str(spec.get("isin") or "").strip():
+                continue
+            if str(spec.get("currency") or "INR").strip().upper() != want_ccy:
+                continue
+            if _normalize_ticker(spec.get("ticker")) != want_t:
+                continue
+            cand = conn.execute(
+                """
+                SELECT id FROM instruments
+                WHERE id = ? AND kind IN ('equity', 'etf')
+                  AND upper(trim(coalesce(currency, 'INR'))) = ?
+                  AND trim(coalesce(isin, '')) != ''
+                """,
+                (int(iid), want_ccy),
+            ).fetchone()
+            if cand is not None:
+                return int(cand["id"])
+    return None
+
+
+def usd_equity_candidates_for_owner(
+    conn: sqlite3.Connection,
+    *,
+    owner_pan: str | None = None,
+    company_name: str | None = None,
+) -> list[Any]:
+    """Active USD equity/ETF holdings with a ticker or ISIN that a tickerless Cash row can link to."""
+    from chavanni.core.ingest.models import InstrumentMatchCandidate
+
+    clean_pan = str(owner_pan or "").strip().upper() or None
+    if clean_pan:
+        rows = conn.execute(
+            """
+            SELECT DISTINCT i.id, i.name, i.ticker, i.isin, i.exchange, i.currency
+            FROM instruments i
+            WHERE i.kind IN ('equity', 'etf')
+              AND upper(trim(coalesce(i.currency, 'INR'))) != 'INR'
+              AND (trim(coalesce(i.ticker, '')) != '' OR trim(coalesce(i.isin, '')) != '')
+              AND (
+                  EXISTS (
+                      SELECT 1 FROM ledger_events le
+                      JOIN accounts a ON a.id = le.account_id
+                      WHERE le.instrument_id = i.id
+                        AND a.status = 'active'
+                        AND upper(trim(coalesce(a.owner_pan, ''))) = ?
+                        AND le.event_type != 'REVERSAL'
+                        AND NOT EXISTS (
+                            SELECT 1 FROM ledger_events rev
+                            WHERE rev.event_type = 'REVERSAL' AND rev.related_event_id = le.id
+                        )
+                  )
+                  OR EXISTS (
+                      SELECT 1 FROM statement_snapshots ss
+                      JOIN accounts a ON a.id = ss.account_id
+                      WHERE ss.instrument_id = i.id
+                        AND a.status = 'active'
+                        AND upper(trim(coalesce(a.owner_pan, ''))) = ?
+                  )
+              )
+            ORDER BY upper(coalesce(i.ticker, i.name)), i.id
+            """,
+            (clean_pan, clean_pan),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT DISTINCT i.id, i.name, i.ticker, i.isin, i.exchange, i.currency
+            FROM instruments i
+            WHERE i.kind IN ('equity', 'etf')
+              AND upper(trim(coalesce(i.currency, 'INR'))) != 'INR'
+              AND (trim(coalesce(i.ticker, '')) != '' OR trim(coalesce(i.isin, '')) != '')
+              AND (
+                  EXISTS (
+                      SELECT 1 FROM ledger_events le
+                      JOIN accounts a ON a.id = le.account_id
+                      WHERE le.instrument_id = i.id
+                        AND a.status = 'active'
+                        AND le.event_type != 'REVERSAL'
+                        AND NOT EXISTS (
+                            SELECT 1 FROM ledger_events rev
+                            WHERE rev.event_type = 'REVERSAL' AND rev.related_event_id = le.id
+                        )
+                  )
+                  OR EXISTS (
+                      SELECT 1 FROM statement_snapshots ss
+                      JOIN accounts a ON a.id = ss.account_id
+                      WHERE ss.instrument_id = i.id
+                        AND a.status = 'active'
+                  )
+              )
+            ORDER BY upper(coalesce(i.ticker, i.name)), i.id
+            """
+        ).fetchall()
+
+    company_tokens = {
+        tok
+        for tok in re.findall(r"[A-Z0-9]+", str(company_name or "").upper())
+        if len(tok) >= 2
+    }
+
+    def _rank(r: sqlite3.Row) -> tuple[int, str, int]:
+        ticker = str(r["ticker"] or "").strip().upper()
+        name = str(r["name"] or "").strip().upper()
+        hit = 0 if (ticker and ticker in company_tokens) or any(
+            t in name for t in company_tokens
+        ) else 1
+        return (hit, ticker or name, int(r["id"]))
+
+    sorted_rows = sorted(rows, key=_rank)
+    return [
+        InstrumentMatchCandidate(
+            instrument_id=int(r["id"]),
+            name=str(r["name"]),
+            ticker=str(r["ticker"]).strip() if r["ticker"] else None,
+            isin=str(r["isin"]).strip() if r["isin"] else None,
+            exchange=str(r["exchange"]).strip() if r["exchange"] else None,
+            currency=str(r["currency"] or "USD").strip().upper() or "USD",
+        )
+        for r in sorted_rows
+    ]
+
+
+def find_tickerless_usd_company_matches(
+    conn: sqlite3.Connection,
+    *,
+    owner_pan: str | None = None,
+) -> list[Any]:
+    """Active tickerless/ISIN-less USD equities (e.g. saved earlier from E*TRADE Cash)."""
+    from chavanni.core.ingest.models import InstrumentMatchCandidate
+
+    clean_pan = str(owner_pan or "").strip().upper() or None
+    if clean_pan:
+        rows = conn.execute(
+            """
+            SELECT DISTINCT i.id, i.name, i.ticker, i.isin, i.exchange, i.currency
+            FROM instruments i
+            WHERE i.kind IN ('equity', 'etf')
+              AND upper(trim(coalesce(i.currency, 'INR'))) != 'INR'
+              AND trim(coalesce(i.ticker, '')) = ''
+              AND trim(coalesce(i.isin, '')) = ''
+              AND EXISTS (
+                  SELECT 1 FROM ledger_events le
+                  JOIN accounts a ON a.id = le.account_id
+                  WHERE le.instrument_id = i.id
+                    AND a.status = 'active'
+                    AND upper(trim(coalesce(a.owner_pan, ''))) = ?
+                    AND le.event_type != 'REVERSAL'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM ledger_events rev
+                        WHERE rev.event_type = 'REVERSAL' AND rev.related_event_id = le.id
+                    )
+              )
+            ORDER BY upper(i.name), i.id
+            """,
+            (clean_pan,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT DISTINCT i.id, i.name, i.ticker, i.isin, i.exchange, i.currency
+            FROM instruments i
+            WHERE i.kind IN ('equity', 'etf')
+              AND upper(trim(coalesce(i.currency, 'INR'))) != 'INR'
+              AND trim(coalesce(i.ticker, '')) = ''
+              AND trim(coalesce(i.isin, '')) = ''
+              AND EXISTS (
+                  SELECT 1 FROM ledger_events le
+                  JOIN accounts a ON a.id = le.account_id
+                  WHERE le.instrument_id = i.id
+                    AND a.status = 'active'
+                    AND le.event_type != 'REVERSAL'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM ledger_events rev
+                        WHERE rev.event_type = 'REVERSAL' AND rev.related_event_id = le.id
+                    )
+              )
+            ORDER BY upper(i.name), i.id
+            """
+        ).fetchall()
+    return [
+        InstrumentMatchCandidate(
+            instrument_id=int(r["id"]),
+            name=str(r["name"]),
+            ticker=None,
+            isin=None,
+            exchange=str(r["exchange"]).strip() if r["exchange"] else None,
+            currency=str(r["currency"] or "USD").strip().upper() or "USD",
+        )
+        for r in rows
+    ]
+
+
+def find_prior_cash_company_pin(
+    conn: sqlite3.Connection,
+    *,
+    company_key: str,
+    owner_pan: str | None = None,
+) -> int | None:
+    """Reuse a confirmed E*TRADE Cash company -> USD share link from an active committed import."""
+    clean_key = str(company_key or "").strip().upper()
+    if not clean_key:
+        return None
+    clean_pan = str(owner_pan or "").strip().upper() or None
+    rows = conn.execute(
+        """
+        SELECT ic.content
+        FROM import_commits ic
+        JOIN import_files f ON f.id = ic.import_file_id
+        WHERE f.status = 'committed'
+          AND f.source_kind = 'etrade_cash_transactions'
+          AND ic.seq = (
+              SELECT MAX(ic2.seq) FROM import_commits ic2
+              WHERE ic2.import_file_id = f.id
+          )
+        ORDER BY ic.seq DESC
+        """
+    ).fetchall()
+    inst_key = f"ETRADE_CO:{clean_key}"
+    for r in rows:
+        try:
+            content = json.loads(str(r["content"] or "{}"))
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(content, dict):
+            continue
+        inst_ids = content.get("instrument_ids")
+        if not isinstance(inst_ids, dict) or inst_key not in inst_ids:
+            continue
+        if clean_pan:
+            acc_ids = content.get("account_ids")
+            if isinstance(acc_ids, dict) and acc_ids:
+                owners = set()
+                for aid in acc_ids.values():
+                    arow = conn.execute(
+                        "SELECT owner_pan FROM accounts WHERE id = ?", (int(aid),)
+                    ).fetchone()
+                    if arow and arow["owner_pan"]:
+                        owners.add(str(arow["owner_pan"]).strip().upper())
+                if owners and clean_pan not in owners:
+                    continue
+        target_id = int(inst_ids[inst_key])
+        cand = conn.execute(
+            """
+            SELECT id, kind, currency FROM instruments
+            WHERE id = ? AND kind IN ('equity', 'etf')
+              AND upper(trim(coalesce(currency, 'INR'))) != 'INR'
+            """,
+            (target_id,),
+        ).fetchone()
+        if cand is not None:
+            return int(cand["id"])
+    return None
+
+
 def _same_day_conflicts(
     conn: sqlite3.Connection,
     account_id: int,
@@ -644,6 +1255,19 @@ def _same_day_conflicts(
             sdetail = {}
         existing_trade_id = str(sdetail.get("trade_id") or "").strip()
         if incoming_trade_id and existing_trade_id and incoming_trade_id != existing_trade_id:
+            continue
+        from chavanni.core.rsu import rsu_linked_vest_key, rsu_vest_key
+
+        incoming_rsu_key = rsu_vest_key(ev.detail) or rsu_linked_vest_key(ev.detail)
+        existing_rsu_key = rsu_vest_key(sdetail) or rsu_linked_vest_key(sdetail)
+        # Skip same-day conflicts when both rows carry external keys or both carry manual "rsu:"
+        # keys; only flag when one side is manual and the other is an imported external key.
+        if (
+            incoming_rsu_key
+            and existing_rsu_key
+            and incoming_rsu_key != existing_rsu_key
+            and incoming_rsu_key.startswith("rsu:") == existing_rsu_key.startswith("rsu:")
+        ):
             continue
         found.append(srow)
     return found
@@ -797,7 +1421,7 @@ def _best_conflict_assignment(
                 day = None
         try:
             qty_abs: Decimal | None = abs(Decimal(text("quantity")))
-        except Exception:  # noqa: BLE001
+        except InvalidOperation:
             qty_abs = None
         detail_raw = text("detail")
         try:
@@ -1295,7 +1919,6 @@ class _RunOutcome:
     captured: CapturedState | None
     inserted_event_ids: dict[int, int]
     stored_settlements: list[StoredSettlement]
-    had_broker_by_group: dict[str, bool] = dataclasses.field(default_factory=dict)
 
 
 def _is_depository_event(ev: ParsedEvent) -> bool:

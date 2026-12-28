@@ -709,7 +709,7 @@ def test_holdings_and_mcp_show_tax_and_paid_cost_separately(world: World) -> Non
         sc = res.structured_content
         return sc.get("result", sc)
 
-    (lot,) = asyncio.run(call("get_lots", {"pan": PAN_A, "as_of": "2025-12-10"}))
+    (lot,) = asyncio.run(call("get_lots", {"pan": PAN_A, "as_of": "2025-12-10"}))["rows"]
     assert lot["remaining_cost"] == "10000.00"
     assert lot["paid_remaining_cost"] == "0.00"
     assert lot["unit_cost"] == "100.0000"
@@ -718,7 +718,7 @@ def test_holdings_and_mcp_show_tax_and_paid_cost_separately(world: World) -> Non
     assert lot["paid_unrealized_gain"] == "12000.00"
     assert lot["rule_note"] is not None and "Not verified" in lot["rule_note"]
 
-    (mh,) = asyncio.run(call("get_holdings", {"pan": PAN_A, "as_of": "2025-12-10"}))
+    (mh,) = asyncio.run(call("get_holdings", {"pan": PAN_A, "as_of": "2025-12-10"}))["rows"]
     assert mh["cost_basis"] == "0.00"
     assert mh["tax_cost_basis"] == "10000.00"
     assert mh["avg_cost"] == "100.0000"
@@ -1064,7 +1064,7 @@ def test_between_record_and_allotment_the_pending_adjustment_is_in_unrealized_ga
         sc = res.structured_content
         return sc.get("result", sc)
 
-    (mcp_h,) = asyncio.run(call("get_holdings", {"pan": PAN_A, "as_of": "2026-12-12"}))
+    (mcp_h,) = asyncio.run(call("get_holdings", {"pan": PAN_A, "as_of": "2026-12-12"}))["rows"]
     assert mcp_h["unrealized_gain"] == "0.00"
     assert mcp_h["tax_cost_basis"] == "14000.00"
     assert mcp_h["bonus_stripping_adjustment"] == "6000.00"
@@ -1102,7 +1102,7 @@ def test_one_percentage_for_one_gain_everywhere(
         sc = res.structured_content
         return sc.get("result", sc)
 
-    (mh,) = asyncio.run(call("get_holdings", {"pan": PAN_A, "as_of": "2025-07-15"}))
+    (mh,) = asyncio.run(call("get_holdings", {"pan": PAN_A, "as_of": "2025-07-15"}))["rows"]
     assert mh["unrealized_gain"] == "800.00"
     assert mh["unrealized_gain_pct"] == "5.0"
 
@@ -1243,32 +1243,6 @@ def test_moved_bonus_lot_with_an_existing_adjustment_mentions_it_on_the_sale_row
     assert row.rule_note is not None
     assert "10,000.00" in row.rule_note
     assert "not carried across the transfer" in row.rule_note
-
-
-def test_frontend_holdings_totals_use_the_same_cost_for_the_percentage() -> None:
-    import json
-    import shutil
-    import subprocess
-
-    node = shutil.which("node")
-    assert node is not None
-    script = r"""
-import { holdingTotals } from "./frontend/src/lib/holdingsTotals.ts";
-const out = holdingTotals([
-  { cost_basis: "12000.00", tax_cost_basis: "16000.00", market_value: "16800.00", unrealized_gain: "800.00" },
-]);
-console.log(JSON.stringify(out));
-"""
-    result = subprocess.run(
-        [node, "--input-type=module", "-e", script],
-        cwd=Path(__file__).resolve().parents[2],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    got = json.loads(result.stdout)
-    assert got["gain"] == 800
-    assert got["gainPct"] == 5
 
 
 # ---------------------------------------------------------------------------------------
@@ -1708,9 +1682,9 @@ def test_quality_names_bonus_stripping_on_web_and_mcp(
         assert _codes(lot["quality"]) == ["bonus_stripping"]
         assert "Not verified" in lot["rule_note"]
 
-    (mh,) = asyncio.run(_mcp(world, "get_holdings", {"pan": PAN_A}))
+    (mh,) = asyncio.run(_mcp(world, "get_holdings", {"pan": PAN_A}))["rows"]
     assert _codes(mh["quality"]) == ["bonus_stripping"]
-    (ml,) = asyncio.run(_mcp(world, "get_lots", {"pan": PAN_A}))
+    (ml,) = asyncio.run(_mcp(world, "get_lots", {"pan": PAN_A}))["rows"]
     assert _codes(ml["quality"]) == ["bonus_stripping"]
     rep = asyncio.run(_mcp(world, "get_realized_gains", {"pan": PAN_A, "fy": "2025-26"}))
     assert '"bonus_stripping"' in json.dumps(rep)

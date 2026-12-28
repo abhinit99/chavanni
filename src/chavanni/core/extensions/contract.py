@@ -4,14 +4,11 @@ from __future__ import annotations
 
 import json
 import re
-from pathlib import Path
 from typing import Any
 
 from chavanni.core.change_sets import CORPORATE_ACTION_OP_KINDS, validate_change_set_payload
 from chavanni.core.extensions.manifest import PluginManifest
 from chavanni.core.log_redaction import redact_text
-
-CONTRACT_SCHEMA_PATH = Path(__file__).with_name("plugin-contract-v1.json")
 
 ALLOWED_LINK_PATHS: frozenset[str] = frozenset(
     {
@@ -38,10 +35,6 @@ _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 class PluginContractError(ValueError):
     """Raised when a plugin output violates plugin-contract-v1 or manifest permissions."""
-
-
-def load_contract_schema() -> dict[str, Any]:
-    return json.loads(CONTRACT_SCHEMA_PATH.read_text(encoding="utf-8"))
 
 
 def _clean_str(value: Any, *, field: str, min_len: int, max_len: int) -> str:

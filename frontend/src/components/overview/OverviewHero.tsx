@@ -20,6 +20,7 @@ export const OverviewHero: React.FC<{
   onSyncAll: () => void;
 }> = ({ data, privacy, syncing, sampleMode = false, onNavigate, onSyncAll }) => {
   const dayChangeDates = data.day_change_dates ?? [];
+  const splitDateShares = data.twr_split_date_shares ?? [];
   const benchmarkDiffPp =
     data.twr_pct !== null && data.benchmark_twr_pct !== null
       ? Number(data.twr_pct) - Number(data.benchmark_twr_pct)
@@ -34,6 +35,7 @@ export const OverviewHero: React.FC<{
     ? fmtCompactInr(Number(data.fd_snapshot_value), privacy)
     : null;
   const hasException = data.cost_unknown_count > 0 || data.unpriced_count > 0;
+  const noPriceCount = data.unpriced_count - (data.rate_missing_count ?? 0);
 
   return (
     <section className="cv-hero border-t-2 border-ink border-b border-rule pt-4 pb-4 space-y-4">
@@ -77,11 +79,12 @@ export const OverviewHero: React.FC<{
                   {unknownCostValue ? ` — ${unknownCostValue} left out of gain and XIRR` : ""}.
                 </span>
               )}
-              {data.unpriced_count > 0 && (
-                <span>{data.unpriced_count} without a price.</span>
+              {noPriceCount > 0 && <span>{noPriceCount} without a price.</span>}
+              {data.rate_missing_count > 0 && (
+                <span>{data.rate_missing_count} without an exchange rate.</span>
               )}
-              <Button variant="link" size="sm" onClick={() => onNavigate("holdings")}>
-                Add cost →
+              <Button variant="link" size="sm" onClick={() => onNavigate("health")}>
+                Fix in Quality →
               </Button>
             </div>
           )}
@@ -94,7 +97,7 @@ export const OverviewHero: React.FC<{
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <Button variant="primary" icon={<Upload />} onClick={() => onNavigate("inbox")}>
+          <Button variant="primary" icon={<Upload />} onClick={() => onNavigate("inbox", { inboxTab: "upload" })}>
             <span>Import statements</span>
           </Button>
           <Button
@@ -114,8 +117,9 @@ export const OverviewHero: React.FC<{
         </div>
       </div>
 
-      <div className="cv-stats grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 border-t border-ink">
-        <div className="py-3 sm:pr-5 border-b sm:border-b-0 border-rule sm:border-r">
+      {/* Below 360 px a gain in crores needs the whole width. */}
+      <div className="cv-stats grid grid-cols-1 min-[360px]:grid-cols-2 lg:grid-cols-4 border-t border-ink">
+        <div className="py-3 pr-3 sm:pr-5 border-rule min-[360px]:border-r border-b lg:border-b-0">
           <div className="font-label text-2xs label-case tracking-label text-ink-muted">
             Invested Capital
           </div>
@@ -129,7 +133,7 @@ export const OverviewHero: React.FC<{
           </div>
         </div>
 
-        <div className="py-3 sm:px-5 border-b sm:border-b-0 border-rule sm:border-r">
+        <div className="py-3 min-[360px]:pl-3 sm:pl-5 lg:pr-5 border-rule border-b lg:border-b-0 lg:border-r">
           <div className="font-label text-2xs label-case tracking-label text-ink-muted">
             Unrealized P&amp;L
           </div>
@@ -155,7 +159,7 @@ export const OverviewHero: React.FC<{
           </div>
         </div>
 
-        <div className="py-3 sm:px-5 border-b sm:border-b-0 border-rule sm:border-r">
+        <div className="py-3 pr-3 sm:pr-5 lg:pl-5 border-rule border-b min-[360px]:border-b-0 min-[360px]:border-r">
           <div className="font-label text-2xs label-case tracking-label text-ink-muted flex items-center gap-1">
             <span>Portfolio TWR</span>
             <InfoTip term="TWR" />
@@ -191,9 +195,28 @@ export const OverviewHero: React.FC<{
               </span>
             )}
           </div>
+          {splitDateShares.length > 0 && (
+            <div className="text-sm text-warning leading-snug mt-1">
+              Split date needs checking, so TWR leaves out{" "}
+              {splitDateShares.map((share, i) => (
+                <React.Fragment key={share.instrument_id}>
+                  {i > 0 && ", "}
+                  <Button
+                    variant="link"
+                    size="sm"
+                    onClick={() => onNavigate("holdings", { instrumentId: share.instrument_id })}
+                  >
+                    {/* Some themes cut plain button text to one line; a long name must wrap. */}
+                    <span className="whitespace-normal text-left">{share.name}</span>
+                  </Button>
+                </React.Fragment>
+              ))}
+              .
+            </div>
+          )}
         </div>
 
-        <div className="py-3 sm:pl-5">
+        <div className="py-3 min-[360px]:pl-3 sm:pl-5">
           <div className="font-label text-2xs label-case tracking-label text-ink-muted flex items-center gap-1">
             <span>Your Money (XIRR)</span>
             <InfoTip term="XIRR" />

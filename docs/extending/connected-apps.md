@@ -20,12 +20,12 @@ Use a connected app when you need to read portfolio data externally, submit stat
 3. Call the server with `Authorization: Bearer chv_...`. The token is shown once at creation.
 4. Restore safety: restoring a backup pauses every token until you resume it in Settings or with `chavanni mcp-token resume <id>`.
 
-The default local server is `http://chavanni.localhost:8765`; use your configured HTTPS domain for Docker/remote installs. `/api/ext/*` accepts Bearer tokens only — never browser cookies or `?pan=` parameters.
+The default local server is `http://127.0.0.1:8765` (`http://chavanni.localhost:8765` also works, but not every program on Linux can find that name). If another program uses that port, Chavanni takes the next free one, so check the address in **Settings → Connected apps & AI**; use your configured HTTPS domain for Docker/remote installs. `/api/ext/*` accepts Bearer tokens only — never browser cookies or `?pan=` parameters.
 
 ## REST examples
 
 ```bash
-export CHAVANNI_URL="http://chavanni.localhost:8765"
+export CHAVANNI_URL="http://127.0.0.1:8765"
 export CHAVANNI_TOKEN="chv_..."
 
 # List PANs visible to this token
@@ -38,6 +38,8 @@ curl -s "$CHAVANNI_URL/api/ext/overview?pan_id=$PAN_ID" \
 ```
 
 Read endpoints mirror the MCP read tools: `/api/ext/overview`, `holdings`, `lots`, `events`, `reconcile`, `realized-gains`, `tax-harvesting`, `income`, `look-through`, `corporate-action-feed`, `data-health`, `unmatched-sales`, `jobs`, and `pans`.
+
+`holdings`, `lots` and `events` answer with `rows`, `total_count` and `truncated`; ask for the next page with `offset`. A misspelt parameter or field name is refused, never ignored. See [errors](../cli-and-mcp.md#errors).
 
 Write and operational endpoints:
 
@@ -60,6 +62,43 @@ curl -s -X POST "$CHAVANNI_URL/api/ext/submit/file" \
 ```
 
 The full endpoint list, permission details, and auto-apply checks are in [CLI & MCP → Connected apps REST API](../cli-and-mcp.md#connected-apps-rest-api-apiext).
+
+## Example: price your own assets
+
+Chavanni has no price feed for things like physical gold or silver ([#421](https://github.com/shantanugoel/chavanni/issues/421) tracks that), but your own script can send a price for any custom asset.
+
+1. In Holdings, add a purchase with asset kind **Custom Asset**, such as `Gold 916`, with account name `HOME-1` and the quantity in grams. Use a separate asset for each purity, because each has its own price.
+2. Create a `submit-only` token.
+3. Have your script send the price of **one unit** as a `VALUATION`. Chavanni multiplies it by the units held, so the script never needs to know your quantity:
+
+```bash
+curl -s -X POST "$CHAVANNI_URL/api/ext/submit/statement" \
+  -H "Authorization: Bearer $CHAVANNI_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "retry_key": "gold-916-2026-12-26",
+    "statement": {
+      "format": "statement-v1",
+      "events": [{
+        "account": "HOME-1",
+        "institution": "Manual",
+        "kind": "custom",
+        "name": "Gold 916",
+        "event_type": "VALUATION",
+        "trade_date": "2026-12-26",
+        "quantity": "1",
+        "amount": "12800.00"
+      }]
+    }
+  }'
+```
+
+4. Approve it in **Inbox → To review**. The holding's value and XIRR then use the new price.
+
+- **Match the holding:** `name`, `account` and `institution` must be the same as on the holding, or a separate one can be created. Accounts you name by hand have the institution `Manual`.
+- **Choose how often:** each price is approved by you and kept as a transaction, so weekly or monthly is easier than daily. One request can price several assets.
+- **Correct a price:** a different price for the same day shows as a conflict. Choose **Replace existing** in Inbox, or the old price stays.
+- **Tax:** Chavanni doesn't work out tax on custom asset sales. See [Custom assets and bonds](../tax-rules.md#custom-assets-and-bonds).
 
 ## MCP and AI agents
 

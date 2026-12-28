@@ -2,24 +2,27 @@
 
 from __future__ import annotations
 
-import logging
 import re
 import sqlite3
 from collections import defaultdict
 from collections.abc import Sequence
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from typing import TYPE_CHECKING
 
 from fastapi import (
     HTTPException,
 )
 
 from chavanni.core.account_labels import account_label as format_account_label
+from chavanni.core.analytics.overview import _s
 from chavanni.core.config import Config
+from chavanni.core.labels import join_notes as _join_notes
 from chavanni.core.ledger import corporate_actions as corp_actions
 from chavanni.core.ledger.engine import (
     fy_bounds,
     latest_price,
     open_lot_tax_context,
+    priced_per_account,
     provident_valuation_note,
     scheme_class_on,
 )
@@ -35,30 +38,31 @@ from chavanni.core.ledger.models import (
     UnmatchedSale,
 )
 from chavanni.core.ledger.mutations import (
+    MANUAL_PRICE_KINDS,
     format_event_decimal,
 )
 from chavanni.core.ledger.quality import (
     ACQUIRED_ON_KEY,
     CORPORATE_ACTION_SIDE,
-    UNMATCHED_SALE_NOTE,
     event_facts_with_replay,
     event_quality,
     holding_quality,
     left_out_note,
     lot_quality,
-    plain_units,
     quality_payload,
     statement_balance_note,
     statement_display_amount,
 )
+from chavanni.core.nps import nps_details_payload
+from chavanni.core.number_format import plain_decimal
 from chavanni.core.pans import pan_for_id, pan_ids
-from chavanni.core.rounding import to_paisa
 from chavanni.core.settings import (
     effective_staleness_days,
 )
 from chavanni.core.sgb import (
     effective_sgb_details,
 )
+from chavanni.core.tax.foreign import foreign_lot_no_term_reason, is_foreign_currency
 from chavanni.web.schemas import (
     AllocationRowDto,
     BreakdownSliceDto,
@@ -78,13 +82,15 @@ from chavanni.web.schemas import (
     ReturnsLeftOutDto,
     RiskNoteDto,
     SgbDetailsDto,
+    SplitDateShareDto,
     TwrPointDto,
     UnmatchedSaleDto,
 )
 
-log = logging.getLogger(__name__)
-
 PAN_SHAPED_RE = re.compile(r"[A-Za-z]{5}[0-9]{4}[A-Za-z]")
+
+if TYPE_CHECKING:
+    from chavanni.core.analytics.overview import FreshnessChipData
 
 
 def _units_text(value: Decimal) -> str:
@@ -102,7 +108,8 @@ def _corporate_action_dtos(
     effects: Sequence[BonusEffect],
 ) -> list[CorporateActionDto]:
     """The instrument's saved actions with what each bonus did per account (only `pan`'s, if given)."""
-    whole = corp_actions.is_whole_unit_kind(ledger.instruments[instrument_id].effective_kind)
+    inst_obj = ledger.instruments[instrument_id]
+    whole = corp_actions.is_whole_unit_kind(inst_obj.effective_kind, inst_obj.currency)
     by_action: dict[int, list[CorporateActionEffectDto]] = defaultdict(list)
     for effect in effects:
         if effect.instrument_id != instrument_id:
@@ -336,38 +343,8 @@ def _pan_file_part(conn: sqlite3.Connection, pan: str | None) -> str:
     return label
 
 
-def _join_notes(*notes: str | None) -> str | None:
-    kept = [n for n in notes if n]
-    return " ".join(kept) if kept else None
-
-
-def _s(v: Decimal | None, places: int = 2) -> str | None:
-    if v is None:
-        return None
-    if places == 4:
-        return f"{v:.4f}"
-    if places == 1:
-        return f"{v:.1f}"
-    # Money on every screen uses the same paisa rounding as tax and holdings.
-    return f"{to_paisa(v):.2f}"
-
-
-def _pan_id_for(ledger: Ledger, pan: str | None) -> str | None:
-    if not pan:
-        return None
-    info = ledger.pans.get(pan)
-    return info.pan_id if info and info.pan_id else None
-
-
-def _owner_pan_id(ledger: Ledger, owner_pans) -> str | None:
-    pans = [p for p in (owner_pans or ()) if p]
-    if len(pans) != 1:
-        return None
-    return _pan_id_for(ledger, pans[0])
-
-
-def _quality_dto(q, *, pan_id: str | None = None, instrument_id: int | None = None) -> QualityDto:
-    return QualityDto(**quality_payload(q, pan_id=pan_id, instrument_id=instrument_id))
+def _quality_dto(q) -> QualityDto:
+    return QualityDto(**quality_payload(q))
 
 
 def _staleness_limits(conn, cfg: Config) -> dict[str, int]:
@@ -386,18 +363,16 @@ def _event_amount_detail(ev: LedgerEvent, key: str) -> str | None:
         return str(raw)
 
 
-def _event_quality(ledger: Ledger, ev: LedgerEvent) -> dict[str, object]:
+def _event_quality(ledger: Ledger, ev: LedgerEvent, *, replay=None) -> dict[str, object]:
     """Cost/purchase-date knowledge and data-quality state of RecentEventDto."""
-    facts = event_facts_with_replay(ledger, ev)
+    facts = event_facts_with_replay(ledger, ev, replay=replay)
     acq_on = (
         ev.detail.get(ACQUIRED_ON_KEY)
         if ev.event_type in ("OPENING_LOT", "TRANSFER_IN", "SWITCH_IN_MERGER", "SEGREGATION")
         and facts.acquired_known
         else None
     )
-    acc = ledger.accounts.get(ev.account_id)
     inst = ledger.instruments.get(ev.instrument_id)
-    pan_id = _pan_id_for(ledger, acc.owner_pan if acc else None)
     detail = ev.detail if isinstance(ev.detail, dict) else {}
     is_nps_change = bool(detail.get("nps_scheme_change"))
     return {
@@ -422,7 +397,7 @@ def _event_quality(ledger: Ledger, ev: LedgerEvent) -> dict[str, object]:
             if is_nps_change
             else (facts.note or provident_valuation_note(ledger, ev))
         ),
-        "quality": quality_payload(event_quality(ledger, ev, pan_id=pan_id)),
+        "quality": quality_payload(event_quality(ledger, ev, replay=replay)),
     }
 
 
@@ -431,39 +406,102 @@ def _statement_fields(ev: LedgerEvent) -> dict[str, object]:
     se = ev.statement_explained
     note = statement_balance_note(su, se) if su is not None and se is not None else None
     return {
-        "statement_units": plain_units(su) if su is not None else None,
-        "statement_explained": plain_units(se) if se is not None else None,
+        "statement_units": plain_decimal(su) if su is not None else None,
+        "statement_explained": plain_decimal(se) if se is not None else None,
         "statement_note": note,
     }
 
 
 def _display_event_amount(ev: LedgerEvent) -> Decimal:
     """Amount shown for an event: a statement balance shows the amount for its added units."""
+    raw_amt = ev.raw_amount
     if ev.event_type == "OPENING_LOT" and ev.statement_units is not None:
-        detail = ev.detail if isinstance(ev.detail, dict) else {}
+        detail = ev.raw_detail if isinstance(ev.raw_detail, dict) else {}
         if detail.get("entered_for_units") is not None or ev.source_kind == "manual_edit":
-            return ev.amount
-        return statement_display_amount(ev.statement_units, abs(ev.quantity), ev.amount)
-    return ev.amount
+            return raw_amt
+        return statement_display_amount(ev.statement_units, abs(ev.quantity), raw_amt)
+    return raw_amt
 
 
-def _event_dto(ledger: Ledger, ev: LedgerEvent) -> RecentEventDto:
+def _event_dto(ledger: Ledger, ev: LedgerEvent, *, replay=None) -> RecentEventDto:
+    from chavanni.core.log_redaction import redact_text
+
     acc = ledger.accounts[ev.account_id]
     inst = ledger.instruments[ev.instrument_id]
+    raw_detail = ev.raw_detail if isinstance(ev.raw_detail, dict) else {}
+    raw_withheld = raw_detail.get("foreign_tax_withheld")
+    withheld_str: str | None = None
+    if raw_withheld not in (None, ""):
+        try:
+            withheld_str = format_event_decimal(Decimal(str(raw_withheld)), 2)
+        except InvalidOperation:
+            withheld_str = str(raw_withheld)
+
+    def _raw_money(key: str) -> str | None:
+        val = raw_detail.get(key)
+        if val in (None, ""):
+            return None
+        try:
+            return format_event_decimal(Decimal(str(val)), 2)
+        except InvalidOperation:
+            return str(val)
+
     return RecentEventDto(
         id=ev.id,
         trade_date=ev.trade_date.isoformat(),
         event_type=ev.event_type,
         instrument_id=inst.id,
         instrument_name=inst.name,
+        account_id=acc.id,
         account_label=format_account_label(acc.institution, acc.external_id, acc.kind),
         owner_pan=acc.owner_pan,
         quantity=format_event_decimal(ev.quantity, 4),
-        price=format_event_decimal(ev.price, 2),
+        price=format_event_decimal(ev.raw_price, 2),
         amount=format_event_decimal(_display_event_amount(ev), 2),
-        fees=format_event_decimal(ev.fees, 2),
+        fees=format_event_decimal(ev.raw_fees, 2),
+        currency=ev.raw_currency,
+        foreign_tax_withheld=withheld_str,
+        dividend_tax_date=(
+            str(raw_detail["dividend_tax_date"])
+            if raw_detail.get("dividend_tax_date")
+            else None
+        ),
+        dividend_tax_country=(
+            str(raw_detail["dividend_tax_country"])
+            if raw_detail.get("dividend_tax_country")
+            else None
+        ),
+        rsu_vest_key=(
+            str(raw_detail["rsu_vest_key"]) if raw_detail.get("rsu_vest_key") else None
+        ),
+        linked_vest_key=(
+            str(raw_detail["linked_vest_key"]) if raw_detail.get("linked_vest_key") else None
+        ),
+        vested_shares=(
+            str(raw_detail["vested_shares"])
+            if raw_detail.get("vested_shares") not in (None, "")
+            else None
+        ),
+        withheld_shares=(
+            str(raw_detail["withheld_shares"])
+            if raw_detail.get("withheld_shares") not in (None, "")
+            else None
+        ),
+        salary_tax_withheld=_raw_money("salary_tax_withheld"),
+        employer_tax_inr_per_share=_raw_money("employer_tax_inr_per_share"),
+        grant_number=(
+            redact_text(str(raw_detail["grant_number"]))
+            if raw_detail.get("grant_number")
+            else None
+        ),
+        vest_date=(str(raw_detail["vest_date"]) if raw_detail.get("vest_date") else None),
+        vest_period=(
+            redact_text(str(raw_detail["vest_period"]))
+            if raw_detail.get("vest_period")
+            else None
+        ),
         source_kind=ev.source_kind,
-        **_event_quality(ledger, ev),
+        **_event_quality(ledger, ev, replay=replay),
         **_statement_fields(ev),
     )
 
@@ -484,7 +522,7 @@ def _lot_figures(
     An unknown cost shows no cost or gain, an unknown date no purchase date or term: never a guess.
     """
     inst_lot = ledger.instruments.get(lot.instrument_id)
-    if inst_lot is not None and inst_lot.kind == "custom":
+    if priced_per_account(ledger, lot.instrument_id):
         pt = latest_price(
             ledger,
             lot.instrument_id,
@@ -517,6 +555,9 @@ def _lot_figures(
         "holding_from": decision.holding_from.isoformat() if decision else None,
         "term_status": decision.term if decision else None,
         "rule_note": _join_notes(rule_note, lot.bonus_stripping_note, getattr(lot, "link_note", None)),
+        "term_unknown_reason": foreign_lot_no_term_reason(ledger, lot, ledger.as_of)
+        if is_foreign_currency(inst_lot)
+        else None,
         "market_value": _s(mv),
         "unrealized_gain": _s(lot.unrealized_gain(mv)),
         "recorded_on": lot.recorded_on.isoformat() if lot.recorded_on else None,
@@ -535,13 +576,10 @@ def _lot_figures(
                 kind=kind,
                 price_source=price_source,
                 scheme_basis=scheme_basis,
-                pan_id=_pan_id_for(ledger, lot.owner_pan),
                 classification_guessed=cls.guessed,
                 rule_note=rule_note,
                 staleness_days=staleness_days,
             ),
-            pan_id=_pan_id_for(ledger, lot.owner_pan),
-            instrument_id=lot.instrument_id,
         ),
     }
 
@@ -558,7 +596,6 @@ def _holding_quality(
     left_out=None,
     event_breakdown_map=None,
 ) -> dict[str, object]:
-    pan_id = _pan_id_for(ledger, pan) or _owner_pan_id(ledger, h.owner_pans)
     return {
         "cost_known": h.cost_known,
         "acquired_known": h.acquired_known,
@@ -573,13 +610,10 @@ def _holding_quality(
                 reconcile_rows=reconcile_rows,
                 pan=pan,
                 bucket=bucket,
-                pan_id=pan_id,
                 staleness_days=staleness_days,
                 left_out=left_out,
                 event_breakdown_map=event_breakdown_map,
             ),
-            pan_id=pan_id,
-            instrument_id=h.instrument_id,
         ),
         "unmatched_sales": [_unmatched_sale_dto(s) for s in h.unmatched_sales],
     }
@@ -628,21 +662,8 @@ def _sgb_details_for_instrument(inst) -> SgbDetailsDto | None:
 
 def nps_details_dto(inst) -> NpsDetailsDto | None:
     """NPS scheme details and tax note, or None for another kind."""
-    if inst is None or inst.kind != "nps":
-        return None
-    from chavanni.core.nps import NPS_TAX_NOTE, nps_details_for_instrument
-
-    details = nps_details_for_instrument(inst)
-    if details is None:
-        return None
-    return NpsDetailsDto(
-        scheme_code=details.scheme_code,
-        pension_fund_manager=details.pension_fund_manager,
-        asset_class=details.asset_class,
-        tier=details.tier,
-        locked=details.locked,
-        tax_note=NPS_TAX_NOTE,
-    )
+    payload = nps_details_payload(inst)
+    return NpsDetailsDto(**payload) if payload is not None else None
 
 
 def _holding_dto(
@@ -656,6 +677,7 @@ def _holding_dto(
     staleness_days=None,
     left_out=None,
     event_breakdown_map=None,
+    foreign_breakdown=None,
 ) -> HoldingDto:
     inst = ledger.instruments.get(h.instrument_id)
     xirr_reasons = list(h.xirr_left_out_reasons)
@@ -673,6 +695,7 @@ def _holding_dto(
                 code for code in xirr_reasons if code != CORPORATE_ACTION_SIDE
             ]
             xirr_note = left_out_note(xirr_reasons)
+    fb = foreign_breakdown
     return HoldingDto(
         instrument_id=h.instrument_id,
         fd_reference_masked=(
@@ -685,6 +708,7 @@ def _holding_dto(
         name=h.name,
         kind=h.kind,
         bucket=h.bucket,
+        currency=inst.currency if inst is not None else "INR",
         amc=h.amc,
         category=h.category,
         sub_category=h.sub_category,
@@ -697,12 +721,28 @@ def _holding_dto(
         cost_basis=_s(h.cost_basis),
         latest_price=_s(h.latest_price),
         price_date=h.price_date.isoformat() if h.price_date else None,
+        fx_rate=_s(getattr(h, "fx_rate", None), 4),
+        fx_rate_date=h.fx_rate_date.isoformat() if getattr(h, "fx_rate_date", None) else None,
         price_source=h.price_source,
+        takes_manual_price=inst is not None and inst.kind in MANUAL_PRICE_KINDS,
+        fx_missing_date=h.fx_missing_date.isoformat() if h.fx_missing_date else None,
         market_value=_s(h.market_value),
         day_change=_s(h.day_change),
         day_change_pct=_s(h.day_change_pct, 1),
         unrealized_gain=_s(h.unrealized_gain),
         unrealized_gain_pct=_s(h.unrealized_gain_pct, 1),
+        native_avg_cost=_s(fb.native_avg_cost) if fb is not None else None,
+        native_cost_basis=_s(fb.native_cost_basis) if fb is not None else None,
+        native_latest_price=_s(fb.native_latest_price) if fb is not None else None,
+        native_market_value=_s(fb.native_market_value) if fb is not None else None,
+        native_day_change=_s(fb.native_day_change) if fb is not None else None,
+        native_day_change_pct=_s(fb.native_day_change_pct, 1) if fb is not None else None,
+        native_unrealized_gain=_s(fb.native_unrealized_gain) if fb is not None else None,
+        native_unrealized_gain_pct=(
+            _s(fb.native_unrealized_gain_pct, 1) if fb is not None else None
+        ),
+        share_gain_inr=_s(fb.share_gain_inr) if fb is not None else None,
+        fx_gain_inr=_s(fb.fx_gain_inr) if fb is not None else None,
         xirr_pct=_s(h.xirr_pct, 1),
         xirr_annualised=h.xirr_annualised,
         xirr_left_out_reasons=xirr_reasons,
@@ -743,10 +783,15 @@ def _sold_out_holding(
     sales: list[UnmatchedSale],
     *,
     pan: str | None = None,
-    quality_note: str | None = UNMATCHED_SALE_NOTE,
+    quality_note: str | None = None,
     left_out_reasons: tuple[str, ...] = (),
 ) -> HoldingSummary:
     """Summary for the detail panel of an instrument that is fully sold out (no open units)."""
+    effective_note = (
+        quality_note
+        if quality_note is not None
+        else (sales[0].cause if sales else None)
+    )
     inst = ledger.instruments[instrument_id]
     sold_out_class = scheme_class_on(ledger, instrument_id, ledger.as_of)
     if sales:
@@ -805,13 +850,43 @@ def _sold_out_holding(
         cost_known=True,
         acquired_known=True,
         cost_unknown_units=ZERO,
-        quality_note=quality_note,
+        quality_note=effective_note,
         unmatched_sales=tuple(sales),
         xirr_left_out_reasons=left_out_reasons,
     )
 
 
-def overview_response(data, ledger: Ledger) -> OverviewResponse:
+def freshness_chip_dtos(chips: list[FreshnessChipData]) -> list[FreshnessChipDto]:
+    return [
+        FreshnessChipDto(
+            source_kind=c.source_kind,
+            label=c.label,
+            last_date=c.last_date,
+            age_days=c.age_days,
+            stale=c.stale,
+            last_checked_at=c.last_checked_at,
+        )
+        for c in chips
+    ]
+
+
+def _overview_holding_dto(h) -> OverviewHoldingDto:
+    return OverviewHoldingDto(
+        instrument_id=h.instrument_id,
+        name=h.name,
+        kind=h.kind,
+        market_value=h.market_value,
+        cost_basis=h.cost_basis,
+        weight_pct=h.weight_pct,
+        unrealized_gain=h.unrealized_gain,
+        unrealized_gain_pct=h.unrealized_gain_pct,
+        day_change=h.day_change,
+        day_change_pct=h.day_change_pct,
+        pending_bonus_note=h.pending_bonus_note,
+    )
+
+
+def overview_response(data, ledger: Ledger, *, replay=None) -> OverviewResponse:
     """Build the Overview response DTO from the core calculation result."""
     from chavanni.core.analytics.overview import OverviewData
 
@@ -836,17 +911,7 @@ def overview_response(data, ledger: Ledger) -> OverviewResponse:
         xirr_annualised=data.xirr_annualised,
         xirr_multi_root_warning=data.xirr_multi_root_warning,
         lead_sentence=data.lead_sentence,
-        freshness_chips=[
-            FreshnessChipDto(
-                source_kind=c.source_kind,
-                label=c.label,
-                last_date=c.last_date,
-                age_days=c.age_days,
-                stale=c.stale,
-                last_checked_at=c.last_checked_at,
-            )
-            for c in data.freshness_chips
-        ],
+        freshness_chips=freshness_chip_dtos(data.freshness_chips),
         allocation_rows=[
             AllocationRowDto(
                 label=r.label,
@@ -860,7 +925,8 @@ def overview_response(data, ledger: Ledger) -> OverviewResponse:
                 cost_unknown_count=r.cost_unknown_count,
                 cost_unknown_value=r.cost_unknown_value,
                 unpriced_count=r.unpriced_count,
-                quality=_quality_dto(r.quality, pan_id=data.quality_pan_id),
+                rate_missing_count=r.rate_missing_count,
+                quality=_quality_dto(r.quality),
             )
             for r in data.allocation_rows
         ],
@@ -874,7 +940,7 @@ def overview_response(data, ledger: Ledger) -> OverviewResponse:
             )
             for p in data.twr_series
         ],
-        recent_events=[_event_dto(ledger, ev) for ev in data.recent_events],
+        recent_events=[_event_dto(ledger, ev, replay=replay) for ev in data.recent_events],
         risk_notes=[
             RiskNoteDto(
                 note_key=n.note_key,
@@ -897,58 +963,14 @@ def overview_response(data, ledger: Ledger) -> OverviewResponse:
         ],
         market_cap_eligible_count=data.market_cap_eligible_count,
         market_cap_unpriced_count=data.market_cap_unpriced_count,
+        market_cap_rate_missing_count=data.market_cap_rate_missing_count,
         sector_mix=[
             BreakdownSliceDto(label=s.label, value=s.value, pct=s.pct)
             for s in data.sector_mix
         ],
-        top_holdings=[
-            OverviewHoldingDto(
-                instrument_id=h.instrument_id,
-                name=h.name,
-                kind=h.kind,
-                market_value=h.market_value,
-                cost_basis=h.cost_basis,
-                weight_pct=h.weight_pct,
-                unrealized_gain=h.unrealized_gain,
-                unrealized_gain_pct=h.unrealized_gain_pct,
-                day_change=h.day_change,
-                day_change_pct=h.day_change_pct,
-                pending_bonus_note=h.pending_bonus_note,
-            )
-            for h in data.top_holdings
-        ],
-        top_gainers=[
-            OverviewHoldingDto(
-                instrument_id=h.instrument_id,
-                name=h.name,
-                kind=h.kind,
-                market_value=h.market_value,
-                cost_basis=h.cost_basis,
-                weight_pct=h.weight_pct,
-                unrealized_gain=h.unrealized_gain,
-                unrealized_gain_pct=h.unrealized_gain_pct,
-                day_change=h.day_change,
-                day_change_pct=h.day_change_pct,
-                pending_bonus_note=h.pending_bonus_note,
-            )
-            for h in data.top_gainers
-        ],
-        top_losers=[
-            OverviewHoldingDto(
-                instrument_id=h.instrument_id,
-                name=h.name,
-                kind=h.kind,
-                market_value=h.market_value,
-                cost_basis=h.cost_basis,
-                weight_pct=h.weight_pct,
-                unrealized_gain=h.unrealized_gain,
-                unrealized_gain_pct=h.unrealized_gain_pct,
-                day_change=h.day_change,
-                day_change_pct=h.day_change_pct,
-                pending_bonus_note=h.pending_bonus_note,
-            )
-            for h in data.top_losers
-        ],
+        top_holdings=[_overview_holding_dto(h) for h in data.top_holdings],
+        top_gainers=[_overview_holding_dto(h) for h in data.top_gainers],
+        top_losers=[_overview_holding_dto(h) for h in data.top_losers],
         monthly_cashflows=[
             MonthlyCashflowDto(
                 month_key=m.month_key,
@@ -965,19 +987,24 @@ def overview_response(data, ledger: Ledger) -> OverviewResponse:
         cost_unknown_value=data.cost_unknown_value,
         fd_snapshot_value=data.fd_snapshot_value,
         unpriced_count=data.unpriced_count,
+        rate_missing_count=data.rate_missing_count,
         xirr_excluded_count=data.xirr_excluded_count,
         pending_bonus_note=data.pending_bonus_note,
         twr_excluded_count=data.twr_excluded_count,
+        twr_split_date_shares=[
+            SplitDateShareDto(instrument_id=instrument_id, name=name)
+            for instrument_id, name in data.twr_split_date_shares
+        ],
         returns_left_out=[
             ReturnsLeftOutDto(code=code, label=label, count=count, twr=twr)
             for code, label, count, twr in data.returns_left_out
         ],
-        net_worth_quality=_quality_dto(data.net_worth_quality, pan_id=data.quality_pan_id),
-        day_change_quality=_quality_dto(data.day_change_quality, pan_id=data.quality_pan_id),
-        invested_quality=_quality_dto(data.invested_quality, pan_id=data.quality_pan_id),
-        gain_quality=_quality_dto(data.gain_quality, pan_id=data.quality_pan_id),
-        xirr_quality=_quality_dto(data.xirr_quality, pan_id=data.quality_pan_id),
-        twr_quality=_quality_dto(data.twr_quality, pan_id=data.quality_pan_id),
+        net_worth_quality=_quality_dto(data.net_worth_quality),
+        day_change_quality=_quality_dto(data.day_change_quality),
+        invested_quality=_quality_dto(data.invested_quality),
+        gain_quality=_quality_dto(data.gain_quality),
+        xirr_quality=_quality_dto(data.xirr_quality),
+        twr_quality=_quality_dto(data.twr_quality),
         price_dates=list(data.price_dates),
         statement_dates=dict(data.statement_dates),
         import_dates=dict(data.import_dates),

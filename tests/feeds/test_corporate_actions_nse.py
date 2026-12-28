@@ -15,6 +15,7 @@ from chavanni.core.db.connect import connect_rw
 from chavanni.core.db.migrate import migrate
 from chavanni.core.feeds.corporate_actions_nse import (
     backfill_nse_corporate_actions,
+    classify_nse_purpose,
     extract_bc_csv_from_pr_zip,
     ingest_nse_pr_zip_bytes,
     parse_nse_bc_csv,
@@ -63,6 +64,17 @@ def test_parse_nse_ca_date_formats_and_errors() -> None:
         ("INT DIV - RE 1 PER SH", False),
         ("SPLDIV-1.50/INTDIV-1.50", False),
         ("DIV - RS 5/- PER SH", False),
+        ("NTDIV - RE 1 PER SH", False),
+        ("NTDIV - RE 1 PER SH/BONUS 1:1", True),
+        # Two dividends in one row, as NSE wrote them in 2026.
+        ("DIV/SPDV - RS 2 & 1", False),
+        ("INTDV/SPDV - RS 7 & RS 3", False),
+        ("DIV/SPDV RS 8.35/RS 3.35", False),
+        ("DIV/SPDIV - RS 2 & RE 1", False),
+        ("DIVSPDV - RS 2 & 0.75", False),
+        ("INTDVSPDVRS 7.50 & 86.50", False),
+        ("DIV/SPDV - RS 2 & 1:1", True),
+        ("DIV/SPDV - RS 2 & 1/BONUS 1:1", True),
         ("INTDIV - RS 3 PER SH/BONUS 1:1", True),
         ("INTDIV - RS 3 PER SH & CNSLDATNRE1 TO RS10", True),
         ("INTDIV - RS 3 PER SH CNSLDATNRE1 TO RS10", True),
@@ -103,6 +115,21 @@ def test_parse_nse_bc_csv_filters_routine_keeps_compound_and_validates_headers()
     bad_zip = _make_pr_zip("pd231226.csv", "FOO,BAR\n1,2\n")
     with pytest.raises(ValueError, match="bc\\*\\.csv"):
         extract_bc_csv_from_pr_zip(bad_zip)
+
+
+@pytest.mark.parametrize(
+    ("purpose", "category"),
+    [
+        ("CNSLDATNRE1 TO RS10", "split"),
+        ("FVSPLTFRM RS 10 TO RS 2", "split"),
+        ("BONUS1:1", "bonus"),
+        ("RIGHTS97:1000 @ PRM RS 9", "rights"),
+        ("RGHTS 1:4", "rights"),
+        ("ANNUAL GENERAL MEETING/BONUSES POLICY", "other_unparsed"),
+    ],
+)
+def test_short_forms_nse_uses_are_recognised(purpose: str, category: str) -> None:
+    assert classify_nse_purpose(purpose) == category
 
 
 def test_bundle_date_bhavcopy_matching_and_series_collapse(tmp_path: Path) -> None:
@@ -220,6 +247,52 @@ def test_backfill_does_not_overwrite_daily_data_date(tmp_path: Path) -> None:
         assert "data_date" not in bf
         assert bf["days_fetched"] == 1
         assert bf["rows_upserted"] == 1
+    finally:
+        conn.close()
+
+
+def test_backfill_pauses_after_bad_archive_but_not_after_404_or_http_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _db(tmp_path)
+    sleeps: list[float] = []
+    monkeypatch.setattr("chavanni.core.feeds.corporate_actions_nse.time.sleep", sleeps.append)
+    try:
+        # 2026-12-01 (Tue): 200 with corrupt zip (ValueError) -> must sleep
+        # 2026-12-02 (Wed): 404 -> no sleep
+        # 2026-12-03 (Thu): 500 -> no sleep
+        # 2026-12-04 (Fri): 200 valid zip -> must sleep
+        pr_ok = _make_pr_zip(
+            "bc041226.csv",
+            "SERIES,SYMBOL,RECORD_DT,EX_DT,PURPOSE\nEQ,OKCO,2026-12-04,2026-12-04,BONUS 1:1\n",
+        )
+
+        bhav_ok = _make_bhav_zip(
+            "TradDt,TckrSymb,SctySrs,ISIN,ClsPric,PrvsClsgPric\n"
+            "2026-12-04,OKCO,EQ,INE333A01011,100,200\n"
+        )
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            url = str(req.url)
+            if "PR011226.zip" in url:
+                return httpx.Response(200, content=b"not a zip file")
+            if "PR021226.zip" in url:
+                return httpx.Response(404)
+            if "PR031226.zip" in url:
+                return httpx.Response(500)
+            if "PR041226.zip" in url:
+                return httpx.Response(200, content=pr_ok)
+            if "BhavCopy_NSE_CM" in url:
+                return httpx.Response(200, content=bhav_ok)
+            return httpx.Response(404)
+
+        client = httpx.Client(transport=httpx.MockTransport(_handler))
+        bf = backfill_nse_corporate_actions(
+            conn, date(2026, 12, 1), date(2026, 12, 4), http=client, delay_seconds=0.25
+        )
+        assert bf["days_fetched"] == 1
+        assert len(bf["errors"]) == 2
+        assert sleeps == [0.25, 0.25]
     finally:
         conn.close()
 

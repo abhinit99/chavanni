@@ -7,7 +7,6 @@ tax figure. All PANs, names, account numbers and statements here are made up.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import sqlite3
 from datetime import UTC, date, datetime
@@ -21,17 +20,16 @@ from fastapi.testclient import TestClient
 
 from chavanni.core import clock
 from chavanni.core.config import Config
-from chavanni.core.db.connect import connect_rw, write_tx
-from chavanni.core.db.migrate import migrate
+from chavanni.core.db.connect import write_tx
 from chavanni.core.ingest.models import ImportResult
 from chavanni.core.ingest.pipeline import commit_import, preview_import, reverse_import
 from chavanni.core.ledger.engine import compute_holdings, load_ledger, replay_lots
 from chavanni.core.ledger.mutations import edit_event
 from chavanni.core.pans import pan_ids
 from chavanni.core.tax.gains import has_approaching_ltcg_lot, realized_gains, tax_harvesting
-from chavanni.mcp.server import create_mcp_server
-from chavanni.web.app import create_app
-from chavanni.web.auth import create_session, session_cookie_name
+from tests.support.app import client_for as _client
+from tests.support.app import fresh_db as _setup
+from tests.support.app import mcp_call as _mcp
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 PAN = "QQQQQ1111Q"  # allow-listed made-up sample PAN
@@ -53,13 +51,6 @@ ORIGIN = {"Origin": "https://localhost"}
 def _pinned_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     fixed = datetime.combine(TODAY, datetime.min.time(), tzinfo=UTC).replace(hour=6)
     monkeypatch.setattr(clock, "now_utc", lambda: fixed)
-
-
-def _setup(tmp_path: Path) -> tuple[Config, sqlite3.Connection]:
-    cfg = Config.load(data_dir=tmp_path / "data", config_dir=tmp_path / "cfg")
-    cfg.ensure_dirs()
-    migrate(cfg.db_path)
-    return cfg, connect_rw(cfg.db_path)
 
 
 def _demat_cas(
@@ -147,20 +138,6 @@ def _pid(conn: sqlite3.Connection) -> str:
     return pan_ids(conn)[PAN]
 
 
-def _client(cfg: Config, conn: sqlite3.Connection) -> TestClient:
-    sess = create_session(conn, scope="full")
-    client = TestClient(create_app(cfg), base_url="https://localhost")
-    client.cookies.set(session_cookie_name(cfg), sess.session_id)
-    return client
-
-
-def _mcp(cfg: Config, tool: str, args: dict[str, Any]) -> Any:
-    res = asyncio.run(create_mcp_server(cfg).call_tool(tool, args))
-    sc = getattr(res, "structured_content", None)
-    assert isinstance(sc, dict)
-    return sc.get("result", sc)
-
-
 def _manual(client: TestClient, **body: str) -> int:
     payload = {"pan": PAN, **body}
     r = client.post("/api/manual-events", json=payload, headers=ORIGIN)
@@ -240,12 +217,12 @@ def test_demat_cas_alone_shows_value_and_cost_unknown_but_no_gain_or_xirr(tmp_pa
         }
         assert {"cost_unknown", "purchase_date_unknown"} <= codes
 
-    mcp_h = {h["isin"]: h for h in _mcp(cfg, "get_holdings", {})}
+    mcp_h = {h["isin"]: h for h in _mcp(cfg, "get_holdings", {})["rows"]}
     assert mcp_h[HDFC]["market_value"] == "18000.00"
     assert mcp_h[HDFC]["cost_basis"] is None and mcp_h[HDFC]["unrealized_gain"] is None
     assert mcp_h[HDFC]["xirr_pct"] is None
     assert mcp_h[HDFC]["quality_reasons"] == ["cost_unknown", "purchase_date_unknown"]
-    mcp_lot = next(lot for lot in _mcp(cfg, "get_lots", {}) if lot["isin"] == HDFC)
+    mcp_lot = next(lot for lot in _mcp(cfg, "get_lots", {})["rows"] if lot["isin"] == HDFC)
     assert mcp_lot["acq_date"] is None and mcp_lot["remaining_cost"] is None
     assert mcp_lot["unrealized_gain"] is None and mcp_lot["tax_term"] is None
     mcp_ov = _mcp(cfg, "get_overview", {})

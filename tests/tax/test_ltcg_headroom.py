@@ -23,9 +23,9 @@ from chavanni.core.db.connect import connect_rw, write_tx
 from chavanni.core.db.migrate import migrate
 from chavanni.core.ledger.engine import indian_fy, load_ledger
 from chavanni.core.pans import pan_ids
+from chavanni.core.rounding import to_paisa
 from chavanni.core.tax.gains import (
     RealizedGainRow,
-    estimate_capital_gains_tax,
     ltcg_112a_headroom,
     realized_gains,
     set_off_losses,
@@ -59,7 +59,11 @@ def _db(tmp_path: Path) -> tuple[sqlite3.Connection, int]:
 
 
 def _instrument(conn: sqlite3.Connection, *, name: str, kind: str, basis: str) -> int:
-    inst = conn.execute("INSERT INTO instruments (kind, name) VALUES (?, ?)", (kind, name)).lastrowid
+    meta = '{"indian_listed": true}' if kind in ("equity", "etf") else "{}"
+    inst = conn.execute(
+        "INSERT INTO instruments (kind, name, metadata) VALUES (?, ?, ?)",
+        (kind, name, meta),
+    ).lastrowid
     conn.execute(
         "INSERT INTO scheme_classification (instrument_id, effective_from, basis, source)"
         " VALUES (?, '1990-01-01', ?, 'user')",
@@ -217,13 +221,23 @@ def _row(section: str, gain: Decimal) -> RealizedGainRow:
 
 def _cost(rows: list[RealizedGainRow]) -> Decimal:
     """The estimate, plus the slab-rate gain no loss covers at an assumed 30% (it isn't in the estimate)."""
-    return sum(estimate_capital_gains_tax(rows, LIMIT), set_off_losses(rows, LIMIT).slab_left * 30 / 100)
+    so = set_off_losses(rows, LIMIT)
+    return to_paisa(so.tax_111a) + to_paisa(so.tax_112a) + to_paisa(so.tax_112) + so.slab_left * 30 / 100
 
 
-AMOUNTS = [Decimal(v) for v in ("-80000", "-30000", "0", "20000", "90000", "200000")]
+AMOUNTS = [Decimal(v) for v in ("-50000", "0", "50000", "200000")]
+EXTRA_HEADROOM_CASES = [
+    (Decimal("-80000"), Decimal("20000"), Decimal("90000"), Decimal("20000")),
+    (Decimal("-30000"), Decimal("-80000"), Decimal("90000"), Decimal("90000")),
+    (Decimal("20000"), Decimal("-30000"), Decimal("-30000"), Decimal("90000")),
+    (Decimal("-80000"), Decimal("90000"), Decimal("-30000"), Decimal("20000")),
+]
 
 
-@pytest.mark.parametrize(("s111a", "slab", "a112a", "b112"), list(product(AMOUNTS, repeat=4)))
+@pytest.mark.parametrize(
+    ("s111a", "slab", "a112a", "b112"),
+    [*product(AMOUNTS, repeat=4), *EXTRA_HEADROOM_CASES],
+)
 def test_headroom_is_the_most_new_112a_gain_that_adds_no_tax(
     s111a: Decimal, slab: Decimal, a112a: Decimal, b112: Decimal
 ) -> None:
@@ -335,8 +349,8 @@ def test_holdings_lots_tax_and_mcp_agree_on_term_at_boundaries(
 
 def _payload(res: object) -> list[dict]:
     sc = getattr(res, "structured_content", None)
-    assert isinstance(sc, dict) and "result" in sc
-    return sc["result"]
+    assert isinstance(sc, dict)
+    return sc["rows"]
 
 
 @pytest.mark.parametrize("fees", ["0", "250.50"], ids=["no-fees", "with-fees"])

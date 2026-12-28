@@ -355,7 +355,8 @@ def _norm_decimal_text(val: Decimal) -> str:
 
 def event_content_hash(ev: LedgerEvent, acc: Account | None) -> str:
     """A stable hash of a event's own content (never its id, CSV position or import file)."""
-    detail = ev.detail if isinstance(ev.detail, dict) else {}
+    raw_detail = ev.raw_detail
+    detail = raw_detail if isinstance(raw_detail, dict) else {}
     parts: list[str] = [
         acc.kind if acc is not None else "",
         acc.institution if acc is not None else "",
@@ -364,10 +365,10 @@ def event_content_hash(ev: LedgerEvent, acc: Account | None) -> str:
         ev.trade_date.isoformat(),
         ev.settle_date.isoformat() if ev.settle_date else "",
         _norm_decimal_text(ev.quantity),
-        _norm_decimal_text(ev.price),
-        _norm_decimal_text(ev.amount),
-        _norm_decimal_text(ev.fees),
-        ev.currency,
+        _norm_decimal_text(ev.raw_price),
+        _norm_decimal_text(ev.raw_amount),
+        _norm_decimal_text(ev.raw_fees),
+        ev.raw_currency,
         "" if ev.source_kind == "manual_edit" else ev.dedup_key,
         ev.source_kind,
     ]
@@ -522,12 +523,6 @@ def parse_trade_time_key(value: object) -> int | None:
     return _parse_clock_text(text)
 
 
-def parse_trade_time_seconds(value: object) -> int | None:
-    """Seconds since IST midnight of a trade time written any way; None when unreadable."""
-    key = parse_trade_time_key(value)
-    return None if key is None else key // 1_000_000
-
-
 def natural_ref_key(value: object) -> tuple[tuple[int, object], ...]:
     """Natural order of an order/trade id (ASCII digits only, bounded); () when unusable."""
     text = str(value or "").strip()
@@ -581,7 +576,8 @@ def _detail_order_text(detail: Mapping[str, Any] | None) -> str:
 
 def event_content_order(ev: LedgerEvent) -> tuple[object, ...]:
     """Fixed content key: market-sale/depository flags, price, units, amount, fees, date, row."""
-    detail = ev.detail if isinstance(ev.detail, dict) else {}
+    raw_detail = ev.raw_detail
+    detail = raw_detail if isinstance(raw_detail, dict) else {}
     rank = _EVENT_CONTENT_RANK.get(ev.event_type, 9)
     if ev.event_type == "TRANSFER_IN" and detail.get("nps_scheme_change"):
         # Same-day NPS pay-ins precede a scheme-change credit arriving into the same scheme.
@@ -594,12 +590,12 @@ def event_content_order(ev: LedgerEvent) -> tuple[object, ...]:
             *flags,
             rank,
             ev.event_type,
-            abs(ev.price),
-            abs(ev.amount),
+            abs(ev.raw_price),
+            abs(ev.raw_amount),
             -abs(ev.quantity),
-            abs(ev.fees),
+            abs(ev.raw_fees),
             "",
-            ev.currency,
+            ev.raw_currency,
             "",
             "",
         )
@@ -612,12 +608,12 @@ def event_content_order(ev: LedgerEvent) -> tuple[object, ...]:
         *flags,
         rank,
         ev.event_type,
-        abs(ev.price),
-        abs(ev.amount),
+        abs(ev.raw_price),
+        abs(ev.raw_amount),
         -abs(ev.quantity),
-        abs(ev.fees),
+        abs(ev.raw_fees),
         acq,
-        ev.currency,
+        ev.raw_currency,
         desc,
         _detail_order_text(detail),
     )
@@ -727,10 +723,6 @@ def default_lot_key(day: date, lot_id: int) -> tuple[object, ...]:
     )
 
 
-def depository_row_hash(ev: LedgerEvent, acc: Account) -> str:
-    return event_content_hash(ev, acc)
-
-
 def depository_order_key(ev: LedgerEvent, acc: Account) -> tuple[object, ...]:
     """Content order for same-day depository rows (issue #14).
 
@@ -751,7 +743,7 @@ def depository_order_key(ev: LedgerEvent, acc: Account) -> tuple[object, ...]:
         not bool(ev.detail.get(ACQUIRED_ON_KEY)),
         account_order_key(acc),
         str(ev.detail.get("settlement_id") or ""),
-        depository_row_hash(ev, acc),
+        event_content_hash(ev, acc),
     )
 
 

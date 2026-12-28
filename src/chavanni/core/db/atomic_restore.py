@@ -23,7 +23,7 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -31,7 +31,7 @@ from typing import Any
 from chavanni.core.clock import now_ist
 from chavanni.core.config import Config, ConfigError, validate_config_toml_bytes
 from chavanni.core.db.backup import BackupError, fsync_dir, integrity_problems, write_checked_backup
-from chavanni.core.db.connect import SCHEMA_VERSION
+from chavanni.core.db.connect import SCHEMA_VERSION, read_schema_version
 from chavanni.core.db.migrate import MigrationError, migrate
 from chavanni.core.db.restore import (
     LOCK_FILENAME,
@@ -130,7 +130,7 @@ def validate_db_bytes(db_bytes: bytes, label: str) -> tuple[int, int]:
             conn.deserialize(memory_bytes)
             del memory_bytes
             problems = integrity_problems(conn)
-            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            version = read_schema_version(conn)
             tables = {
                 str(r[0])
                 for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -606,7 +606,6 @@ def _is_committed(config: Config) -> bool:
 
 
 def _journal_document(
-    config: Config,
     rid: str,
     stage_dir: str,
     *,
@@ -718,6 +717,15 @@ def install_state_atomically(
         had_old_db = config.db_path.exists()
         had_old_imports = config.imports_dir.exists()
         old_config_bytes = _read_config_files(config)
+        # Two computers restored from one backup must not look like one: each would replace the
+        # other's copies in a shared second backup folder.
+        state = replace(
+            state,
+            config_files={
+                **state.config_files,
+                "installation_id": old_config_bytes["installation_id"],
+            },
+        )
         had_old_config = {name: (config.config_dir / name).exists() for name in MANAGED_CONFIG_FILES}
         new_config = {name: (state.config_files.get(name) is not None) for name in MANAGED_CONFIG_FILES}
         bundle_planned = old_data_present
@@ -725,7 +733,6 @@ def install_state_atomically(
         bundle_tmp_name = f".tmp-chavanni-pre-restore-{stamp}-{rid}" if bundle_planned else None
         bundle_final_name = f"chavanni-pre-restore-{stamp}-{rid}" if bundle_planned else None
         journal = _journal_document(
-            config,
             rid,
             stage_dir_name,
             state="preparing",
@@ -883,7 +890,7 @@ def install_state_atomically(
             conn = sqlite3.connect(str(config.db_path))
             try:
                 problems = integrity_problems(conn)
-                restored_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+                restored_version = read_schema_version(conn)
             finally:
                 conn.close()
         except sqlite3.DatabaseError as exc:
@@ -916,7 +923,7 @@ def install_state_atomically(
         )
 
 
-def read_bundle_state(bundle_dir: Path, label: str) -> StateToInstall:
+def read_bundle_state(bundle_dir: Path) -> StateToInstall:
     """Read a pre-restore bundle folder (database, key, config and statements) into memory."""
     if is_windows_link(bundle_dir) or not bundle_dir.is_dir():
         raise RestoreError(f"Restore bundle {bundle_dir} is not a folder. Nothing was changed.")
@@ -977,7 +984,7 @@ def restore_bundle_atomically(
     post_stage_hook: Callable[[sqlite3.Connection], None] | None = None,
     _step_hook: Callable[[str], None] | None = None,
 ) -> AtomicRestoreResult:
-    state = read_bundle_state(source, str(source))
+    state = read_bundle_state(source)
     return install_state_atomically(
         config,
         state,

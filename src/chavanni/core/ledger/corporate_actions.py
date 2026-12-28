@@ -20,7 +20,7 @@ import re
 import sqlite3
 import unicodedata
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from decimal import Decimal, DecimalException, InvalidOperation, localcontext
@@ -31,7 +31,6 @@ from chavanni.core.account_labels import account_label as format_account_label
 from chavanni.core.db.connect import write_tx
 from chavanni.core.ledger.action_notes import share_action_statement_notes
 from chavanni.core.ledger.engine import (
-    BONUS_WHOLE_UNIT_KINDS,
     SHARE_CORPORATE_ACTION_KINDS,
     ledger_instrument_id,
     load_ledger,
@@ -61,6 +60,7 @@ from chavanni.core.ledger.models import (
     ReplayResult,
     effective_instrument_kind,
 )
+from chavanni.core.number_format import plain_decimal as plain
 from chavanni.core.tax.bonus_stripping import statement_bonus_difference_notes
 
 # The kinds the replay applies (issue #26).
@@ -132,16 +132,6 @@ class ActionDraft:
     new_name: str | None = None
     save_key: str | None = None
     save_fingerprint: str | None = None
-
-
-def plain(value: Decimal) -> str:
-    """A Decimal as exact plain digits without trailing zeros or an exponent."""
-    if value == ZERO:
-        return "0"
-    text = format(value, "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    return text if text not in ("-0", "") else "0"
 
 
 def _format_decimal(value: Decimal, places: int) -> str:
@@ -284,36 +274,30 @@ _SHARE_ONLY_VALUES = frozenset(
 )
 
 
-def _refuse_non_share_consideration(value: object, field: str) -> None:
+_NON_SHARE_CONSIDERATION_MSG = (
+    "A merger paid with cash or other consideration is not supported. Only a merger "
+    "paid in shares of an Indian company can be recorded."
+)
+
+
+def _refuse_non_share_consideration(value: object) -> None:
     """A merger paid only in shares: any cash or other consideration is refused."""
     if value is None:
         return
     if isinstance(value, bool):
         if value:
-            raise CorporateActionError(
-                "A merger paid with cash or other consideration is not supported. Only a merger "
-                "paid in shares of an Indian company can be recorded."
-            )
+            raise CorporateActionError(_NON_SHARE_CONSIDERATION_MSG)
         return
     if isinstance(value, (int, float, Decimal)):
         try:
             if Decimal(str(value)) != ZERO:
-                raise CorporateActionError(
-                    "A merger paid with cash or other consideration is not supported. Only a "
-                    "merger paid in shares of an Indian company can be recorded."
-                )
+                raise CorporateActionError(_NON_SHARE_CONSIDERATION_MSG)
         except InvalidOperation as exc:
-            raise CorporateActionError(
-                "A merger paid with cash or other consideration is not supported. Only a merger "
-                "paid in shares of an Indian company can be recorded."
-            ) from exc
+            raise CorporateActionError(_NON_SHARE_CONSIDERATION_MSG) from exc
         return
     text = str(value).strip().lower()
     if text not in _SHARE_ONLY_VALUES:
-        raise CorporateActionError(
-            "A merger paid with cash or other consideration is not supported. Only a merger paid "
-            "in shares of an Indian company can be recorded."
-        )
+        raise CorporateActionError(_NON_SHARE_CONSIDERATION_MSG)
 
 
 def parse_draft(
@@ -340,9 +324,9 @@ def parse_draft(
         raise CorporateActionError(
             f"Unsupported corporate action kind. Use one of: {', '.join(SUPPORTED_KINDS)}."
         )
-    _refuse_non_share_consideration(cash_consideration, "cash_consideration")
-    _refuse_non_share_consideration(other_consideration, "other_consideration")
-    _refuse_non_share_consideration(consideration, "consideration")
+    _refuse_non_share_consideration(cash_consideration)
+    _refuse_non_share_consideration(other_consideration)
+    _refuse_non_share_consideration(consideration)
     today = clock.today_ist()
     ex = _parse_date(ex_date, "ex-date")
     if ex < EARLIEST_DATE:
@@ -612,7 +596,7 @@ def _link_delete_blockers(
     return [row for row in rows if _action_root_id(conn, int(row["id"])) > link_root]
 
 
-def _link_delete_refusal(conn: sqlite3.Connection, blockers: list[sqlite3.Row]) -> str:
+def _link_delete_refusal(blockers: list[sqlite3.Row]) -> str:
     parts: list[str] = []
     for row in blockers:
         draft = draft_of_row(row)
@@ -790,6 +774,13 @@ def _resolve_target_company(
     if target_row is not None:
         if int(target_row["id"]) == int(source["id"]):
             raise CorporateActionError("The new company must be a different instrument.")
+        src_ccy = str(source["currency"] or "INR").strip().upper() or "INR"
+        tgt_ccy = str(target_row["currency"] or "INR").strip().upper() or "INR"
+        if src_ccy != tgt_ccy:
+            raise CorporateActionError(
+                f"Cannot {KIND_WORDS[draft.action_kind]} across different currencies "
+                f"({src_ccy} and {tgt_ccy})."
+            )
         if not instruments_can_join(source, target_row):
             target_kind = _effective_kind_of_row(target_row)
             raise CorporateActionError(
@@ -838,12 +829,30 @@ def _resolve_target_company(
         )
     _check_isin_prefix_join(source, target_isin, action_word=KIND_WORDS[draft.action_kind])
     name = draft.new_name or target_isin
+    source_currency = str(source["currency"] or "INR").strip().upper() or "INR"
+    from chavanni.core.ledger.models import validate_instrument_currency_rules
+
+    try:
+        validate_instrument_currency_rules(
+            kind=str(source["kind"]),
+            currency=source_currency,
+            isin=target_isin,
+        )
+    except ValueError as exc:
+        raise CorporateActionError(str(exc)) from exc
+    default_exchange = "NSE" if source_currency == "INR" else None
     cur = conn.execute(
         """
         INSERT INTO instruments (kind, isin, exchange, name, currency)
-        VALUES (?, ?, ?, ?, 'INR')
+        VALUES (?, ?, ?, ?, ?)
         """,
-        (str(source["kind"]), target_isin, str(source["exchange"] or "NSE"), name),
+        (
+            str(source["kind"]),
+            target_isin,
+            source["exchange"] or default_exchange,
+            name,
+            source_currency,
+        ),
     )
     new_id = int(cur.lastrowid)
     return replace(
@@ -1145,12 +1154,6 @@ def _clash_error(draft: ActionDraft) -> CorporateActionConflict:
     )
 
 
-def check_no_clash(conn: sqlite3.Connection, draft: ActionDraft, *, ignoring_id: int | None) -> None:
-    """Raise `CorporateActionConflict` when saving `draft` would duplicate a live action."""
-    if _live_clash(conn, draft, ignoring_id=ignoring_id):
-        raise _clash_error(draft)
-
-
 def bonus_date_note(ex_date: date, allotment_date: date | None) -> str:
     """Says which date a bonus's new shares are counted from."""
     if allotment_date is not None:
@@ -1193,24 +1196,6 @@ def _action_from_draft(
         source=MANUAL_SOURCE,
         allotment_date=draft.allotment_date,
         new_instrument_id=draft.new_instrument_id,
-    )
-
-
-def _replay_actions(
-    ledger: Ledger,
-    instrument_id: int,
-    actions: list[CorporateAction],
-    *,
-    as_of: date | None = None,
-    extra_instrument_ids: Sequence[int] = (),
-) -> ReplayResult:
-    """The engine's own replay of one instrument with `actions`, including statement balances again."""
-    return replay_with_actions(
-        ledger,
-        instrument_id,
-        actions,
-        as_of=as_of,
-        extra_instrument_ids=extra_instrument_ids,
     )
 
 
@@ -1275,12 +1260,12 @@ def _validate_draft_units(
     saved = list(ledger.corporate_actions.get(source_iid, []))
     kept = [ca for ca in saved if ca.id != replacing_id]
     new_id = max((ca.id for ca in saved), default=0) + 1
-    rep = _replay_actions(
+    rep = replay_with_actions(
         ledger,
         source_iid,
         kept + [_action_from_draft(draft, new_id, source_iid)],
     )
-    _check_units_limit(_replay_actions(ledger, source_iid, saved), rep)
+    _check_units_limit(replay_with_actions(ledger, source_iid, saved), rep)
 
 
 def _create_isin_action(conn: sqlite3.Connection, draft: ActionDraft) -> int:
@@ -1290,8 +1275,37 @@ def _create_isin_action(conn: sqlite3.Connection, draft: ActionDraft) -> int:
     target_id: int
     if target is not None:
         target_id = int(target["id"])
+        from chavanni.core.tax.fund_class import INDIAN_LISTED_METADATA_KEY, indian_listed_answer
+
+        try:
+            src_meta = json.loads(source["metadata"] or "{}")
+            tgt_meta = json.loads(target["metadata"] or "{}")
+        except (TypeError, ValueError):
+            src_meta = {}
+            tgt_meta = {}
+        if (
+            indian_listed_answer(src_meta if isinstance(src_meta, dict) else {}) is False
+            and indian_listed_answer(tgt_meta if isinstance(tgt_meta, dict) else {}) is None
+        ):
+            conn.execute(
+                """
+                UPDATE instruments
+                SET metadata = json_set(
+                    COALESCE(NULLIF(trim(metadata), ''), '{}'),
+                    ?,
+                    json('false')
+                )
+                WHERE id = ?
+                """,
+                (f"$.{INDIAN_LISTED_METADATA_KEY}", target_id),
+            )
+            target = conn.execute(
+                "SELECT * FROM instruments WHERE id = ?", (target_id,)
+            ).fetchone()
     else:
         name = draft.new_name or str(source["name"]).strip() or new_isin
+        src_ccy_new = str(source["currency"] or "INR").strip().upper() or "INR"
+        default_exchange_new = "NSE" if src_ccy_new == "INR" else None
         cur = conn.execute(
             """
             INSERT INTO instruments (
@@ -1303,7 +1317,7 @@ def _create_isin_action(conn: sqlite3.Connection, draft: ActionDraft) -> int:
                 str(source["kind"]),
                 new_isin,
                 source["ticker"],
-                str(source["exchange"] or "NSE"),
+                source["exchange"] or default_exchange_new,
                 name,
                 source["amc"],
                 source["category"],
@@ -1312,7 +1326,7 @@ def _create_isin_action(conn: sqlite3.Connection, draft: ActionDraft) -> int:
                 source["option_type"],
                 source["sector"],
                 source["market_cap"],
-                str(source["currency"] or "INR"),
+                src_ccy_new,
                 str(source["metadata"] or "{}"),
             ),
         )
@@ -1321,6 +1335,12 @@ def _create_isin_action(conn: sqlite3.Connection, draft: ActionDraft) -> int:
             "SELECT * FROM instruments WHERE id = ?", (target_id,)
         ).fetchone()
     if target is not None and int(target_id) != int(source_id):
+        src_ccy = str(source["currency"] or "INR").strip().upper() or "INR"
+        tgt_ccy = str(target["currency"] or "INR").strip().upper() or "INR"
+        if src_ccy != tgt_ccy:
+            raise CorporateActionError(
+                f"Cannot link instruments with different currencies ({src_ccy} and {tgt_ccy})."
+            )
         source_name = str(source["name"]).strip()
         target_name = str(target["name"]).strip()
         better_name = _better_company_name(target_name, source_name)
@@ -1591,7 +1611,7 @@ def delete_action(conn: sqlite3.Connection, action_id: int) -> None:
             if link is not None:
                 blockers = _link_delete_blockers(conn, link)
                 if blockers:
-                    raise CorporateActionError(_link_delete_refusal(conn, blockers))
+                    raise CorporateActionError(_link_delete_refusal(blockers))
                 _undo_link(conn, link, now)
         conn.execute(
             "UPDATE corporate_actions SET retired_at = ?, retired_reason = 'deleted' WHERE id = ?",
@@ -1667,8 +1687,10 @@ def bonus_effect_note(effect: BonusEffect, *, whole_units: bool) -> str | None:
     )
 
 
-def is_whole_unit_kind(kind: str) -> bool:
-    return kind in BONUS_WHOLE_UNIT_KINDS
+def is_whole_unit_kind(kind: str, currency: str = "INR") -> bool:
+    from chavanni.core.ledger.engine import uses_whole_units
+
+    return uses_whole_units(kind, currency)
 
 
 # --------------------------------------------------------------------------------------------
@@ -1735,7 +1757,7 @@ def _state(lots: list[OpenLot]) -> AccountState:
 def _replay_one_instrument(
     ledger: Ledger, instrument_id: int, actions: list[CorporateAction]
 ) -> tuple[dict[int, list[OpenLot]], list[BonusEffect]]:
-    rep = _replay_actions(ledger, instrument_id, actions)
+    rep = replay_with_actions(ledger, instrument_id, actions)
     return (
         _lots_by_account(rep, instrument_id),
         [e for e in rep.corporate_action_effects if e.instrument_id == instrument_id],
@@ -1778,17 +1800,6 @@ def _company_stats(
         return units, ZERO, None
     cost = sum((lot.cost_with_fees for lot in lots), ZERO)
     return units, cost, (cost / units)
-
-
-def _identity_from_draft(
-    ledger: Ledger, iid: int, draft: ActionDraft
-) -> tuple[str, str | None]:
-    inst = ledger.instruments.get(iid)
-    if inst is not None:
-        return inst.name, inst.isin
-    if iid < 0:
-        return (draft.new_name or draft.new_isin or "New company"), draft.new_isin
-    return (draft.new_name or draft.new_isin or "New company"), draft.new_isin
 
 
 def _final_company_after_mergers(ledger: Ledger, instrument_id: int) -> int:
@@ -2017,7 +2028,11 @@ def preview_from_saved_change(
     display_inst = after_ledger.instruments.get(display_iid) or before_ledger.instruments.get(
         display_iid
     ) or before_ledger.instruments.get(before_accounts_iid)
-    whole = is_whole_unit_kind(display_inst.effective_kind) if display_inst is not None else True
+    whole = (
+        is_whole_unit_kind(display_inst.effective_kind, display_inst.currency)
+        if display_inst is not None
+        else True
+    )
 
     warnings: list[str] = []
     date_used: str | None = None
@@ -2066,7 +2081,14 @@ def preview_from_saved_change(
             first_date = min(d for d, _, _ in new_unmatched)
             first_iid = next(i for d, i, _ in new_unmatched if d == first_date)
             un_inst = after_ledger.instruments.get(first_iid)
-            noun = "share" if (un_inst is None or is_whole_unit_kind(un_inst.effective_kind)) else "unit"
+            noun = (
+                "share"
+                if (
+                    un_inst is None
+                    or is_whole_unit_kind(un_inst.effective_kind, un_inst.currency)
+                )
+                else "unit"
+            )
             if extra != 1:
                 noun += "s"
             warnings.append(
@@ -2129,7 +2151,14 @@ def preview_from_saved_change(
                 )
             )
         if draft.action_kind in ("BONUS", "SPLIT", "MERGER", "DEMERGER"):
-            warnings.extend(share_action_statement_notes(after_ledger, after_rep))
+            # This action's own notes, and any that it brings about for a later merger or demerger.
+            notes_before = share_action_statement_notes(before_ledger, before_rep, pan=pan)
+            notes_after = share_action_statement_notes(after_ledger, after_rep, pan=pan)
+            warnings.extend(
+                note
+                for key, note in notes_after.items()
+                if key[0] == target_action_id or notes_before.get(key) != note
+            )
         if draft.action_kind == "SPLIT" and draft.ratio_num < draft.ratio_den:
             warnings.append(
                 "Fewer new shares than old ones: this is a consolidation (a reverse split), "

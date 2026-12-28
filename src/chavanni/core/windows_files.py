@@ -95,11 +95,6 @@ def tighten(path: Path) -> None:
             raise PermissionError(f"Windows could not make {path} private")
 
 
-def is_private(path: Path) -> bool:
-    with _open(path, win32con.READ_CONTROL) as handle:
-        return _private(handle, repair=False)
-
-
 def can_add_files(path: Path) -> bool:
     """Whether this account may create files in a folder. `os.access` ignores Windows ACLs."""
     try:

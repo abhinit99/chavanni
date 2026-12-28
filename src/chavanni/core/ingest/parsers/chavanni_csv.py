@@ -9,7 +9,7 @@ from chavanni.core.export_format import (
     LEDGER_CSV_SPREADSHEET_MESSAGE,
     looks_like_exported_ledger_csv,
 )
-from chavanni.core.ingest.file_guidance import decode_csv_text
+from chavanni.core.ingest.file_guidance import decode_csv_text, decode_marked_utf8
 from chavanni.core.ingest.models import (
     MAX_FIELD_CHARS,
     IngestionError,
@@ -38,6 +38,8 @@ _SHORTENED_NUMBER_RE = re.compile(r"^\d(?:\.\d+)?E\+\d+$", re.IGNORECASE)
 
 def _decode(data: bytes) -> tuple[str, str]:
     """The text and its encoding: UTF-8, or what Excel's other "Save as" choices write."""
+    if (marked := decode_marked_utf8(data)) is not None:
+        return marked, "utf-8"
     try:
         return data.decode("utf-8-sig", errors="strict"), "utf-8"
     except UnicodeDecodeError:
@@ -60,7 +62,7 @@ def _heading_delimiter(text: str) -> str:
 
 def _check_spreadsheet_changes(row: dict[str, str], row_num: int) -> None:
     """Refuse the values a spreadsheet changes on its own, and say how to keep them."""
-    for field_name in ("trade_date", "original_acq_date"):
+    for field_name in ("trade_date", "original_acq_date", "dividend_tax_date", "vest_date"):
         value = row.get(field_name) or ""
         if not value:
             continue

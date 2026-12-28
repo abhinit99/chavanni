@@ -3,20 +3,21 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import getpass
 import json
 import logging
+import logging.config
 import math
 import os
-import secrets
-import socket
 import sqlite3
 import sys
 import threading
 import warnings
 from contextlib import ExitStack, redirect_stdout
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 import uvicorn
@@ -35,6 +36,7 @@ from chavanni.core.db.connect import (
 )
 from chavanni.core.db.full_backup import (
     PassphraseError,
+    check_backup_destination,
     create_full_backup_file,
     is_encrypted_full_backup_file,
     restore_full_backup,
@@ -52,15 +54,31 @@ from chavanni.core.db.restore import (
     DatabaseInUseError,
     RestoreError,
     database_access_lock,
+    remove_stopped_restore_folders,
     restore_database,
 )
+from chavanni.core.diagnostics import scheduler_log_path
 from chavanni.core.feeds import immediate as import_prices
 from chavanni.core.ingest.models import CommitBlockedError, IngestionError
+from chavanni.core.ingest.parsers.interface import SOURCE_KINDS
 from chavanni.core.ingest.pipeline import commit_import, preview_import_with_auto_unlock
 from chavanni.core.ingest.pipeline.common import commit_blockers
-from chavanni.core.jobs import JOBS, run_corporate_actions_backfill_job, run_job
+from chavanni.core.install_kind import build_version, is_in_docker
+from chavanni.core.jobs import (
+    JOBS,
+    AllSyncsFailed,
+    failed_parts,
+    run_corporate_actions_backfill_job,
+    run_job,
+)
 from chavanni.core.log_redaction import redact_text, redact_text_keep_example, uvicorn_log_config
-from chavanni.core.permissions import harden_permissions, restrict_process_umask
+from chavanni.core.permissions import (
+    ensure_private_dir,
+    harden_permissions,
+    known_problem,
+    plain_error,
+    restrict_process_umask,
+)
 from chavanni.core.scheduler import run_scheduler_loop
 from chavanni.core.secrets import list_secret_names, mask_pan, set_secret
 from chavanni.core.seed_demo import seed_demo_data
@@ -75,18 +93,28 @@ from chavanni.core.settings import (
 )
 from chavanni.mcp.server import run_mcp_http, run_mcp_stdio
 from chavanni.web.app import create_app
-from chavanni.web.auth import create_session, issue_bootstrap_token
-from chavanni.web.runtime_state import (
-    RuntimeHeartbeat,
-    RuntimeRecord,
-    WebProcessLock,
-    detect_live_cross_host_owner,
-    read_runtime_record,
-    remove_runtime_record,
-    remove_stale_runtime_record,
-    runtime_record_path,
-    write_runtime_record,
+from chavanni.web.auth import (
+    LOCAL_START_HOST,
+    SIGNIN_LINK_INSTANCE,
+    SIGNIN_LINK_TTL,
+    create_session,
+    is_ip_address,
+    issue_bootstrap_token,
+    issue_start_signin_code,
 )
+from chavanni.web.runtime_state import (
+    CrossHostOwnerError,
+    RuntimeClaimError,
+    RuntimeHeartbeat,
+    WebProcessLock,
+    claim_runtime_session,
+    clear_stale_runtime_record,
+    read_runtime_record,
+    record_is_live,
+    remove_runtime_record,
+)
+
+log = logging.getLogger(__name__)
 
 
 def _port_number(value: str) -> int:
@@ -109,6 +137,16 @@ def _poll_seconds(value: str) -> float:
     return seconds
 
 
+def _plugin_timeout(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number of seconds") from exc
+    if not 0 < seconds <= 30:
+        raise argparse.ArgumentTypeError("must be more than 0 and at most 30 seconds")
+    return seconds
+
+
 def _positive_fd(value: str) -> int:
     try:
         fd = int(value)
@@ -119,7 +157,38 @@ def _positive_fd(value: str) -> int:
     return fd
 
 
+def _host_folder_setting(path: str) -> str | None:
+    """The docker-compose.yml setting for the folder on the host that holds this path."""
+    for folder, setting in (
+        (os.environ.get("CHAVANNI_DATA_DIR"), "CHAVANNI_HOST_DATA_DIR"),
+        (os.environ.get("CHAVANNI_CONFIG_DIR"), "CHAVANNI_HOST_CONFIG_DIR"),
+    ):
+        if folder and Path(path).is_relative_to(folder):
+            return setting
+    return None
+
+
 def main(argv: list[str] | None = None) -> None:
+    try:
+        _main(argv)
+    except (OSError, sqlite3.Error) as exc:
+        problem = known_problem(exc)
+        if problem is None:
+            raise
+        if isinstance(exc, OSError) and exc.errno in (errno.EACCES, errno.EPERM):
+            setting = _host_folder_setting(os.fspath(exc.filename))
+            if setting and is_in_docker():
+                problem += (
+                    f" It is the {setting} folder of your computer, and Chavanni runs as user "
+                    f"{os.getuid()} in this container. In .env, set "
+                    "CHAVANNI_UID and CHAVANNI_GID to what `id -u` and `id -g` print there (both 0 for "
+                    "rootless Docker), then run `docker compose up -d`."
+                )
+        print(f"Error: {problem}", file=sys.stderr)
+        raise SystemExit(1) from exc
+
+
+def _main(argv: list[str] | None = None) -> None:
     # Everything this process creates (the raw statement `import` saves, WAL files, lock files) is
     # readable only by this user, whatever the shell's umask is.
     restrict_process_umask()
@@ -132,7 +201,9 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="Use the sample data set instead of the real installation (where supported)",
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument("--version", action="version", version=f"chavanni {build_version()}")
+    # A metavar keeps `desktop-helper`, which only the desktop app runs, out of the usage line.
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
 
     p_migrate = sub.add_parser("migrate", help="Apply SQLite schema migrations and enable WAL mode")
     p_migrate.add_argument(
@@ -180,7 +251,7 @@ def main(argv: list[str] | None = None) -> None:
         help=argparse.SUPPRESS,
     )
 
-    p_dh = sub.add_parser("desktop-helper", help=argparse.SUPPRESS)
+    p_dh = sub.add_parser("desktop-helper")
     dh_sub = p_dh.add_subparsers(dest="helper_cmd", required=True)
     dh_sub.add_parser("paths", help=argparse.SUPPRESS)
     dh_sub.add_parser("backup", help=argparse.SUPPRESS)
@@ -268,10 +339,31 @@ def main(argv: list[str] | None = None) -> None:
 
     p_imp = sub.add_parser("import", help="Preview or commit a statement file")
     p_imp.add_argument("file", type=Path)
-    p_imp.add_argument("--source", default=None)
+    p_imp.add_argument(
+        "--source",
+        default=None,
+        help=(
+            "What the file is, if Chavanni reads it as something else: "
+            f"{', '.join(SOURCE_KINDS)}"
+        ),
+    )
     p_imp.add_argument("--password", default=None)
     p_imp.add_argument("--pan", default=None, help="PAN confirmation for unconfirmed accounts")
     p_imp.add_argument("--include-conflicts", action="store_true")
+    p_imp.add_argument(
+        "--confirm-foreign-rupees",
+        action="store_true",
+        help="Confirm that amounts for non-Indian ISIN holdings will be read as rupees.",
+    )
+    p_imp.add_argument(
+        "--ticker-match",
+        choices=("existing", "different"),
+        default=None,
+        help=(
+            "Answer every share/ETF ticker match question: 'existing' uses the matched "
+            "Indian share/existing holding, 'different' saves it as a separate share."
+        ),
+    )
     p_imp.add_argument(
         "--unmatched-depository",
         choices=("add", "skip"),
@@ -293,7 +385,12 @@ def main(argv: list[str] | None = None) -> None:
     p_auth = sub.add_parser("auth", help="Passkey bootstrap & session management")
     auth_sub = p_auth.add_subparsers(dest="auth_cmd", required=True)
     auth_sub.add_parser("bootstrap", help="Issue a 15-minute passkey registration token")
-    auth_sub.add_parser("create-session", help="Create a local full session ID (for QA/automation)")
+    p_session = auth_sub.add_parser(
+        "create-session", help="Print a link that signs you in once, for when you are locked out"
+    )
+    p_session.add_argument(
+        "--id", action="store_true", help="Print a session ID for a script instead of a link"
+    )
 
     p_oa = sub.add_parser("export-openapi", help="Write FastAPI OpenAPI JSON schema")
     p_oa.add_argument("--output", type=Path, required=True)
@@ -328,7 +425,7 @@ def main(argv: list[str] | None = None) -> None:
     p_full_backup.add_argument(
         "--overwrite",
         action="store_true",
-        help="Replace the destination file if it already exists",
+        help="Replace an earlier encrypted backup at that path",
     )
 
     p_ext = sub.add_parser("ext", help="Test local WASM plugins offline in the sandbox")
@@ -351,7 +448,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     p_ext_test.add_argument(
         "--timeout",
-        type=float,
+        type=_plugin_timeout,
         default=15.0,
         help="Wall-clock timeout in seconds (default 15, max 30)",
     )
@@ -379,7 +476,7 @@ def main(argv: list[str] | None = None) -> None:
             try:
                 _dispatch(args)
             except (OSError, sqlite3.Error, ConfigError, RuntimeError) as exc:
-                message = redact_text(str(exc))
+                message = redact_text(plain_error(exc))
                 if args.status_fd is not None:
                     emit_status_error(args.status_fd, message)
                 print(f"Error: {message}", file=sys.stderr)
@@ -427,6 +524,9 @@ def _dispatch(args: argparse.Namespace) -> None:
         _emit_start_error_if_needed(str(exc))
         print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
         raise SystemExit(1) from exc
+    except OSError as exc:
+        _emit_start_error_if_needed(plain_error(exc))
+        raise
 
     if args.sample:
         if args.command in ("auth", "mcp-token"):
@@ -596,6 +696,10 @@ def _dispatch(args: argparse.Namespace) -> None:
             _emit_start_error_if_needed(str(exc))
             print(f"Error: {redact_text(str(exc))}", file=sys.stderr)
             raise SystemExit(1) from exc
+        except (OSError, sqlite3.Error) as exc:
+            _emit_start_error_if_needed(plain_error(exc))
+            raise
+        remove_stopped_restore_folders(cfg)
         try:
             _run_command(args, cfg, initial_state, db_lock=db_lock)
         except (
@@ -896,6 +1000,30 @@ def _browser_url(host: str, port: int) -> str:
     return f"http://{host}:{port}"
 
 
+def _app_url(cfg: Config, host: str, port: int) -> str:
+    """The address to open: the one set up for other devices, or this computer's own."""
+    if cfg.public_origin:
+        return cfg.public_origin
+    published = os.environ.get("CHAVANNI_PUBLISHED_PORT", "")  # the host's port, from Compose
+    return _browser_url(host, int(published) if published.isdecimal() else port)
+
+
+def _print_sign_in_link(cfg: Config, conn: sqlite3.Connection) -> None:
+    record = read_runtime_record(cfg)
+    if record is not None and not record_is_live(record):
+        record = None  # left behind by a server that was killed
+    if record is not None and record.mode == "start":
+        url = f"http://{LOCAL_START_HOST}:{record.port}"
+    elif record is not None:
+        url = _app_url(cfg, record.host, record.port)
+    else:
+        url = _app_url(cfg, "localhost", 8765)
+        print("Chavanni isn't running. Start it before you open the link.", file=sys.stderr)
+    code = issue_start_signin_code(conn, SIGNIN_LINK_INSTANCE, ttl=SIGNIN_LINK_TTL)
+    print("Open this link in your browser to sign in. It works once, for 15 minutes:")
+    print(f"{url}/#sign-in={code}")
+
+
 def _run_desktop_helper_readonly(args: argparse.Namespace, cfg: Config) -> None:
     """Handle read-only `desktop-helper` subcommands with clean JSON stdout and no DB creation."""
     if args.helper_cmd == "paths":
@@ -941,10 +1069,6 @@ def _run_command(
     *,
     db_lock: DatabaseAccessLock | None = None,
 ) -> None:
-    if args.command == "migrate":
-        _run_migrate(args, cfg)
-        return
-
     if args.command == "export-openapi":
         # Only describes the API: it must not create or change anyone's data folders.
         if args.output.exists() and args.output.is_dir():
@@ -1017,7 +1141,6 @@ def _run_command(
                 )
             )
             return
-        _run_desktop_helper_readonly(args, cfg)
         return
 
     if args.command == "mcp":
@@ -1027,21 +1150,8 @@ def _run_command(
 
     if args.command in ("backup-encrypted", "backup-full"):
         _prepare_nonservice_database(cfg, state=db_state)
-        destination = args.file.expanduser()
-        if destination.exists() and destination.is_dir():
-            print(
-                f"Error: {destination} is a folder; choose a file path for the encrypted backup.",
-                file=sys.stderr,
-            )
-            raise SystemExit(1)
-        if destination.exists() and not args.overwrite:
-            print(
-                f"Error: {destination} already exists. Choose another file or pass --overwrite "
-                "to replace it. Nothing was changed.",
-                file=sys.stderr,
-            )
-            raise SystemExit(1)
         try:
+            check_backup_destination(args.file.expanduser(), overwrite=args.overwrite)
             passphrase = _read_passphrase("Passphrase for the encrypted backup: ", confirm=True)
             conn = connect_rw(cfg.db_path)
             try:
@@ -1079,7 +1189,7 @@ def _run_command(
         return
 
     if args.command == "web":
-        from chavanni.cli.start import RuntimeServer, stop_after_ownership_loss
+        from chavanni.cli.start import RuntimeServer
 
         cfg.ensure_dirs()
         lock = WebProcessLock.acquire(cfg)
@@ -1093,66 +1203,47 @@ def _run_command(
         instance_id: str | None = None
         heartbeat: RuntimeHeartbeat | None = None
         try:
-            rt_path = runtime_record_path(cfg)
             try:
-                snap_stat: os.stat_result | None = os.lstat(rt_path)
-            except FileNotFoundError:
-                snap_stat = None
-            existing = read_runtime_record(cfg)
-            if existing is not None and detect_live_cross_host_owner(cfg, existing):
+                clear_stale_runtime_record(cfg)
+            except CrossHostOwnerError as exc:
                 print(
                     "Error: Another Chavanni server appears to be running on this data folder "
-                    f"from another host/container ({existing.hostname}, mode={existing.mode}). "
+                    f"from another host/container ({exc.record.hostname}, mode={exc.record.mode}). "
                     "Stop it before starting `chavanni web`.",
                     file=sys.stderr,
                 )
+                raise SystemExit(1) from None
+            except RuntimeClaimError:
+                print(
+                    "Error: Another Chavanni web server just claimed this data folder. Run "
+                    "only one web server process per data folder.",
+                    file=sys.stderr,
+                )
+                raise SystemExit(1) from None
+            from chavanni.cli.start import port_answers
+
+            if port_answers(args.port, args.host):
+                print(f"Error: Port {args.port} is already in use.", file=sys.stderr)
                 raise SystemExit(1)
-            if existing is not None or snap_stat is not None:
-                if not remove_stale_runtime_record(
-                    cfg,
-                    snap_stat,
-                    existing.instance_id if existing is not None else None,
-                ):
-                    print(
-                        "Error: Another Chavanni web server just claimed this data folder. Run "
-                        "only one web server process per data folder.",
-                        file=sys.stderr,
-                    )
-                    raise SystemExit(1)
-            instance_id = secrets.token_hex(16)
-            now_iso = datetime.now(UTC).isoformat()
-            initial_record = RuntimeRecord(
-                mode="web",
-                status="starting",
-                pid=os.getpid(),
-                host=args.host,
-                port=args.port,
-                hostname=socket.gethostname(),
-                started_at=now_iso,
-                updated_at=now_iso,
-                instance_id=instance_id,
-            )
+            ownership_lost = threading.Event()
             try:
-                write_runtime_record(cfg, initial_record, exclusive=True)
-            except FileExistsError:
+                initial_record, heartbeat = claim_runtime_session(
+                    cfg,
+                    mode="web",
+                    host=args.host,
+                    port=args.port,
+                    version=build_version(),
+                    owner_log=log,
+                    ownership_lost=ownership_lost,
+                )
+            except RuntimeClaimError:
                 print(
                     "Error: Another Chavanni web server just claimed this data folder. Run only "
                     "one web server process per data folder.",
                     file=sys.stderr,
                 )
                 raise SystemExit(1) from None
-
-            ownership_lost = threading.Event()
-
-            def _on_ownership_lost() -> None:
-                stop_after_ownership_loss(ownership_lost, rt_path)
-
-            heartbeat = RuntimeHeartbeat(
-                cfg,
-                initial_record,
-                on_ownership_lost=_on_ownership_lost,
-            )
-            heartbeat.start()
+            instance_id = initial_record.instance_id
             migrate(cfg.db_path)
             app = create_app(
                 cfg,
@@ -1164,9 +1255,9 @@ def _run_command(
                 runtime_port=args.port,
                 heartbeat=heartbeat,
             )
-            url = _browser_url(args.host, args.port)
+            url = _app_url(cfg, args.host, args.port)
             print(f"Chavanni web: open {url} in your browser", flush=True)
-            if not url.startswith("http://localhost:"):
+            if is_ip_address(urlsplit(url).hostname or ""):
                 print(
                     "Passkeys require localhost or a domain name, never an IP address: set "
                     "CHAVANNI_HOSTNAME/CHAVANNI_RP_ID and use a reverse proxy for remote access.",
@@ -1177,7 +1268,7 @@ def _run_command(
                 host=args.host,
                 port=args.port,
                 forwarded_allow_ips=args.forwarded_allow_ips,
-                log_config=uvicorn_log_config(localhost_startup_url=True),
+                log_config=uvicorn_log_config(startup_url=url),
             )
             if uv_config.workers > 1:
                 # Exactly what `uvicorn.run` does for this combination.
@@ -1270,8 +1361,11 @@ def _run_command(
             elif args.tok_cmd == "pause":
                 try:
                     ok = pause_mcp_token(conn, args.token_id)
-                except (OverflowError, sqlite3.Error):
+                except OverflowError:
                     ok = False
+                except sqlite3.Error as exc:
+                    print(f"Error: The token was NOT paused. {plain_error(exc)}", file=sys.stderr)
+                    raise SystemExit(1) from exc
                 if ok:
                     print("Paused.")
                 else:
@@ -1280,8 +1374,11 @@ def _run_command(
             elif args.tok_cmd == "resume":
                 try:
                     ok = resume_mcp_token(conn, args.token_id)
-                except (OverflowError, sqlite3.Error):
+                except OverflowError:
                     ok = False
+                except sqlite3.Error as exc:
+                    print(f"Error: The token was NOT resumed. {plain_error(exc)}", file=sys.stderr)
+                    raise SystemExit(1) from exc
                 if ok:
                     print("Resumed.")
                 else:
@@ -1290,8 +1387,11 @@ def _run_command(
             elif args.tok_cmd == "revoke":
                 try:
                     ok = revoke_mcp_token(conn, args.token_id)
-                except (OverflowError, sqlite3.Error):
+                except OverflowError:
                     ok = False
+                except sqlite3.Error as exc:
+                    print(f"Error: The token was NOT revoked. {plain_error(exc)}", file=sys.stderr)
+                    raise SystemExit(1) from exc
                 if ok:
                     print("Revoked.")
                 else:
@@ -1341,9 +1441,15 @@ def _run_command(
             OSError,
             sqlite3.Error,
         ) as exc:
+            if isinstance(exc, AllSyncsFailed):
+                print(json.dumps({"job": args.job, "status": "failed", "summary": exc.partial_summary}, indent=2))
             print(f"Error: {exc}", file=sys.stderr)
             raise SystemExit(1) from exc
         print(json.dumps({"job": res.job_name, "status": res.status, "summary": res.summary}, indent=2))
+        if args.job == "sync-all" and (failed := failed_parts(res.summary)):
+            for part in failed:
+                print(f"Not updated: {part['label']}: {part['error']}", file=sys.stderr)
+            raise SystemExit(1)
         return
 
     if args.command == "backfill-corporate-actions":
@@ -1374,6 +1480,11 @@ def _run_command(
     if args.command == "scheduler":
         cfg.ensure_dirs()
         migrate(cfg.db_path)
+        log_file = scheduler_log_path(cfg)
+        ensure_private_dir(log_file.parent)
+        logging.config.dictConfig(
+            uvicorn_log_config(log_file=log_file, log_file_max_bytes=512 * 1024)
+        )
         run_scheduler_loop(cfg, poll_seconds=args.poll_seconds)
         return
 
@@ -1406,6 +1517,55 @@ def _run_command(
                     force_reparse=args.force_reparse,
                     pan_confirmations={u.account_key: args.pan for u in prev.unconfirmed_accounts},
                 )
+            inst_answers: dict[str, str] = {}
+            if prev.instrument_questions and args.ticker_match:
+                from chavanni.core.ingest.pipeline.common import company_tokens_match_candidate
+
+                for q in prev.instrument_questions:
+                    if args.ticker_match == "existing":
+                        if q.candidate_instrument_id is None or len(q.candidates) > 1:
+                            raise IngestionError(
+                                f"Cannot auto-select an existing share for '{q.incoming_name}' "
+                                "with --ticker-match existing because "
+                                + (
+                                    "no matching USD holding exists yet (import BenefitHistory.xlsx "
+                                    "first or pass --ticker-match different)."
+                                    if q.candidate_instrument_id is None
+                                    else "more than one USD holding matches; choose the holding in "
+                                    "the web Inbox."
+                                )
+                            )
+                        if q.question_kind == "company_name_matches_foreign_share" and q.candidates:
+                            cand0 = q.candidates[0]
+                            if not company_tokens_match_candidate(
+                                q.incoming_name,
+                                cand_ticker=cand0.ticker,
+                                cand_name=cand0.name,
+                            ):
+                                raise IngestionError(
+                                    f"Refusing to auto-link '{q.incoming_name}' to unrelated "
+                                    f"holding '{cand0.name}' with --ticker-match existing; "
+                                    "import BenefitHistory.xlsx first or choose the holding in "
+                                    "the web Inbox."
+                                )
+                        inst_answers[q.instrument_key] = f"use_existing:{q.candidate_instrument_id}"
+                    else:
+                        inst_answers[q.instrument_key] = "different_share"
+                prev = preview_import_with_auto_unlock(
+                    conn,
+                    cfg,
+                    raw,
+                    args.file.name,
+                    password=args.password,
+                    source_kind=args.source,
+                    force_reparse=args.force_reparse,
+                    pan_confirmations=(
+                        {u.account_key: args.pan for u in prev.unconfirmed_accounts}
+                        if args.pan
+                        else None
+                    ),
+                    instrument_answers=inst_answers,
+                )
             if prev.used_saved_mapping:
                 print("Using saved column mapping.")
             print(
@@ -1418,7 +1578,7 @@ def _run_command(
                 print(
                     "This file is already imported. Importing it again does not bring back rows "
                     "removed with Remove holding; to bring them back, undo every import that "
-                    "holds those rows in Inbox → Import history and import the files again, or "
+                    "holds those rows in Inbox → History and import the files again, or "
                     "enter the transactions by hand. A holding entered by hand has no import to undo."
                 )
             for g in prev.depository_groups:
@@ -1443,11 +1603,43 @@ def _run_command(
                         )
                     )
             for d in prev.diff_events:
-                if d.status in ("settles", "question") or (
+                if d.status == "conflict":
+                    print(
+                        redact_text(
+                            f"  conflict row {d.row_index}: {d.instrument_name}, {d.event_type}, "
+                            f"{d.trade_date.isoformat()}, {d.account_label}: {d.reason}"
+                        )
+                    )
+                elif d.status in ("settles", "question") or (
                     d.skipped_before
                     or (d.status == "duplicate" and "split" in d.reason.lower())
                 ):
                     print(redact_text(f"  {d.status} row {d.row_index}: {d.reason}"))
+                elif d.currency != "INR":
+                    if d.fx_rate is not None and d.fx_date is not None and d.inr_amount is not None:
+                        fx_note = (
+                            f"{d.currency} {d.amount:.2f} @ {d.fx_rate} "
+                            f"({d.fx_date.isoformat()}) = INR {d.inr_amount:.2f}"
+                        )
+                    elif d.fx_missing_date is not None:
+                        fx_note = (
+                            f"{d.currency} {d.amount:.2f} "
+                            f"(rate not fetched yet for {d.fx_missing_date.isoformat()})"
+                            if d.fx_not_fetched
+                            else f"{d.currency} {d.amount:.2f} "
+                            f"(no FX rate for {d.fx_missing_date.isoformat()})"
+                        )
+                    else:
+                        fx_note = f"{d.currency} {d.amount:.2f}"
+                    print(
+                        redact_text(
+                            f"  {d.status} row {d.row_index}: {d.instrument_name}, {d.event_type}, "
+                            f"{d.trade_date.isoformat()}: {fx_note}"
+                        )
+                    )
+            for q in prev.instrument_questions:
+                label = q.ticker or q.incoming_name
+                print(redact_text(f"  instrument question ({label}): {q.prompt}"))
             for st in prev.settled_depository:
                 print(redact_text(f"  settles stored #{st.event_id}: {st.reason}"))
             for w in prev.warnings:
@@ -1469,7 +1661,15 @@ def _run_command(
             missing = commit_blockers(
                 prev, pan_confirmations=confs, depository_answers=dep_answers
             )
-            if missing:
+            for q in prev.instrument_questions:
+                if q.instrument_key not in inst_answers:
+                    missing.append(f"{q.prompt} (--ticker-match existing|different)")
+            if prev.foreign_isin_rupee_confirmation_needed and not args.confirm_foreign_rupees:
+                missing.append(
+                    "Confirm that amounts for non-Indian ISIN holding(s) will be read as rupees "
+                    "(--confirm-foreign-rupees)."
+                )
+            if missing and not prev.already_imported:
                 print("Missing before commit:")
                 for point in missing:
                     print(redact_text_keep_example(f"  - {point}"))
@@ -1489,13 +1689,28 @@ def _run_command(
                     pan_confirmations=confs,
                     include_conflicts=args.include_conflicts,
                     depository_answers=dep_answers or None,
+                    instrument_answers=inst_answers or None,
+                    confirm_foreign_isin_rupees=args.confirm_foreign_rupees,
                     force_reparse=args.force_reparse,
                 )
                 harden_permissions(cfg.imports_dir)
                 print(
-                    f"Committed import #{res.import_file_id}: "
+                    f"Already imported as #{res.import_file_id}. Nothing was added."
+                    if res.already_imported
+                    else f"Committed import #{res.import_file_id}: "
                     f"inserted={res.inserted_events}, snapshots={res.inserted_snapshots}"
                 )
+                skipped = sum(1 for d in prev.diff_events if d.status == "conflict")
+                if skipped and not args.include_conflicts:
+                    rows, them = (
+                        ("1 row was", "it") if skipped == 1 else (f"{skipped} rows were", "them")
+                    )
+                    print(
+                        f"{rows} not imported because the ledger may already have {them}: see "
+                        '"conflict" above. To add every such row as well, run this command again '
+                        "with --include-conflicts --force-reparse. To choose row by row, use "
+                        "Inbox → History → Read this file again."
+                    )
                 if not cfg.sample_mode:
                     try:
                         if import_prices.instruments_needing_prices(conn):
@@ -1516,6 +1731,16 @@ def _run_command(
             raise SystemExit(1) from exc
         except IngestionError as exc:
             print(f"Import failed: {exc}", file=sys.stderr)
+            raise SystemExit(1) from exc
+        except sqlite3.Error as exc:
+            if known_problem(exc):
+                raise  # main() explains it
+            print(
+                f"Import failed: Chavanni could not use its database ({redact_text(str(exc))}). If this "
+                "keeps happening, restore a copy from the `backups` folder in your data folder: "
+                "`chavanni restore <file>`.",
+                file=sys.stderr,
+            )
             raise SystemExit(1) from exc
         finally:
             conn.close()
@@ -1545,6 +1770,9 @@ def _run_command(
                 print("", file=sys.stderr)
             print("Error: No secret value was provided. Nothing was changed.", file=sys.stderr)
             raise SystemExit(1) from exc
+        if not val:
+            print("Error: The value is empty. Nothing was changed.", file=sys.stderr)
+            raise SystemExit(1)
         conn = connect_rw(cfg.db_path)
         try:
             try:
@@ -1566,8 +1794,11 @@ def _run_command(
                 print("One-time passkey bootstrap token (expires in 15 minutes):")
                 print(token)
             elif args.auth_cmd == "create-session":
-                sess = create_session(conn, scope="full", device="Command line")
-                print(sess.session_id)
+                if args.id:
+                    sess = create_session(conn, scope="full", device="Command line")
+                    print(sess.session_id)
+                else:
+                    _print_sign_in_link(cfg, conn)
         finally:
             conn.close()
         return

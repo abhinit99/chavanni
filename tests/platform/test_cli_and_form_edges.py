@@ -30,7 +30,7 @@ from chavanni.core.ledger.engine import load_ledger
 from chavanni.core.ledger.mutations import remove_instrument_events
 from chavanni.core.tax.gains import realized_gains
 from chavanni.core.tax.rules import rules_for
-from chavanni.web.app import _single_web_process_lock
+from chavanni.web.runtime_state import WebProcessLock
 from tests.support.corporate_action_world import PAN_B, World
 
 PAN = ig.PAN
@@ -351,7 +351,7 @@ def test_removed_holding_reimport_says_already_imported_with_get_back_message(
     out = capsys.readouterr().out
     assert "already imported" in out.lower()
     assert "Remove holding" in out and "every import that holds those rows" in out
-    assert "Import history" in out and "by hand" in out
+    assert "Inbox → History" in out and "by hand" in out
     conn.close()
 
 
@@ -541,7 +541,9 @@ def test_second_web_process_has_clean_message_not_traceback(
     tmp_path, monkeypatch, capsys
 ) -> None:
     cfg = _env(tmp_path, monkeypatch)
-    with _single_web_process_lock(cfg):
+    lock = WebProcessLock.acquire(cfg)
+    assert lock is not None
+    with lock:
         with pytest.raises(SystemExit) as excinfo:
             cli_main(["web", "--port", "8799"])
         assert excinfo.value.code == 1
@@ -620,6 +622,32 @@ def test_cli_import_include_conflicts_says_force_reparse(
         ["import", str(csv_path), "--commit", "--include-conflicts", "--force-reparse", "--pan", PAN]
     )
     assert "Committed import" in capsys.readouterr().out
+
+
+def test_cli_import_names_each_skipped_row_and_says_how_to_add_it(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    _env(tmp_path, monkeypatch)
+    header = "account,pan,kind,isin,ticker,name,event_type,trade_date,quantity,price,amount,fees\n"
+    buy = f"ACC-1,{PAN},equity,INE002A01018,RELIANCE,Reliance,BUY,2025-04-10,10,"
+    first, second = tmp_path / "one.csv", tmp_path / "two.csv"
+    first.write_text(f"{header}{buy}100,1000,0\n")
+    second.write_text(f"{header}{buy}101,1010,0\n")
+    cli_main(["import", str(first), "--commit", "--pan", PAN])
+    assert "--include-conflicts" not in capsys.readouterr().out
+
+    cli_main(["import", str(second), "--commit", "--pan", PAN])
+    out = capsys.readouterr().out
+    (row,) = [line for line in out.splitlines() if line.startswith("  conflict row")]
+    assert "Reliance" in row and "2025-04-10" in row
+    assert "--include-conflicts --force-reparse" in out
+
+    # The command it names adds the row, and then there is nothing left to say.
+    cli_main(
+        ["import", str(second), "--commit", "--include-conflicts", "--force-reparse", "--pan", PAN]
+    )
+    out = capsys.readouterr().out
+    assert "inserted=1" in out and "not imported" not in out
 
 
 # ----------------------------------------------------------------------------------------------

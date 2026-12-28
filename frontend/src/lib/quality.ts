@@ -1,6 +1,10 @@
+import { fmtCompactInr } from "./overview.ts";
+import { maskInrText } from "./privacy.ts";
+import { plainTaxNote } from "./tax.ts";
+
 /** Pure wording/privacy helpers for the one shared data-quality badge (issue #17). */
 
-export interface QualityReasonLike {
+interface QualityReasonLike {
   code?: string;
   label: string;
   note: string;
@@ -21,10 +25,11 @@ export interface QualityLike {
   groups?: { left_out: boolean; count: number; value: string | null; labels: string[] }[] | null;
 }
 
-/** Hide every rupee amount in a quality sentence, including from screen readers. */
+/** Hide every money amount in a quality sentence, including from screen readers. */
 export function maskQualityText(text: string, privacy: boolean): string {
-  if (!privacy) return text;
-  return text.replace(/₹\s*[\d,]+(?:\.\d+)?/g, "₹••••");
+  const plain = plainTaxNote(text);
+  if (!privacy) return plain;
+  return maskInrText(plain);
 }
 
 /** The model's explanation (not the frontend's wording), masked in privacy mode. */
@@ -34,13 +39,6 @@ export function qualityExplanation(quality: QualityLike, privacy: boolean): stri
   return reasons
     .map((r) => `${r.label}: ${maskQualityText(r.note || "", privacy)}`)
     .join("\n");
-}
-
-function compactInr(value: number): string {
-  if (value >= 1e7) return `₹${(value / 1e7).toFixed(2)} Cr`;
-  if (value >= 1e5) return `₹${(value / 1e5).toFixed(2)} L`;
-  if (value >= 1e3) return `₹${(value / 1e3).toFixed(1)}K`;
-  return `₹${value.toFixed(0)}`;
 }
 
 /**
@@ -53,16 +51,11 @@ export function qualityBrief(quality: QualityLike, privacy: boolean, noun = { on
   if (groups.length === 0) return [maskQualityText(quality.note || "", privacy)];
   return groups.map((g) => {
     const items = `${g.count} ${g.count === 1 ? noun.one : noun.many}`;
-    const value = g.value == null ? "" : ` · ${privacy ? "₹••••" : compactInr(Number(g.value))}`;
+    const value = g.value == null ? "" : ` · ${fmtCompactInr(Number(g.value), privacy)}`;
     const treated = g.left_out ? "left out of this estimate" : "counted, but the figure may change";
     const why = [...new Set(g.labels.map((label) => label.trim().toLowerCase()))].join(", ");
     return `${items}${value} ${treated}: ${why}.`;
   });
-}
-
-/** The model's summary sentences, masked in privacy mode. */
-export function qualitySummaryText(quality: QualityLike, privacy: boolean): string {
-  return maskQualityText(quality.note || "", privacy);
 }
 
 /** Accessible name for the badge's button: says which figure the badge is for. */
@@ -74,8 +67,4 @@ export function qualityBadgeAriaLabel(subject: string, quality: QualityLike): st
 export function hasQualityBadge(quality: QualityLike | null | undefined): boolean {
   if (!quality || quality.state === "exact") return false;
   return (quality.reasons?.length ?? 0) > 0;
-}
-
-export function qualityLinkLabel(quality: QualityLike): string | null {
-  return quality.link_path ? quality.link_label || "Open the fix" : null;
 }

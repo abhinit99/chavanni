@@ -1,7 +1,8 @@
 import { Download, Lock, ShieldCheck, Upload } from "../ui/icons";
 import React, { useRef, useState } from "react";
 import type { components } from "../../api/schema";
-import { dataModeHeaders } from "../../lib/api";
+import { apiFetch, dataModeHeaders } from "../../lib/api";
+import { downloadBlob, filenameFromDisposition } from "../../lib/download";
 import { Button, Callout, Card, Field, Input } from "../ui";
 import { RestoreConfirmDialog } from "./RestoreConfirmDialog";
 
@@ -53,7 +54,7 @@ export const FullBackupCard: React.FC<FullBackupCardProps> = ({
     }
     setBusy(true);
     try {
-      const res = await fetch("/api/backup/full", {
+      const res = await apiFetch("/api/backup/full", {
         method: "POST",
         headers: { "Content-Type": "application/json", ...dataModeHeaders() },
         body: JSON.stringify({ passphrase }),
@@ -69,17 +70,11 @@ export const FullBackupCard: React.FC<FullBackupCardProps> = ({
         throw new Error(detail);
       }
       const blob = await res.blob();
-      const filename =
-        res.headers.get("Content-Disposition")?.match(/filename="([^"]+)"/)?.[1] ||
-        "chavanni-full.chavanni-backup";
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
+      const filename = filenameFromDisposition(
+        res.headers.get("Content-Disposition"),
+        "chavanni-full.chavanni-backup"
+      );
+      downloadBlob(blob, filename);
       setPassphrase("");
       setConfirm("");
       setMessage("Encrypted full backup downloaded. Keep its passphrase somewhere safe.");
@@ -118,7 +113,7 @@ export const FullBackupCard: React.FC<FullBackupCardProps> = ({
     fd.append("passphrase", restorePassphrase);
     fd.append("confirm", "true");
     try {
-      const res = await fetch("/api/backup/restore/upload", {
+      const res = await apiFetch("/api/backup/restore/upload", {
         method: "POST",
         headers: { ...dataModeHeaders() },
         body: fd,
@@ -290,7 +285,12 @@ export const FullBackupCard: React.FC<FullBackupCardProps> = ({
             <span className="font-mono-code text-ink">
               uv run chavanni auth create-session
             </span>{" "}
-            and register a new passkey; old passkeys for the old address stay unusable.
+            (in Docker:{" "}
+            <span className="font-mono-code text-ink">
+              docker compose exec web chavanni auth create-session
+            </span>
+            ), open the link it prints and register a new passkey; old passkeys for the old address
+            stay unusable.
           </p>
         </div>
       )}
