@@ -33,8 +33,7 @@ from casparser.types import (
 from chavanni.core import clock
 from chavanni.core.analytics.returns import twr_and_series
 from chavanni.core.config import Config
-from chavanni.core.db.connect import connect_rw, write_tx
-from chavanni.core.db.migrate import migrate
+from chavanni.core.db.connect import write_tx
 from chavanni.core.ingest.parsers.cdsl_dpc9 import parse_cdsl_csv, parse_cdsl_dpc9
 from chavanni.core.ingest.pipeline import commit_import, preview_import, reverse_import
 from chavanni.core.ledger.engine import (
@@ -47,9 +46,9 @@ from chavanni.core.ledger.engine import (
 from chavanni.core.ledger.quality import is_bonus_credit
 from chavanni.core.ledger.settlement import classify_narration, is_market_sale
 from chavanni.core.seed_demo import seed_demo_data
+from tests.support.app import fresh_db as _setup
 
 PAN = "ABCDE1234F"
-OTHER = "FGHIJ5678K"
 HDFC = "INE040A01034"
 INFY = "INE009A01021"
 REL = "INE002A01018"
@@ -60,13 +59,6 @@ CHAV_HEADER = (
 ZERODHA_HEADER = (
     "symbol,isin,trade_date,exchange,segment,trade_type,quantity,price,trade_id\n"
 )
-
-
-def _setup(path: Path) -> tuple[Config, sqlite3.Connection]:
-    cfg = Config.load(data_dir=path / "data", config_dir=path / "cfg")
-    cfg.ensure_dirs()
-    migrate(cfg.db_path)
-    return cfg, connect_rw(cfg.db_path)
 
 
 def _import(
@@ -308,6 +300,166 @@ def test_dpc9_real_layout_keeps_transaction_particulars() -> None:
     assert ev.event_type == "TRANSFER_OUT"
     assert ev.detail.get("narration") == "Market Sale"
     assert is_market_sale(ev.event_type, ev.detail) is True
+
+
+def _early_pay_in_dpc9(rows: str) -> bytes:
+    return (
+        "01~12081600~1208160012345678~ABCDE1234F~01082026~30092026\n"
+        "02~INE009A01021~INFOSYS LTD~S1~0~EQ\n"
+        "03~01082026~Opening Balance~~~0.000\n"
+        f"{rows}"
+        "05~30092026~Closing Balance~~~0.000\n"
+    ).encode()
+
+
+def test_dpc9_skips_early_pay_in_marks_that_leave_the_balance_unchanged() -> None:
+    parsed = parse_cdsl_dpc9(_early_pay_in_dpc9(
+        "04~31082026~INITIAL PUBLIC OFFERING CREDIT~C~15.000~15.000~~~~\n"
+        "04~02092026~EP-IREM Txn:1~C~15.000~15.000~~~~\n"
+        "04~03092026~EP-REVL Txn:2~D~15.000~15.000~~~~\n"
+        "04~03092026~EP-DR Txn:3~D~15.000~0.000~~~~\n"
+    ))
+    assert [(ev.event_type, ev.trade_date.day) for ev in parsed.events] == [
+        ("TRANSFER_IN", 31),
+        ("TRANSFER_OUT", 3),
+    ]
+    assert [w for w in parsed.warnings if "balance unchanged" in w] == [
+        "Skipped 2 row(s) that left the share balance unchanged, such as early pay-in marks "
+        "around a sale. They moved no units."
+    ]
+
+
+def _hdfc_dpc9(start: str, end: str, opening: int, rows: str, closing: int) -> bytes:
+    return (
+        f"01~12081600~1208160012345678~ABCDE1234F~{start}~{end}\n"
+        f"02~{HDFC}~HDFC BANK LTD~S1~0~EQ\n"
+        f"03~{start}~Opening Balance~~~{opening}.000\n"
+        f"{rows}"
+        f"05~{end}~Closing Balance~~~{closing}.000\n"
+    ).encode()
+
+
+def _import_adding_every_row(conn, cfg, raw: bytes, name: str) -> None:
+    prev = preview_import(conn, raw, name)
+    commit_import(
+        conn,
+        cfg,
+        prev,
+        raw,
+        pan_confirmations={u.account_key: PAN for u in prev.unconfirmed_accounts},
+        depository_answers={g.group_key: "add" for g in prev.depository_groups},
+    )
+
+
+def _bought_30_sold_15(tmp_path: Path) -> tuple[Config, sqlite3.Connection]:
+    cfg, conn = _setup(tmp_path)
+    _import(
+        conn,
+        cfg,
+        _zerodha_file([
+            ("HDFCBANK", HDFC, "2026-06-10", "buy", "30", "100.00", "B1"),
+            ("HDFCBANK", HDFC, "2026-09-02", "sell", "15", "110.00", "S1"),
+        ]),
+        "tb.csv",
+    )
+    return cfg, conn
+
+
+_MARK = "04~31082026~EP-IREM Txn:1~C~15.000~30.000~~~~\n"
+_RELEASE_AND_SALE = (
+    "04~02092026~EP-REVL Txn:2~D~15.000~30.000~~~~\n"
+    "04~03092026~EP-DR Txn:3~D~15.000~15.000~~~~\n"
+)
+
+
+def test_dpc9_mark_and_release_in_different_statements_move_no_units(tmp_path: Path) -> None:
+    cfg, conn = _bought_30_sold_15(tmp_path)
+    august = _hdfc_dpc9("01082026", "31082026", 30, _MARK, 30)
+    september = _hdfc_dpc9("01092026", "30092026", 30, _RELEASE_AND_SALE, 15)
+    assert parse_cdsl_dpc9(august).events == []
+    _import_adding_every_row(conn, cfg, august, "aug.dpc9")
+    _import_adding_every_row(conn, cfg, september, "sep.dpc9")
+    assert _units_of(conn) == Decimal("15")
+    conn.close()
+
+
+def test_dpc9_without_a_final_newline_still_skips_the_marks(tmp_path: Path) -> None:
+    cfg, conn = _bought_30_sold_15(tmp_path)
+    quarter = _hdfc_dpc9("01072026", "30092026", 30, _MARK + _RELEASE_AND_SALE, 15)
+    september = _hdfc_dpc9("01092026", "30092026", 30, _RELEASE_AND_SALE, 15).rstrip(b"\n")
+    assert len(parse_cdsl_dpc9(september).events) == 1
+    _import_adding_every_row(conn, cfg, quarter, "q.dpc9")
+    _import_adding_every_row(conn, cfg, september, "sep.dpc9")
+    assert _units_of(conn) == Decimal("15")
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    ("rows", "count"),
+    [
+        (  # The balances don't add up.
+            "03~01082026~Opening Balance~~~0.000\n"
+            "04~31082026~IPO CREDIT~C~15.000~15.000~~~~\n"
+            "04~02092026~EP-IREM Txn:1~C~15.000~15.000~~~~\n"
+            "04~03092026~EP-DR Txn:3~D~15.000~5.000~~~~\n",
+            3,
+        ),
+        (  # A row between them can't be read.
+            "03~01082026~Opening Balance~~~0\n"
+            "04~01082026~Credit~C~10~10~~~~\n"
+            "04~bad-date~Credit~C~5~15~~~~\n"
+            "04~03082026~Market Sale~D~5~10~~~~\n"
+            "05~30092026~Closing Balance~~~10\n",
+            2,
+        ),
+        (  # A second account starts with no opening balance.
+            "03~01082026~Opening Balance~~~0\n"
+            "04~01082026~Credit~C~10~10~~~~\n"
+            "03~1208160087654321~FGHIJ5678K\n"
+            "04~02082026~Credit~C~10~10~~~~\n"
+            "05~30092026~Closing Balance~~~10\n",
+            2,
+        ),
+        (  # A row names its own share and has no balance.
+            "03~01082026~Opening Balance~~~0\n"
+            "04~01082026~Credit~C~10~10~~~~\n"
+            "04~02082026~Credit~C~5~10~~~~\n"
+            "04~TXN9001~1208160012345678~INE009A01021~INFOSYS LTD~DR~03082026~1.000~0.00~Market Sale\n"
+            "05~30092026~Closing Balance~~~14\n",
+            3,
+        ),
+        (  # An older 05 transaction row has no balance.
+            "03~01082026~Opening Balance~~~0\n"
+            "04~01082026~Credit~C~10~10~~~~\n"
+            "04~02082026~Credit~C~5~10~~~~\n"
+            "05~INE009A01021~INFOSYS LTD~DR~03082026~1.000~0.00~Market Sale\n"
+            "05~30092026~Closing Balance~~~14\n",
+            3,
+        ),
+        (  # The closing balance can't be read.
+            "03~01082026~Opening Balance~~~0\n"
+            "04~01082026~Credit~C~10~10~~~~\n"
+            "04~02082026~Credit~C~5~10~~~~\n"
+            "05~30092026~Closing Balance~~~bad\n",
+            2,
+        ),
+        (  # The file ends inside the last balance.
+            "03~01082026~Opening Balance~~~0\n"
+            "04~01082026~Credit~C~10~10~~~~\n"
+            "04~03082026~Credit~C~90~10",
+            2,
+        ),
+    ],
+)
+def test_dpc9_keeps_every_row_when_balances_cannot_be_trusted(rows: str, count: int) -> None:
+    raw = (
+        "01~12081600~1208160012345678~ABCDE1234F~01082026~30092026\n"
+        "02~INE009A01021~INFOSYS LTD~S1~0~EQ\n"
+        f"{rows}"
+    ).encode()
+    parsed = parse_cdsl_dpc9(raw)
+    assert len(parsed.events) == count
+    assert not any("balance unchanged" in w for w in parsed.warnings)
 
 
 # --------------------------------------------------------------------------------------
@@ -1544,7 +1696,7 @@ def test_partial_statement_balance_shows_added_units_and_note_in_api_and_mcp(tmp
         res = await create_mcp_server(cfg).call_tool("list_events", {"limit": 100})
         sc = getattr(res, "structured_content", None)
         assert isinstance(sc, dict)
-        return sc.get("result", sc)
+        return sc["rows"]
 
     mcp_events = asyncio.run(call_tool())
     mcp_ev = next(e for e in mcp_events if e["id"] == ev.id)
@@ -1806,16 +1958,16 @@ def test_bonus_stripping_reason_and_statement_note_appear_once_on_web_and_mcp(tm
         assert isinstance(sc, dict)
         return sc.get("result", sc)
 
-    mcp_holdings = asyncio.run(call_tool("get_holdings", {"pan": PAN}))
+    mcp_holdings = asyncio.run(call_tool("get_holdings", {"pan": PAN}))["rows"]
     check_item(next(h for h in mcp_holdings if h["isin"] == HDFC), "bonus_stripping")
-    mcp_lots = asyncio.run(call_tool("get_lots", {"pan": PAN}))
+    mcp_lots = asyncio.run(call_tool("get_lots", {"pan": PAN}))["rows"]
     bonus_lots = [
         lot for lot in mcp_lots if Decimal(lot["bonus_stripping_adjustment"]) > 0
     ]
     assert bonus_lots
     for lot in bonus_lots:
         check_item(lot, "bonus_stripping")
-    check_events(asyncio.run(call_tool("list_events", {"pan": PAN, "limit": 1000})))
+    check_events(asyncio.run(call_tool("list_events", {"pan": PAN, "limit": 1000}))["rows"])
     mcp_gains = asyncio.run(call_tool("get_realized_gains", {"pan": PAN, "fy": "2025-26", "include_rows": True}))
     assert len(mcp_gains["rows"]) == 1
     check_item(mcp_gains["rows"][0], "bonus_stripping")

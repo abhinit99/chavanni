@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import tempfile
 import time
 from pathlib import Path
 
+from chavanni.core.db.connect import read_schema_version
 from chavanni.core.permissions import ensure_private_dir, private_database_files
+from chavanni.core.permissions import fsync_dir as fsync_dir
 
 # How long a backup waits for another connection's lock before giving up. Python's
 # Connection.backup() would otherwise retry forever while the database stays locked.
 BACKUP_BUSY_TIMEOUT_SECONDS = 30.0
+# What `write_checked_backup` and `create_full_backup_file` call a copy that isn't finished.
+_PARTIAL_COPY_RE = re.compile(r"^\.chavanni-.+\.(db|chavanni-backup)\..+\.tmp(-wal|-shm|-journal)?$")
+_PARTIAL_COPY_MAX_AGE_SECONDS = 24 * 60 * 60
 
 
 class BackupError(RuntimeError):
@@ -27,20 +33,6 @@ def integrity_problems(conn: sqlite3.Connection, *, limit: int = 5) -> list[str]
     """Return `PRAGMA integrity_check` messages, or an empty list when the database is ok."""
     rows = [str(r[0]) for r in conn.execute(f"PRAGMA integrity_check({int(limit)})").fetchall()]
     return [] if rows == ["ok"] else rows
-
-
-def fsync_dir(path: Path) -> None:
-    """Flush a directory entry change (rename/unlink) to disk where the platform allows it."""
-    try:
-        fd = os.open(path, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
 
 
 def run_backup(
@@ -83,7 +75,7 @@ def write_checked_backup(src: sqlite3.Connection, dest: Path, *, busy_timeout: f
             problems = integrity_problems(dst)
             if problems:
                 raise BackupError(f"Backup integrity_check failed: {'; '.join(problems)}")
-            version = int(dst.execute("PRAGMA user_version").fetchone()[0])
+            version = read_schema_version(dst)
         finally:
             dst.close()
         with tmp.open("rb+") as fh:
@@ -96,3 +88,25 @@ def write_checked_backup(src: sqlite3.Connection, dest: Path, *, busy_timeout: f
             leftover.unlink(missing_ok=True)
         raise
     return version
+
+
+def remove_old_partial_copies(directory: Path) -> None:
+    """Remove unfinished copies, readable or encrypted, left by a backup that was killed."""
+    if directory.is_symlink():
+        return
+    limit = time.time() - _PARTIAL_COPY_MAX_AGE_SECONDS  # a newer one may still be being written
+    try:
+        paths = list(directory.iterdir())
+    except OSError:
+        return
+    for path in paths:
+        try:
+            if (
+                _PARTIAL_COPY_RE.match(path.name)
+                and path.is_file()
+                and not path.is_symlink()
+                and path.stat().st_mtime < limit
+            ):
+                path.unlink()
+        except OSError:
+            continue

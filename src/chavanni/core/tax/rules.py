@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-import calendar
 import re
 from dataclasses import dataclass
 from datetime import date, timedelta
-from decimal import Context, Decimal
+from decimal import Decimal
 
+from chavanni.core.clock import add_months as add_months
+from chavanni.core.clock import indian_fy
+from chavanni.core.labels import join_notes as _join_notes
+from chavanni.core.number_format import format_inr
 from chavanni.core.rounding import to_paisa
 from chavanni.core.sgb import SgbDetails
 
@@ -109,7 +112,7 @@ _EVIDENCE_ORDER = {"verified": 0, "supported": 1, "unverified": 2}
 
 # The latest date on which docs/tax-rules.md was checked (see its "Checked." lines).
 # The footer date is taken from here and nowhere else, including the frontend.
-RULES_CHECKED_ON = date(2026, 12, 19)
+RULES_CHECKED_ON = date(2026, 12, 26)
 TAX_FOOTER = (
     "Estimate, not tax advice. Rules checked against published sources on "
     f"{RULES_CHECKED_ON.isoformat()}. Not reviewed by a tax professional."
@@ -120,7 +123,6 @@ RULES_DISCLAIMER = TAX_FOOTER
 # the 10% and 12.5% sides, not about any one sale.  It is attached to the exemption and estimated
 # tax figures only when both sides have net gains left after losses and the exemption runs out.
 EXEMPTION_ORDER_RULE_ID = "ltcg_112a_exemption_order_fy2024_25"
-EXEMPTION_ORDER_RULE_REF = "docs/tax-rules.md#section-112a-exemption"
 EXEMPTION_ORDER_NOTE = (
     "Not verified: the law does not say whether the \u20b91,25,000 exemption for FY 2024-25 is set "
     "against the 10% (before 23 July 2024) gains or the 12.5% gains first. Chavanni sets it "
@@ -290,6 +292,90 @@ _RULES: tuple[TaxRule, ...] = (
         "unverified", "fund-classifier",
         "When a fund's tax class is a guess, the class with more tax is used at a gain and a loss after 12 months is counted as a long-term capital loss that can be set off only against long-term gains.",
         ("A guessed class is settled from the fund's AMFI category or a manual choice once known.",),
+    ),
+    TaxRule(
+        "holding_foreign_share", "2(42A)", "2(101)", date(2024, 7, 23), None, "long-term after more than 24 months",
+        "verified", "foreign-shares-and-dividends",
+        "A foreign company's share is not listed on a recognised stock exchange in India, so it is long-term when held for more than 24 months.",
+        ("A depositary receipt (ADR or GDR) is treated as a foreign company share.",),
+    ),
+    TaxRule(
+        "foreign_sale_rate", None, None, date(2024, 7, 23), None, "SBI TT buying rate, month-end before the sale",
+        "verified", "foreign-shares-and-dividends",
+        "Foreign sale proceeds and selling expenses are converted at the SBI TT buying rate on the last day of the month before the sale (Rule 115 up to FY 2025-26, Rule 206 from tax year 2026-27).",
+        ("When SBI published no rate on that day, the last rate in the seven days before it is used.",),
+    ),
+    TaxRule(
+        "foreign_cost_rate", None, None, date(2024, 7, 23), None, "SBI TT buying rate, month-end before the purchase",
+        "unverified", "foreign-shares-and-dividends",
+        "What you paid for a foreign share is converted at the month-end rate before the purchase, because the rules don't clearly say which rate to use.",
+        ("Another common method converts the whole foreign-currency gain at the month-end rate before the sale; the tax pack shows it too.",),
+    ),
+    TaxRule(
+        "employee_share_cost", "49(2AA)", "73 Table Sl. 4", date(2024, 7, 23), None, "value taxed as salary",
+        "verified", "foreign-shares-and-dividends",
+        "The cost of an RSU or ESPP share is the full market value your employer used for salary tax.",
+        ("The rupee value per share is the one you entered.",),
+    ),
+    TaxRule(
+        "employee_share_cost_month_end", "49(2AA)", "73 Table Sl. 4", date(2024, 7, 23), None, "market value at the month-end rate",
+        "unverified", "foreign-shares-and-dividends",
+        "Without your employer's rupee value, the cost of an RSU or ESPP share is its market value on the vest or purchase date at the month-end rate before it.",
+        ("Enter the rupee value per share your employer used for salary tax to replace this figure.",),
+    ),
+    TaxRule(
+        "foreign_same_day", "43(5)", "66(31)", date(2024, 7, 23), None, "capital gain",
+        "unverified", "foreign-shares-and-dividends",
+        "A foreign share bought and sold on the same day is a capital gain, not speculation, because the shares are delivered, and a loss on it is not set off.",
+        ("Sales on the vest or ESPP purchase day are ordinary capital gains or losses.",),
+    ),
+    TaxRule(
+        "foreign_share_by_hand", None, None, None, None, "work this out by hand",
+        "unverified", "foreign-shares-and-dividends",
+        "Foreign ETFs and funds, foreign shares sold before 23 July 2024, and foreign gains of anyone not resident and ordinarily resident that year are left out of totals for you to work out by hand.",
+        (),
+    ),
+    TaxRule(
+        "foreign_dividend_rate", None, None, None, None, "SBI TT buying rate, month-end before payment",
+        "verified", "foreign-shares-and-dividends",
+        "A foreign dividend, before foreign tax, is converted at the SBI TT buying rate on the last day of the month before it was declared, distributed or paid (Rule 115 up to FY 2025-26, Rule 206 from tax year 2026-27).",
+        ("When SBI published no rate on that day, the last rate in the seven days before it is used.",),
+    ),
+    TaxRule(
+        "foreign_dividend_payment_date", None, None, None, None, "payment date used",
+        "unverified", "foreign-shares-and-dividends",
+        "The payment date decides a foreign dividend's rate, because the date it was declared is not recorded.",
+        (),
+    ),
+    TaxRule(
+        "foreign_tax_rate", None, None, None, None, "SBI TT buying rate, month-end before the tax",
+        "verified", "foreign-shares-and-dividends",
+        "Foreign tax is converted at the SBI TT buying rate on the last day of the month before it was paid or deducted (Rule 128 up to FY 2025-26, Rule 76 from tax year 2026-27).",
+        ("Foreign tax is shown but no Foreign Tax Credit is worked out.",),
+    ),
+    TaxRule(
+        "schedule_fa_rates", None, None, None, None, "SBI TT buying rate on each figure's own day",
+        "verified", "schedule-fa-and-foreign-tax-worksheets",
+        "In Schedule FA, the first value uses the SBI TT buying rate of the purchase date, the highest value that of the day it was highest, and the closing value that of 31 December.",
+        ("When SBI published no rate on that day, the last rate in the seven days before it is used.",),
+    ),
+    TaxRule(
+        "schedule_fa_income_rate", None, None, None, None, "SBI TT buying rate on 31 December",
+        "unverified", "schedule-fa-and-foreign-tax-worksheets",
+        "Dividends and sale proceeds in Schedule FA use the rate of 31 December, which the department's notes don't say outright.",
+        ("Other guides use the rate of each payment's own day, so that rupee figure is given too.",),
+    ),
+    TaxRule(
+        "schedule_fa_highest_value", None, None, None, None, "highest in dollars, then converted",
+        "unverified", "schedule-fa-and-foreign-tax-worksheets",
+        "The highest value in Schedule FA is found in dollars from daily closing prices and then converted.",
+        ("The highest rupee value can fall on another day.",),
+    ),
+    TaxRule(
+        "foreign_tax_accountant", None, "Rule 76(16)", date(2026, 4, 1), None, "foreign tax of ₹1,00,000 or more",
+        "verified", "schedule-fa-and-foreign-tax-worksheets",
+        "An accountant must verify Form 44 when the foreign tax paid for a tax year is ₹1,00,000 or more.",
+        (),
     ),
     TaxRule(
         "gift_or_inheritance", "47(iii), 49(1)", "70(1)(b), 73 Table Sl. 1", date(2017, 4, 1), None,
@@ -589,8 +675,15 @@ _RULES: tuple[TaxRule, ...] = (
     TaxRule(
         "custom_asset_tax_by_hand", None, None, None, None, "work this out by hand",
         "unverified", "custom-assets-and-bonds",
-        "The app has no checked tax rule for custom assets or bonds; each sale is listed with its cost, sale amount and gain where known and left out, to be worked out by hand.",
+        "The app has no checked tax rule for custom assets, bonds, or shares and ETFs not listed in India; each sale is listed with its cost, sale amount and gain where known and left out, to be worked out by hand.",
         ("No rate, holding period or exemption is applied by the app to these sales.",),
+        unsupported=True,
+    ),
+    TaxRule(
+        "listing_not_known_by_hand", None, None, None, None, "work this out by hand",
+        "unverified", "custom-assets-and-bonds",
+        "Chavanni does not know whether this share or ETF is listed in India; answer in Quality or Holdings, or work this sale out by hand.",
+        ("No rate, holding period or exemption is applied by the app until the listing is known.",),
         unsupported=True,
     ),
 )
@@ -625,7 +718,7 @@ def _bracket_pair(newer: str, older: str) -> str:
 
 def rule_section_label(rule: TaxRule, fy: str | None = None) -> str | None:
     """Section label for a rule, showing the 2025 Act number with the 1961 Act's in brackets."""
-    use_2025 = fy is not None and _fy_start_year(fy) >= 2026
+    use_2025 = fy is not None and uses_2025_act(fy)
     if use_2025 and rule.section_2025:
         newer = _with_section_prefix(rule.section_2025)
         older = _with_section_prefix(rule.section_1961)
@@ -664,7 +757,7 @@ def section_label(section: str | None, fy: str | None) -> str | None:
     if pair is None:
         return section
     older, newer = pair
-    use_2025 = fy is not None and _fy_start_year(fy) >= 2026
+    use_2025 = fy is not None and uses_2025_act(fy)
     if use_2025 and newer:
         new_lbl = _with_section_prefix(newer)
         old_lbl = _with_section_prefix(older)
@@ -773,19 +866,9 @@ def _fy_start_year(fy: str) -> int:
     return start
 
 
-def _fy_for_date(d: date) -> str:
-    start = d.year if d.month >= 4 else d.year - 1
-    return f"{start}-{(start + 1) % 100:02d}"
-
-
-def add_months(d: date, months: int) -> date:
-    """Add calendar months clamping day to target month's end (for Sec 2(42A) holding period)."""
-    # See docs/tax-rules.md#holding-periods
-    total_months = (d.year * 12 + (d.month - 1)) + months
-    year, month_idx = divmod(total_months, 12)
-    month = month_idx + 1
-    last_day = calendar.monthrange(year, month)[1]
-    return date(year, month, min(d.day, last_day))
+def uses_2025_act(fy: str) -> bool:
+    """Whether the Income-tax Act, 2025 and its rules and forms apply to this tax year."""
+    return _fy_start_year(fy) >= 2026
 
 
 @dataclass(frozen=True, slots=True)
@@ -867,10 +950,11 @@ BEFORE_FY2017_18_NOTE = (
 )
 SGB_REDEMPTION_FROM_2026 = date(2026, 4, 1)
 # How late an original subscription may be recorded (a statement can show the credit some days later).
+SGB_ISSUE_PRE_GRACE = timedelta(days=30)
 SGB_ISSUE_ENTRY_GRACE = timedelta(days=7)
 
 
-def _split_note(split_date: date, *, gain: bool) -> str:
+def _split_note(split_date: date, *, gain: bool, uses_2018_value: bool = True) -> str:
     """The "not verified" line for shares that went through a split or consolidation."""
     # See docs/tax-rules.md#corporate-actions-and-transfers, decision 1
     when = f"{split_date.day} {split_date:%b %Y}"
@@ -879,7 +963,7 @@ def _split_note(split_date: date, *, gain: bool) -> str:
             f"Not verified: split shares sold at a gain count as bought on the split date, {when} (the "
             "ex-date: no allotment date is recorded)."
         )
-        if split_date > GRANDFATHERING_DATE:
+        if uses_2018_value and split_date > GRANDFATHERING_DATE:
             text += " The 31-Jan-2018 value does not apply."
     else:
         text = (
@@ -888,6 +972,43 @@ def _split_note(split_date: date, *, gain: bool) -> str:
             "other reading gives more tax."
         )
     return f"{text} (docs/tax-rules.md#corporate-actions-and-transfers)"
+
+
+def classify_foreign_share(
+    *,
+    acq_date: date,
+    sell_date: date,
+    gain: bool,
+    split_date: date | None = None,
+) -> TaxRuleDecision:
+    """Classify a foreign company share sold on or after 23 July 2024.
+
+    It is not listed on a recognised stock exchange in India, so it is long-term only after 24
+    months and never falls under s.111A, s.112A or the 31-Jan-2018 value.
+    See docs/tax-rules.md#foreign-shares-and-dividends
+    """
+    if sell_date < BUDGET_2024_CUTOFF:
+        raise ValueError("Foreign shares sold before 23 July 2024 are worked out by hand.")
+    rule_ids = ["holding_foreign_share"]
+    note: str | None = None
+    if split_date is not None:
+        note = _split_note(split_date, gain=gain, uses_2018_value=False)
+        rule_ids.append("holding_split_gain" if gain else "holding_split_loss")
+        if gain:
+            acq_date = max(acq_date, split_date)
+    anniversary = add_months(acq_date, 24)
+    long_term = sell_date > anniversary
+    return TaxRuleDecision(
+        rule_version=RULE_VERSION,
+        section="112" if long_term else "SLAB",
+        term="LTCG" if long_term else "STCG",
+        rate_pct=LTCG_112_RATE_FROM_BUDGET_2024 if long_term else None,
+        holding_days=(sell_date - acq_date).days,
+        ltcg_threshold_days=(anniversary - acq_date).days,
+        holding_from=acq_date,
+        not_verified_note=note,
+        rule_ids=("ltcg_112_from_2024" if long_term else "stcg_slab", *rule_ids),
+    )
 
 
 def lot_is_gain(*, sale: Decimal, sell_costs: Decimal, cost: Decimal) -> bool:
@@ -929,7 +1050,7 @@ def split_term_unknown_note(split_date: date) -> str:
 
 
 def guessed_loss_long_note(sell_date: date) -> str:
-    section = section_label("112", _fy_for_date(sell_date)) or "section 112"
+    section = section_label("112", indian_fy(sell_date)) or "section 112"
     return (
         "Not verified: this fund's tax class is a guess. A loss or break-even on units held more than "
         f"12 months is counted as a long-term capital loss under {section}, not a short-term loss, "
@@ -949,11 +1070,6 @@ def guessed_term_unknown_note() -> str:
         "whether it is sold at a gain or a loss, which is unknown without a price and a known cost "
         "(docs/tax-rules.md#fund-classifier)."
     )
-
-
-def _join_notes(*notes: str | None) -> str | None:
-    kept = [n for n in notes if n]
-    return " ".join(kept) if kept else None
 
 
 _DEMAT_NUMBER_RE = re.compile(r"^(?:\d{16}|IN\d{14})$")
@@ -1021,27 +1137,6 @@ def _is_listed(
         # A real depository number or a CDSL/NSDL row proves the bond is held in demat.
         return in_demat is True
     return False
-
-
-def _holding_rule_id(
-    *,
-    kind: str,
-    listed: bool,
-    listed_unit: bool,
-    long_term: bool,
-    post_budget_24: bool,
-    split_date: date | None,
-    gain: bool | None,
-) -> str:
-    if split_date is not None and gain is not None:
-        return "holding_split_gain" if gain else "holding_split_loss"
-    if kind == "sgb":
-        return "holding_sgb_listed" if listed else "holding_sgb_not_listed"
-    if listed_unit:
-        return "holding_listed_unit_from_2024" if post_budget_24 else "holding_listed_unit_pre_2024"
-    if listed or (kind in ("equity", "etf") and long_term):
-        return "holding_12m"
-    return "holding_unlisted_from_2024" if post_budget_24 else "holding_unlisted_pre_2024"
 
 
 def _exemption_rule_id(sell_date: date) -> str:
@@ -1261,9 +1356,14 @@ def classify_disposal(
                             incomplete_reason="sgb_maturity_unknown",
                             incomplete_note=SGB_MATURITY_UNKNOWN_NOTE,
                         )
-                    # Bonds are allotted on the issue date. An entry dated well after it can't be the
-                    # original subscription, whatever it was recorded as.
-                    if sell_date < maturity or acq_date > issue + SGB_ISSUE_ENTRY_GRACE:
+                    # Bonds are allotted on the issue date (subscription opens up to ~3 weeks
+                    # earlier for some RBI tranches, e.g. 2018-19 Series I). Entries outside
+                    # [-30d, +7d] of the tranche issue date cannot be an original subscription.
+                    if (
+                        sell_date < maturity
+                        or acq_date < issue - SGB_ISSUE_PRE_GRACE
+                        or acq_date > issue + SGB_ISSUE_ENTRY_GRACE
+                    ):
                         sgb_extra_rule = "sgb_taxable_post_2026"
                     else:
                         return TaxRuleDecision(
@@ -1643,34 +1743,6 @@ def _pct(rate: Decimal) -> str:
     if "." in text:
         text = text.rstrip("0").rstrip(".")
     return f"{text}%"
-
-
-def format_inr(amount: Decimal, decimals: int = 0) -> str:
-    """Indian digit grouping (₹4,93,98,115.20), with optional decimal places."""
-    sign = "−" if amount < 0 else ""
-    value = abs(amount)
-    if decimals > 0:
-        quant = Decimal(1).scaleb(-decimals)
-        text = f"{value.quantize(quant, context=Context(prec=60)):.{decimals}f}"
-        whole, frac = text.split(".")
-        digits = whole.lstrip("0") or "0"
-    else:
-        digits = f"{int(value):d}"
-        frac = ""
-    if len(digits) <= 3:
-        grouped = digits
-    else:
-        last_three = digits[-3:]
-        rest = digits[:-3]
-        parts: list[str] = []
-        while len(rest) > 2:
-            parts.insert(0, rest[-2:])
-            rest = rest[:-2]
-        if rest:
-            parts.insert(0, rest)
-        grouped = ",".join([*parts, last_three])
-    suffix = f".{frac}" if decimals > 0 else ""
-    return f"{sign}₹{grouped}{suffix}"
 
 
 def _inr(amount: Decimal) -> str:

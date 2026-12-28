@@ -28,7 +28,12 @@ from chavanni.core.ledger.engine import (
     replay_lots,
 )
 from chavanni.core.ledger.isin_history import instrument_group_ids
-from chavanni.core.ledger.models import ZERO, Ledger, effective_instrument_kind
+from chavanni.core.ledger.models import (
+    ZERO,
+    Ledger,
+    effective_instrument_kind,
+    normalize_currency,
+)
 from chavanni.core.ledger.quality import (
     ACQUIRED_KNOWN_KEY,
     ACQUIRED_ON_KEY,
@@ -184,10 +189,25 @@ def insert_manual_event(
     amount: Decimal,
     fees: Decimal,
     now: str,
+    currency: str = "INR",
     detail: dict[str, object] | None = None,
     dedup_extra: str | None = None,
 ) -> int:
     """Append a row the user entered by hand, and save the action (inside a write transaction)."""
+    from chavanni.core.ledger.models import validate_event_currency_and_detail
+
+    inst_row = conn.execute(
+        "SELECT kind, currency FROM instruments WHERE id = ?",
+        (instrument_id,),
+    ).fetchone()
+    if inst_row is None:
+        raise ValueError(f"Instrument {instrument_id} does not exist.")
+    clean_currency = validate_event_currency_and_detail(
+        event_currency=currency,
+        instrument_currency=str(inst_row["currency"] or "INR"),
+        instrument_kind=str(inst_row["kind"] or ""),
+        detail=detail,
+    )
     extra = f"|{dedup_extra}" if dedup_extra else ""
     dkey = hashlib.sha256(
         f"MANUAL|{account_id}|{instrument_id}|{event_type}|{trade_date.isoformat()}|{quantity}|{amount}|{now}{extra}".encode()
@@ -197,7 +217,7 @@ def insert_manual_event(
         INSERT INTO ledger_events (
             event_type, account_id, instrument_id, trade_date, quantity, price, amount, fees,
             currency, source_kind, dedup_key, occurrence_index, detail, created_at, origin
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'INR', 'manual', ?, 0, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, 0, ?, ?, ?)
         """,
         (
             event_type,
@@ -208,6 +228,7 @@ def insert_manual_event(
             _plain_decimal(price),
             _plain_decimal(amount),
             _plain_decimal(fees),
+            clean_currency,
             dkey,
             json.dumps(detail or {}),
             now,
@@ -288,6 +309,94 @@ def _expanded_change_deletion(
     return [selected[i] for i in sorted(selected)], sorted(selected_changes)
 
 
+def expanded_rsu_cover_sales_for_event(
+    conn: sqlite3.Connection,
+    event_id: int,
+    *,
+    exclude_event_ids: set[int] | None = None,
+) -> tuple[str | None, list[sqlite3.Row]]:
+    """If `event_id` is an active RSU_VEST with a vest key and no surviving sibling vest for the
+    same owner (outside `exclude_event_ids`), return `(vest_key, linked cover SELLs)`."""
+    from chavanni.core.rsu import active_linked_cover_sales, active_vests_for_key, rsu_vest_key
+
+    row = conn.execute(
+        """
+        SELECT le.*, a.owner_pan
+        FROM ledger_events le
+        JOIN accounts a ON a.id = le.account_id
+        WHERE le.id = ?
+          AND le.event_type = 'RSU_VEST'
+          AND NOT EXISTS (
+              SELECT 1 FROM ledger_events rev
+              WHERE rev.event_type = 'REVERSAL' AND rev.related_event_id = le.id
+          )
+        """,
+        (int(event_id),),
+    ).fetchone()
+    if row is None:
+        return None, []
+    vkey = rsu_vest_key(_event_detail_dict(row))
+    if not vkey:
+        return None, []
+    # If another active vest tranche for the same owner & group still carries this key, keep covers.
+    excluded = {int(event_id)} | set(exclude_event_ids or ())
+    other_vests = active_vests_for_key(
+        conn,
+        instrument_id=int(row["instrument_id"]),
+        vest_key=vkey,
+        account_id=int(row["account_id"]),
+        exclude_event_ids=excluded,
+    )
+    if other_vests:
+        return vkey, []
+    covers = active_linked_cover_sales(
+        conn,
+        instrument_id=int(row["instrument_id"]),
+        vest_key=vkey,
+        account_id=int(row["account_id"]),
+    )
+    return vkey, covers
+
+
+def _expanded_rsu_vest_deletions(
+    conn: sqlite3.Connection,
+    rows: list[sqlite3.Row],
+) -> tuple[list[sqlite3.Row], list[str]]:
+    """Expand any RSU_VEST in `rows` to also include active cover SELL rows linked to its key
+    for the same owner, unless another active vest tranche with that key survives."""
+    from chavanni.core.rsu import active_linked_cover_sales, active_vests_for_key, rsu_vest_key
+
+    selected: dict[int, sqlite3.Row] = {int(r["id"]): r for r in rows}
+    deleting_ids = set(selected.keys())
+    vest_keys: set[str] = set()
+    for r in rows:
+        if str(r["event_type"]) != "RSU_VEST":
+            continue
+        vkey = rsu_vest_key(_event_detail_dict(r))
+        if not vkey:
+            continue
+        surviving = active_vests_for_key(
+            conn,
+            instrument_id=int(r["instrument_id"]),
+            vest_key=vkey,
+            account_id=int(r["account_id"]),
+            exclude_event_ids=deleting_ids,
+        )
+        if surviving:
+            continue
+        covers = active_linked_cover_sales(
+            conn,
+            instrument_id=int(r["instrument_id"]),
+            vest_key=vkey,
+            account_id=int(r["account_id"]),
+        )
+        if covers:
+            vest_keys.add(vkey)
+            for c in covers:
+                selected[int(c["id"])] = c
+    return [selected[i] for i in sorted(selected)], sorted(vest_keys)
+
+
 def delete_events_detailed(
     conn: sqlite3.Connection,
     event_ids: list[int],
@@ -297,10 +406,11 @@ def delete_events_detailed(
     record: bool = True,
     action_metadata: Mapping[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Delete events, expanding any NPS scheme-change leg to the whole change.
+    """Delete events, expanding any NPS scheme-change leg or RSU vest with linked cover sales.
 
     Returns (per-deleted-row records, scheme-change ids deleted). Each record carries
-    `orig_id`, `rev_id`, `action_seq`, `instrument_id`, `origin`, `import_file_id`, `nps_change_id`.
+    `orig_id`, `rev_id`, `action_seq`, `instrument_id`, `origin`, `import_file_id`, `nps_change_id`,
+    and `rsu_vest_key`.
     """
     clean_ids = sorted({int(eid) for eid in event_ids if int(eid) > 0})
     if not clean_ids:
@@ -310,21 +420,21 @@ def delete_events_detailed(
     with write_tx(conn):
         placeholders = ",".join("?" for _ in clean_ids)
         expanded_rows, change_ids = _expanded_change_deletion(conn, clean_ids)
+        requested_rows = conn.execute(
+            f"""
+            SELECT le.* FROM ledger_events le
+            WHERE le.id IN ({placeholders})
+              AND le.event_type != 'REVERSAL'
+              AND NOT EXISTS (
+                  SELECT 1 FROM ledger_events rev
+                  WHERE rev.event_type = 'REVERSAL' AND rev.related_event_id = le.id
+              )
+            ORDER BY le.id ASC
+            """,
+            tuple(clean_ids),
+        ).fetchall()
         if expanded_rows:
             selected_ids = {int(r["id"]) for r in expanded_rows}
-            requested_rows = conn.execute(
-                f"""
-                SELECT le.* FROM ledger_events le
-                WHERE le.id IN ({placeholders})
-                  AND le.event_type != 'REVERSAL'
-                  AND NOT EXISTS (
-                      SELECT 1 FROM ledger_events rev
-                      WHERE rev.event_type = 'REVERSAL' AND rev.related_event_id = le.id
-                  )
-                ORDER BY le.id ASC
-                """,
-                tuple(clean_ids),
-            ).fetchall()
             rows = list(expanded_rows)
             for r in requested_rows:
                 if int(r["id"]) not in selected_ids:
@@ -332,23 +442,14 @@ def delete_events_detailed(
                     selected_ids.add(int(r["id"]))
             rows.sort(key=lambda r: int(r["id"]))
         else:
-            rows = conn.execute(
-                f"""
-                SELECT le.* FROM ledger_events le
-                WHERE le.id IN ({placeholders})
-                  AND le.event_type != 'REVERSAL'
-                  AND NOT EXISTS (
-                      SELECT 1 FROM ledger_events rev
-                      WHERE rev.event_type = 'REVERSAL' AND rev.related_event_id = le.id
-                  )
-                ORDER BY le.id ASC
-                """,
-                tuple(clean_ids),
-            ).fetchall()
+            rows = requested_rows
             if not rows:
                 return [], []
+        rows, _expanded_rsu_keys = _expanded_rsu_vest_deletions(conn, rows)
         instrument_ids = sorted({int(r["instrument_id"]) for r in rows})
         before = None if confirm_shortfall else unmatched_units_by_key(conn, instrument_ids)
+        from chavanni.core.rsu import rsu_linked_vest_key, rsu_vest_key
+
         for r in rows:
             rev_id = _append_user_reversal(conn, r, now=now, reason=reason, user_deleted=True)
             action_seq: int | None = None
@@ -373,39 +474,14 @@ def delete_events_detailed(
                         int(r["import_file_id"]) if r["import_file_id"] is not None else None
                     ),
                     "nps_change_id": cid,
+                    "rsu_vest_key": rsu_vest_key(det) or rsu_linked_vest_key(det),
                 }
             )
         if before is not None:
             check_new_shortfalls(
-                conn, instrument_ids, before, verb="Deleting", confirm_word="delete"
+                conn, instrument_ids, before, verb="Deleting this", confirm_word="delete"
             )
     return deleted_records, change_ids
-
-
-def delete_events_info(
-    conn: sqlite3.Connection,
-    event_ids: list[int],
-    *,
-    reason: str = "Deleted by user",
-    confirm_shortfall: bool = False,
-    record: bool = True,
-    action_metadata: Mapping[str, Any] | None = None,
-) -> tuple[int, list[str]]:
-    """Delete events, expanding any NPS scheme-change leg to the whole change.
-
-    Returns (reversed count, scheme-change ids deleted). Other rows (including contributions or
-    charges earlier than a scheme change) delete like any mutual fund row with the normal
-    shortfall check and confirmation.
-    """
-    deleted_records, change_ids = delete_events_detailed(
-        conn,
-        event_ids,
-        reason=reason,
-        confirm_shortfall=confirm_shortfall,
-        record=record,
-        action_metadata=action_metadata,
-    )
-    return len(deleted_records), change_ids
 
 
 def delete_events(
@@ -417,13 +493,14 @@ def delete_events(
     record: bool = True,
 ) -> int:
     """Append REVERSAL events for the specified active event IDs (idempotent)."""
-    return delete_events_info(
+    deleted_records, _change_ids = delete_events_detailed(
         conn,
         event_ids,
         reason=reason,
         confirm_shortfall=confirm_shortfall,
         record=record,
-    )[0]
+    )
+    return len(deleted_records)
 
 
 
@@ -574,21 +651,9 @@ def format_event_decimal(value: Decimal, min_places: int) -> str:
     Sending back the value the API returned is therefore numerically equal to the stored value
     (a no-op edit), including derived 8-decimal prices.
     """
-    if value == ZERO:
-        value = ZERO
-    text = format(value, "f")
-    sign = ""
-    if text.startswith("-"):
-        sign, text = "-", text[1:]
-    int_part, dot, frac = text.partition(".")
-    if not dot:
-        frac = ""
-    if len(frac) < min_places:
-        frac = frac.ljust(min_places, "0")
-    else:
-        trimmed = frac.rstrip("0")
-        frac = trimmed if len(trimmed) >= min_places else frac[:min_places]
-    return f"{sign}{int_part}.{frac}"
+    from chavanni.core.number_format import format_decimal_min_places
+
+    return format_decimal_min_places(value, min_places)
 
 
 def _buy_sell_tolerance(qty_d: Decimal, px_d: Decimal) -> Decimal:
@@ -606,7 +671,7 @@ def _buy_sell_tolerance(qty_d: Decimal, px_d: Decimal) -> Decimal:
         )
 
 
-def _parse_plain_decimal(
+def parse_event_decimal(
     fld_name: str, value: object, *, stored: Decimal | None = None
 ) -> Decimal:
     """Parse a user-entered quantity, price, amount or fee as a bounded plain ASCII decimal.
@@ -660,24 +725,138 @@ def _parse_plain_decimal(
     return val_d
 
 
-def parse_event_decimal(
-    fld_name: str, value: object, *, stored: Decimal | None = None
-) -> Decimal:
-    """Parse one user-entered event number with the shared strict plain-decimal rules."""
-    return _parse_plain_decimal(fld_name, value, stored=stored)
-
-
-def check_event_decimal_bounds(fld_name: str, value: Decimal) -> Decimal:
-    """Apply the shared integer/decimal digit limits to a derived number."""
-    return _check_decimal_bounds(fld_name, value)
-
-
 def parse_event_date(value: object, *, field_name: str = "trade_date") -> date:
     """Parse a strict YYYY-MM-DD trade date and refuse dates after today in IST."""
     trade_d = _parse_strict_date(value, field_name)
     if trade_d > today_ist():
         raise ValueError("The trade date can't be after today.")
     return trade_d
+
+
+MANUAL_PRICE_KINDS = frozenset({"equity", "etf", "mutual_fund", "sgb"})
+_MIN_PRICE_DATE = date(1900, 1, 1)
+
+
+def set_manual_price(
+    conn: sqlite3.Connection,
+    instrument_id: int,
+    as_of: object,
+    price: object,
+) -> dict[str, str | int]:
+    """Save a hand-entered closing price for a market-priced instrument in its own currency."""
+    row = conn.execute(
+        "SELECT id, kind, name, currency FROM instruments WHERE id = ?",
+        (int(instrument_id),),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"Instrument #{instrument_id} not found.")
+    kind = str(row["kind"] or "").strip().lower()
+    if kind not in MANUAL_PRICE_KINDS:
+        raise ValueError(
+            "Manual closing prices apply to shares, ETFs, mutual funds, and SGBs "
+            "(use valuations for custom assets and NPS NAVs for NPS schemes)."
+        )
+    price_date = _parse_strict_date(as_of, "as_of")
+    if price_date < _MIN_PRICE_DATE:
+        raise ValueError("The price date must be 1900-01-01 or later.")
+    if price_date > today_ist():
+        raise ValueError("The price date can't be after today.")
+    px_d = parse_event_decimal("price", price)
+    if px_d <= ZERO:
+        raise ValueError("The price must be greater than zero.")
+    currency = normalize_currency(row["currency"])
+    px_str = _plain_decimal(px_d)
+    with write_tx(conn):
+        conn.execute(
+            """
+            INSERT INTO prices (instrument_id, as_of, source, price, prev_close, currency)
+            VALUES (?, ?, 'manual', ?, NULL, ?)
+            ON CONFLICT(instrument_id, as_of, source) DO UPDATE SET
+                price = excluded.price,
+                prev_close = NULL,
+                currency = excluded.currency
+            """,
+            (int(row["id"]), price_date.isoformat(), px_str, currency),
+        )
+    return {
+        "instrument_id": int(row["id"]),
+        "as_of": price_date.isoformat(),
+        "price": px_str,
+        "currency": currency,
+        "source": "manual",
+    }
+
+
+def delete_manual_price(
+    conn: sqlite3.Connection,
+    instrument_id: int,
+    as_of: object,
+) -> bool:
+    """Remove a hand-entered price row for an instrument on `as_of`."""
+    row = conn.execute(
+        "SELECT id FROM instruments WHERE id = ?",
+        (int(instrument_id),),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"Instrument #{instrument_id} not found.")
+    price_date = _parse_strict_date(as_of, "as_of")
+    with write_tx(conn):
+        cur = conn.execute(
+            "DELETE FROM prices WHERE instrument_id = ? AND as_of = ? AND source = 'manual'",
+            (int(row["id"]), price_date.isoformat()),
+        )
+    return cur.rowcount > 0
+
+
+def validate_foreign_dividend_fields(
+    *,
+    event_type: str,
+    gross_amount: Decimal,
+    foreign_tax_withheld: object = None,
+    dividend_tax_date: object = None,
+    dividend_tax_country: object = None,
+    allow_future_date: bool = False,
+) -> dict[str, str]:
+    """Validate optional foreign-dividend withholding metadata.
+
+    Allowed only on `DIVIDEND` rows (not `DIVIDEND_REINVEST`, whose amount is lot cost and not a
+    cash flow in returns). Returns a dict of normalized string values for non-empty fields.
+    """
+    raw_withheld = "" if foreign_tax_withheld is None else str(foreign_tax_withheld).strip()
+    raw_tax_date = "" if dividend_tax_date is None else str(dividend_tax_date).strip()
+    raw_country = "" if dividend_tax_country is None else str(dividend_tax_country).strip()
+    if not (raw_withheld or raw_tax_date or raw_country):
+        return {}
+    ev_type = str(event_type or "").strip().upper()
+    if ev_type != "DIVIDEND":
+        raise ValueError(
+            "Foreign dividend tax fields (foreign_tax_withheld, dividend_tax_date, "
+            "dividend_tax_country) apply only to DIVIDEND events."
+        )
+    out: dict[str, str] = {}
+    if raw_withheld:
+        withheld = parse_event_decimal("foreign_tax_withheld", raw_withheld)
+        if withheld < ZERO:
+            raise ValueError("Foreign tax withheld cannot be negative.")
+        if withheld > gross_amount:
+            raise ValueError("Foreign tax withheld cannot exceed the gross dividend amount.")
+        out["foreign_tax_withheld"] = format(withheld, "f")
+    if raw_tax_date:
+        parsed_date = _parse_strict_date(raw_tax_date, "dividend_tax_date")
+        if not allow_future_date and parsed_date > today_ist():
+            raise ValueError("The dividend tax date can't be after today.")
+        out["dividend_tax_date"] = parsed_date.isoformat()
+    if raw_country:
+        if len(raw_country) > 64:
+            raise ValueError("dividend_tax_country must be 64 characters or fewer.")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_country):
+            raise ValueError("dividend_tax_country cannot contain control characters.")
+        out["dividend_tax_country"] = (
+            raw_country.upper()
+            if len(raw_country) == 2 and raw_country.isascii() and raw_country.isalpha()
+            else raw_country
+        )
+    return out
 
 
 def _require_positive_quantity(event_type: str, quantity: Decimal) -> None:
@@ -735,7 +914,6 @@ def validate_custom_event(
     event_type: str,
     instrument_kind: str,
     quantity: Decimal,
-    amount: Decimal = ZERO,
 ) -> None:
     """Custom assets are counted in units; refuse amount-only or cash-ledger rows plainly."""
     if str(instrument_kind or "").strip().lower() != "custom":
@@ -878,21 +1056,21 @@ class ShortfallRequiredError(ValueError):
         self,
         shortfalls: list[Shortfall],
         *,
-        verb: str = "Recording",
+        verb: str = "Recording this",
         confirm_word: str = "record",
     ) -> None:
         self.shortfalls = tuple(shortfalls)
         if len(self.shortfalls) == 1:
             s = self.shortfalls[0]
             message = (
-                f"{verb} this would leave {format_event_decimal(s.units, 4)} units of "
+                f"{verb} would leave {format_event_decimal(s.units, 4)} units of "
                 f"{s.instrument_name} in {s.account_label} with no matching purchase on or before "
                 f"{s.trade_date.isoformat()}. Add the earlier purchase or import the missing "
                 f"statement. To {confirm_word} it anyway, confirm the shortfall."
             )
         else:
             message = (
-                f"{verb} this would leave {len(self.shortfalls)} disposals with no matching "
+                f"{verb} would leave {len(self.shortfalls)} disposals with no matching "
                 "purchase on or before their dates. Add the earlier purchases or import the "
                 f"missing statements. To {confirm_word} them anyway, confirm the shortfall."
             )
@@ -933,7 +1111,7 @@ def check_new_shortfalls(
     instrument_ids: list[int],
     before: dict[tuple[int, int, date], Decimal],
     *,
-    verb: str = "Recording",
+    verb: str = "Recording this",
     confirm_word: str = "record",
 ) -> None:
     """Raise ShortfallRequiredError if replay now has more unmatched units than `before`."""
@@ -980,7 +1158,8 @@ def raise_new_shortfalls(
         raise ShortfallRequiredError(shortfalls, verb=verb, confirm_word=confirm_word)
 
 
-def _check_decimal_bounds(fld_name: str, value: Decimal) -> Decimal:
+def check_event_decimal_bounds(fld_name: str, value: Decimal) -> Decimal:
+    """Apply the shared integer/decimal digit limits to a derived number."""
     if value == ZERO:
         return ZERO
     text = format(value, "f").lstrip("-")
@@ -996,6 +1175,25 @@ def _check_decimal_bounds(fld_name: str, value: Decimal) -> Decimal:
     return value
 
 
+# A price worked out by division has up to 28 significant digits, so long fractions are normal in a
+# statement. Far longer ones, such as 1e-999999, would be written out in full wherever they show.
+_MAX_STATEMENT_DECIMAL_PLACES = 60
+
+
+def number_range_problem(value: Decimal) -> str | None:
+    """Say why a number from a statement can't be kept, or None when it can."""
+    if not value.is_finite():
+        return "is not a number"
+    if value == ZERO:
+        return None
+    if value.adjusted() >= MAX_INTEGER_DIGITS:
+        return f"is too large (at most {MAX_INTEGER_DIGITS} digits before the decimal point)"
+    exponent = value.as_tuple().exponent
+    if isinstance(exponent, int) and exponent < -_MAX_STATEMENT_DECIMAL_PLACES:
+        return "has too many decimal places"
+    return None
+
+
 def _limit_decimal_places(fld_name: str, value: Decimal, places: int) -> Decimal:
     try:
         exponent = value.as_tuple().exponent
@@ -1007,7 +1205,7 @@ def _limit_decimal_places(fld_name: str, value: Decimal, places: int) -> Decimal
         raise ValueError(f"Could not calculate the {fld_name} from the numbers given.") from exc
     if value == ZERO:
         value = ZERO
-    return _check_decimal_bounds(fld_name, value)
+    return check_event_decimal_bounds(fld_name, value)
 
 
 def _derive_price(amt_d: Decimal, qty_d: Decimal) -> Decimal:
@@ -1021,7 +1219,7 @@ def _derive_price(amt_d: Decimal, qty_d: Decimal) -> Decimal:
         ) from exc
     if px_d == ZERO:
         px_d = ZERO
-    return _check_decimal_bounds("price", px_d)
+    return check_event_decimal_bounds("price", px_d)
 
 
 def _parse_strict_date(value: object, field: str) -> date:
@@ -1096,6 +1294,31 @@ def _event_result(
         "price": format_event_decimal(px_d, 2),
         "amount": format_event_decimal(amt_d, 2),
         "fees": format_event_decimal(fees_d, 2),
+        "currency": normalize_currency(row["currency"] if "currency" in row.keys() else "INR"),
+        "foreign_tax_withheld": _amount_field("foreign_tax_withheld"),
+        "dividend_tax_date": (
+            str(detail["dividend_tax_date"]) if detail.get("dividend_tax_date") else None
+        ),
+        "dividend_tax_country": (
+            str(detail["dividend_tax_country"]) if detail.get("dividend_tax_country") else None
+        ),
+        "rsu_vest_key": str(detail["rsu_vest_key"]) if detail.get("rsu_vest_key") else None,
+        "linked_vest_key": (
+            str(detail["linked_vest_key"]) if detail.get("linked_vest_key") else None
+        ),
+        "vested_shares": (
+            str(detail["vested_shares"]) if detail.get("vested_shares") not in (None, "") else None
+        ),
+        "withheld_shares": (
+            str(detail["withheld_shares"])
+            if detail.get("withheld_shares") not in (None, "")
+            else None
+        ),
+        "salary_tax_withheld": _amount_field("salary_tax_withheld"),
+        "employer_tax_inr_per_share": _amount_field("employer_tax_inr_per_share"),
+        "grant_number": str(detail["grant_number"]) if detail.get("grant_number") else None,
+        "vest_date": str(detail["vest_date"]) if detail.get("vest_date") else None,
+        "vest_period": str(detail["vest_period"]) if detail.get("vest_period") else None,
         "source_kind": source_kind,
         "employee_amount": _amount_field(EPF_EMPLOYEE_KEY),
         "employer_amount": _amount_field(EPF_EMPLOYER_KEY),
@@ -1120,7 +1343,7 @@ def _stored_facts(row: sqlite3.Row, detail: dict[str, object]) -> AcquisitionFac
     """Read cost and purchase-date flags on a stored acquisition."""
     if row["event_type"] not in ACQUISITION_EVENT_TYPES:
         return KNOWN
-    return acquisition_facts(str(row["event_type"]), detail, Decimal(row["amount"]), Decimal(row["fees"]))
+    return acquisition_facts(str(row["event_type"]), detail, Decimal(row["amount"]))
 
 
 def edit_event(
@@ -1140,6 +1363,17 @@ def edit_event(
     employer_amount: str | None = None,
     voluntary_amount: str | None = None,
     taxable_corpus: str | None = None,
+    foreign_tax_withheld: str | None = None,
+    dividend_tax_date: str | None = None,
+    dividend_tax_country: str | None = None,
+    vested_shares: str | None = None,
+    withheld_shares: str | None = None,
+    salary_tax_withheld: str | None = None,
+    employer_tax_inr_per_share: str | None = None,
+    rsu_vest_key: str | None = None,
+    linked_vest_key: str | None = None,
+    grant_number: str | None = None,
+    vest_date: str | None = None,
     confirm_shortfall: bool = False,
     origin: str | None = None,
     save_key: str | None = None,
@@ -1223,7 +1457,7 @@ def edit_event(
                 return True
             try:
                 stored_val = Decimal(stored_text)
-                return _parse_plain_decimal(label, given, stored=stored_val) == stored_val
+                return parse_event_decimal(label, given, stored=stored_val) == stored_val
             except (ValueError, InvalidOperation):
                 return False
 
@@ -1308,7 +1542,7 @@ def edit_event(
             )
         if edit_instrument_kind == "custom" and ev_type in ("CONTRIBUTION", "WITHDRAWAL"):
             validate_custom_event(
-                event_type=ev_type, instrument_kind=edit_instrument_kind, quantity=ZERO, amount=ZERO
+                event_type=ev_type, instrument_kind=edit_instrument_kind, quantity=ZERO
             )
         allowed_for_kind = ALLOWED_EDIT_EVENT_TYPES_BY_KIND.get(edit_instrument_kind)
         if allowed_for_kind is not None and ev_type not in allowed_for_kind:
@@ -1342,7 +1576,7 @@ def edit_event(
     def _effective(fld_name: str, given: str | None, stored: Decimal) -> tuple[Decimal, bool]:
         if given is None:
             return stored, False
-        parsed = _parse_plain_decimal(fld_name, given, stored=stored)
+        parsed = parse_event_decimal(fld_name, given, stored=stored)
         if parsed == stored:
             # Numerically equal counts as not sent: no derivation, and no-op if nothing else changes.
             return stored, False
@@ -1441,7 +1675,7 @@ def edit_event(
         )
     ):
         validate_custom_event(
-            event_type=ev_type, instrument_kind=instrument_kind, quantity=qty_d, amount=amt_d
+            event_type=ev_type, instrument_kind=instrument_kind, quantity=qty_d
         )
 
     price_derived = False
@@ -1488,6 +1722,21 @@ def edit_event(
                 px_changed = px_d != stored_px_d
         elif ev_type in PRICED_CASH_VALUE_EVENT_TYPES:
             if px_changed and not amt_changed:
+                with localcontext() as ctx:
+                    ctx.prec = 60
+                    new_amount = calc_qty * px_d
+                amt_d = _limit_decimal_places("amount", new_amount, MAX_DECIMAL_PLACES)
+                amount_derived = True
+                amt_changed = amt_d != stored_amt_d
+            elif (
+                ev_type == "RSU_VEST"
+                and qty_changed
+                and not px_changed
+                and not amt_changed
+                and px_d > ZERO
+                and calc_qty > ZERO
+            ):
+                # Keep vest FMV intact when received units change; recompute vest cost.
                 with localcontext() as ctx:
                     ctx.prec = 60
                     new_amount = calc_qty * px_d
@@ -1591,17 +1840,58 @@ def edit_event(
     is_epf_opening = (
         instrument_kind == "epf" and ev_type == "OPENING_LOT"
     )
+    foreign_div_detail_changed = False
+    new_foreign_div_values: dict[str, str] = {}
+    old_foreign_div_values = {
+        k: str(old_detail[k])
+        for k in ("foreign_tax_withheld", "dividend_tax_date", "dividend_tax_country")
+        if old_detail.get(k) not in (None, "")
+    }
+    foreign_div_inputs = {
+        "foreign_tax_withheld": foreign_tax_withheld,
+        "dividend_tax_date": dividend_tax_date,
+        "dividend_tax_country": dividend_tax_country,
+    }
+    any_foreign_div_sent = any(v is not None for v in foreign_div_inputs.values())
+    if ev_type == "DIVIDEND":
+        merged_foreign_div: dict[str, str | None] = {}
+        for key, incoming in foreign_div_inputs.items():
+            if incoming is None:
+                merged_foreign_div[key] = old_foreign_div_values.get(key)
+            else:
+                cleaned = incoming.strip()
+                merged_foreign_div[key] = cleaned or None
+        if any_foreign_div_sent or (old_foreign_div_values and (amt_changed or type_changed)):
+            new_foreign_div_values = validate_foreign_dividend_fields(
+                event_type=ev_type,
+                gross_amount=amt_d,
+                foreign_tax_withheld=merged_foreign_div["foreign_tax_withheld"],
+                dividend_tax_date=merged_foreign_div["dividend_tax_date"],
+                dividend_tax_country=merged_foreign_div["dividend_tax_country"],
+            )
+            foreign_div_detail_changed = new_foreign_div_values != old_foreign_div_values
+        else:
+            new_foreign_div_values = dict(old_foreign_div_values)
+    else:
+        if any(v is not None and v.strip() != "" for v in foreign_div_inputs.values()):
+            raise ValueError(
+                "Foreign dividend tax fields (foreign_tax_withheld, dividend_tax_date, "
+                "dividend_tax_country) apply only to DIVIDEND events."
+            )
+        if old_foreign_div_values:
+            foreign_div_detail_changed = True
+            new_foreign_div_values = {}
     epf_detail_changed = False
     new_epf_values: dict[str, str] = {}
     new_epf_opening_values: dict[str, str] = {}
 
-    def _merged_epf_text(sent: str | None, key: str) -> str | None:
+    def _merged_detail_text(sent: str | None, key: str) -> str | None:
         if sent is not None:
             return _optional_amount_text(sent)
         old_v = old_detail.get(key)
         return None if old_v is None else str(old_v)
 
-    def _epf_value_changed(key: str, new_values: dict[str, str]) -> bool:
+    def _detail_value_changed(key: str, new_values: dict[str, str]) -> bool:
         old_v = old_detail.get(key)
         new_v = new_values.get(key)
         if old_v is None and new_v is None:
@@ -1619,11 +1909,11 @@ def edit_event(
             event_type=ev_type,
             instrument_kind=instrument_kind,
             total=amt_d,
-            employee_amount=_merged_epf_text(employee_amount, EPF_EMPLOYEE_KEY),
-            employer_amount=_merged_epf_text(employer_amount, EPF_EMPLOYER_KEY),
+            employee_amount=_merged_detail_text(employee_amount, EPF_EMPLOYEE_KEY),
+            employer_amount=_merged_detail_text(employer_amount, EPF_EMPLOYER_KEY),
         )
         for key in (EPF_EMPLOYEE_KEY, EPF_EMPLOYER_KEY):
-            if _epf_value_changed(key, new_epf_values):
+            if _detail_value_changed(key, new_epf_values):
                 epf_detail_changed = True
     elif instrument_kind != "nps":
         if _optional_amount_text(employee_amount) is not None or _optional_amount_text(employer_amount) is not None:
@@ -1643,9 +1933,9 @@ def edit_event(
             instrument_kind=instrument_kind,
             total=amt_d,
             trade_date=trade_d,
-            taxable_corpus=_merged_epf_text(taxable_corpus, EPF_TAXABLE_CORPUS_KEY),
+            taxable_corpus=_merged_detail_text(taxable_corpus, EPF_TAXABLE_CORPUS_KEY),
         )
-        if _epf_value_changed(EPF_TAXABLE_CORPUS_KEY, new_epf_opening_values):
+        if _detail_value_changed(EPF_TAXABLE_CORPUS_KEY, new_epf_opening_values):
             epf_detail_changed = True
     elif instrument_kind != "nps":
         if _optional_amount_text(taxable_corpus) is not None:
@@ -1669,31 +1959,16 @@ def edit_event(
     if is_nps_contribution:
         from chavanni.core.nps import validate_nps_contribution_amounts
 
-        def _merged_nps_text(sent: str | None, key: str) -> str | None:
-            if sent is not None:
-                return _optional_amount_text(sent)
-            old_v = old_detail.get(key)
-            return None if old_v is None else str(old_v)
-
         new_nps_values = validate_nps_contribution_amounts(
             event_type=ev_type,
             total=amt_d,
-            employee_amount=_merged_nps_text(employee_amount, "employee_amount"),
-            employer_amount=_merged_nps_text(employer_amount, "employer_amount"),
-            voluntary_amount=_merged_nps_text(voluntary_amount, "voluntary_amount"),
+            employee_amount=_merged_detail_text(employee_amount, "employee_amount"),
+            employer_amount=_merged_detail_text(employer_amount, "employer_amount"),
+            voluntary_amount=_merged_detail_text(voluntary_amount, "voluntary_amount"),
         )
         for key in ("employee_amount", "employer_amount", "voluntary_amount"):
-            old_v = old_detail.get(key)
-            new_v = new_nps_values.get(key)
-            if old_v is None and new_v is None:
-                continue
-            if old_v is not None and new_v is not None:
-                try:
-                    if Decimal(str(old_v)) == Decimal(str(new_v)):
-                        continue
-                except InvalidOperation:
-                    pass
-            nps_detail_changed = True
+            if _detail_value_changed(key, new_nps_values):
+                nps_detail_changed = True
     elif instrument_kind == "nps" and (
         _optional_amount_text(employee_amount) is not None
         or _optional_amount_text(employer_amount) is not None
@@ -1775,6 +2050,264 @@ def edit_event(
         and (amount is not None or cost_known is not None or acq_on_provided or price is not None)
         and (values_changed or detail_changed)
     )
+    from chavanni.core.rsu import (
+        RSU_ALL_DETAIL_KEYS,
+        RSU_EMPLOYER_TAX_INR_KEY,
+        RSU_GRANT_NUMBER_KEY,
+        RSU_LINKED_VEST_KEY,
+        RSU_SALARY_TAX_WITHHELD_KEY,
+        RSU_VEST_DATE_KEY,
+        RSU_VEST_KEY,
+        RSU_VEST_PERIOD_KEY,
+        RSU_VESTED_SHARES_KEY,
+        RSU_WITHHELD_SHARES_KEY,
+        active_linked_cover_sales,
+        active_vests_for_key,
+        new_manual_rsu_vest_key,
+        validate_rsu_detail,
+    )
+    from chavanni.core.rsu import rsu_vest_key as _rsu_vest_key_of
+
+    old_vkey = _rsu_vest_key_of(old_detail)
+    linked_covers: list[sqlite3.Row] = []
+    if stored_event_type == "RSU_VEST" and old_vkey:
+        linked_covers = active_linked_cover_sales(
+            conn,
+            instrument_id=int(row["instrument_id"]),
+            vest_key=old_vkey,
+            account_id=int(row["account_id"]),
+        )
+        if type_changed and linked_covers:
+            raise ValueError(
+                "This RSU vest has linked cover sales. Delete or unlink the cover sales before "
+                "changing its event type."
+            )
+        if date_changed and linked_covers:
+            earliest_cover = min(
+                date.fromisoformat(str(c["trade_date"])[:10]) for c in linked_covers
+            )
+            if trade_d > earliest_cover:
+                raise ValueError(
+                    f"RSU vest date ({trade_d.isoformat()}) cannot be after its linked cover "
+                    f"sale on {earliest_cover.isoformat()}."
+                )
+
+    rsu_inputs = {
+        RSU_VESTED_SHARES_KEY: vested_shares,
+        RSU_WITHHELD_SHARES_KEY: withheld_shares,
+        RSU_SALARY_TAX_WITHHELD_KEY: salary_tax_withheld,
+        RSU_EMPLOYER_TAX_INR_KEY: employer_tax_inr_per_share,
+        RSU_VEST_KEY: rsu_vest_key,
+        RSU_LINKED_VEST_KEY: linked_vest_key,
+        RSU_GRANT_NUMBER_KEY: grant_number,
+        RSU_VEST_DATE_KEY: vest_date,
+    }
+    any_rsu_sent = any(v is not None for v in rsu_inputs.values())
+    rsu_detail_changed = False
+    new_rsu_values: dict[str, Any] = {}
+    old_rsu_values = {
+        k: old_detail[k] for k in RSU_ALL_DETAIL_KEYS if old_detail.get(k) not in (None, "")
+    }
+    if ev_type == "RSU_VEST":
+        merged_rsu: dict[str, Any] = {}
+        if old_detail.get(RSU_VEST_KEY):
+            merged_rsu[RSU_VEST_KEY] = old_detail[RSU_VEST_KEY]
+        elif type_changed:
+            # Changing a BUY/other entry into RSU_VEST assigns a stable vest key so cover sales can
+            # link to it right away.
+            merged_rsu[RSU_VEST_KEY] = new_manual_rsu_vest_key()
+        if old_detail.get(RSU_VEST_PERIOD_KEY):
+            merged_rsu[RSU_VEST_PERIOD_KEY] = old_detail[RSU_VEST_PERIOD_KEY]
+        for key, incoming in rsu_inputs.items():
+            if incoming is None:
+                if key in old_rsu_values and key != RSU_LINKED_VEST_KEY:
+                    merged_rsu[key] = old_rsu_values[key]
+            elif str(incoming).strip() != "":
+                if (
+                    key == RSU_VEST_KEY
+                    and old_vkey
+                    and linked_covers
+                    and str(incoming).strip() != old_vkey
+                ):
+                    raise ValueError(
+                        "Cannot change rsu_vest_key while cover sales are linked to this vest."
+                    )
+                merged_rsu[key] = str(incoming).strip()
+            elif key == RSU_VEST_KEY:
+                if old_vkey and linked_covers:
+                    raise ValueError(
+                        "Cannot clear rsu_vest_key while cover sales are linked to this vest."
+                    )
+                merged_rsu.pop(RSU_VEST_KEY, None)
+            elif key == RSU_WITHHELD_SHARES_KEY:
+                # Cleared means none withheld. Leaving it out would derive it again from
+                # vested_shares, and the save would change nothing.
+                merged_rsu[key] = "0"
+        # A quantity-only edit on a vest with no withheld shares moves `vested_shares` with
+        # `quantity` instead of silently inventing withheld shares out of the old vested count.
+        old_withheld_val = old_rsu_values.get(RSU_WITHHELD_SHARES_KEY)
+        had_withheld = False
+        if old_withheld_val not in (None, ""):
+            try:
+                had_withheld = Decimal(str(old_withheld_val)) > ZERO
+            except InvalidOperation:
+                had_withheld = False
+        if (
+            qty_changed
+            and not had_withheld
+            and vested_shares is None
+            and withheld_shares is None
+            and RSU_VESTED_SHARES_KEY in merged_rsu
+        ):
+            merged_rsu[RSU_VESTED_SHARES_KEY] = _plain_decimal(
+                calc_qty if calc_qty > ZERO else qty_d
+            )
+        if merged_rsu:
+            new_rsu_values = validate_rsu_detail(
+                event_type=ev_type,
+                quantity=calc_qty if calc_qty > ZERO else qty_d,
+                detail=merged_rsu,
+            )
+        # A cleared vested_shares that is back again was worked out from the withheld shares.
+        vested_cleared = vested_shares is not None and not str(vested_shares).strip()
+        if vested_cleared and RSU_VESTED_SHARES_KEY in new_rsu_values:
+            raise ValueError(
+                "vested_shares can't be cleared while withheld_shares is "
+                f"{new_rsu_values[RSU_WITHHELD_SHARES_KEY]}. Clear withheld_shares too."
+            )
+        # Cannot combine withheld shares with linked cover sales on the same vest.
+        final_vkey = new_rsu_values.get(RSU_VEST_KEY)
+        final_covers = (
+            active_linked_cover_sales(
+                conn,
+                instrument_id=int(row["instrument_id"]),
+                vest_key=str(final_vkey),
+                account_id=int(row["account_id"]),
+            )
+            if final_vkey
+            else []
+        )
+        if final_covers and new_rsu_values.get(RSU_WITHHELD_SHARES_KEY) not in (None, ""):
+            if Decimal(str(new_rsu_values[RSU_WITHHELD_SHARES_KEY])) > ZERO:
+                raise ValueError(
+                    "Cannot combine withheld shares with linked cover sales on the same vest."
+                )
+        if final_covers:
+            earliest_cover = min(
+                date.fromisoformat(str(c["trade_date"])[:10]) for c in final_covers
+            )
+            if trade_d > earliest_cover:
+                raise ValueError(
+                    f"RSU vest date ({trade_d.isoformat()}) cannot be after its linked cover "
+                    f"sale on {earliest_cover.isoformat()}."
+                )
+        # Structured RSU vests enforce tight quantity * FMV == amount agreement on edits.
+        if (
+            (new_rsu_values or any_rsu_sent)
+            and (values_changed or type_changed)
+            and px_d > ZERO
+            and amt_d > ZERO
+        ):
+            validate_event_values(
+                "BUY",
+                calc_qty if calc_qty > ZERO else qty_d,
+                px_d,
+                amt_d,
+                price_derived=price_derived,
+                amount_derived=amount_derived,
+            )
+        # Refuse reusing the same vest key on a different trade_date for the same owner & group.
+        if final_vkey:
+            sibling_vests = active_vests_for_key(
+                conn,
+                instrument_id=int(row["instrument_id"]),
+                vest_key=str(final_vkey),
+                account_id=int(row["account_id"]),
+                exclude_event_ids={int(row["id"])},
+            )
+            for sib in sibling_vests:
+                if str(sib["trade_date"])[:10] != trade_d.isoformat():
+                    raise ValueError(
+                        f"Another RSU vest on {str(sib['trade_date'])[:10]} already uses this "
+                        "vest key. Give each vest date its own key."
+                    )
+    elif ev_type == "SELL":
+        merged_rsu = {}
+        unlinking = linked_vest_key is not None and str(linked_vest_key).strip() == ""
+        old_lkey = str(old_rsu_values.get(RSU_LINKED_VEST_KEY) or "").strip()
+        relinking = (
+            linked_vest_key is not None
+            and str(linked_vest_key).strip() != ""
+            and str(linked_vest_key).strip() != old_lkey
+        )
+        for key in (RSU_LINKED_VEST_KEY, RSU_GRANT_NUMBER_KEY, RSU_VEST_DATE_KEY):
+            incoming = rsu_inputs[key]
+            if incoming is None:
+                if (unlinking or relinking) and key == RSU_VEST_DATE_KEY:
+                    continue
+                if key in old_rsu_values:
+                    merged_rsu[key] = old_rsu_values[key]
+            elif str(incoming).strip() != "":
+                merged_rsu[key] = str(incoming).strip()
+        for key in (
+            RSU_VESTED_SHARES_KEY,
+            RSU_WITHHELD_SHARES_KEY,
+            RSU_SALARY_TAX_WITHHELD_KEY,
+            RSU_EMPLOYER_TAX_INR_KEY,
+            RSU_VEST_KEY,
+        ):
+            if rsu_inputs[key] not in (None, ""):
+                merged_rsu[key] = str(rsu_inputs[key]).strip()
+        if merged_rsu:
+            new_rsu_values = validate_rsu_detail(
+                event_type=ev_type,
+                quantity=calc_qty if calc_qty > ZERO else qty_d,
+                detail=merged_rsu,
+                price=px_d,
+                amount=amt_d,
+            )
+        target_lkey = new_rsu_values.get(RSU_LINKED_VEST_KEY)
+        if target_lkey:
+            target_vests = active_vests_for_key(
+                conn,
+                instrument_id=int(row["instrument_id"]),
+                vest_key=str(target_lkey),
+                account_id=int(row["account_id"]),
+            )
+            for tv in target_vests:
+                vest_d = date.fromisoformat(str(tv["trade_date"])[:10])
+                if trade_d < vest_d:
+                    raise ValueError(
+                        f"Cover sale date ({trade_d.isoformat()}) cannot be before its linked "
+                        f"RSU vest on {vest_d.isoformat()}."
+                    )
+                tv_det = _event_detail_dict(tv)
+                if tv_det.get(RSU_WITHHELD_SHARES_KEY) not in (None, "") and Decimal(
+                    str(tv_det[RSU_WITHHELD_SHARES_KEY])
+                ) > ZERO:
+                    raise ValueError(
+                        "That RSU vest already uses shares withheld for tax and cannot also link "
+                        "a cover sale."
+                    )
+    else:
+        merged_rsu = {k: str(v).strip() for k, v in rsu_inputs.items() if v not in (None, "")}
+        if (
+            employer_tax_inr_per_share is None
+            and not type_changed
+            and RSU_EMPLOYER_TAX_INR_KEY in old_rsu_values
+        ):
+            merged_rsu[RSU_EMPLOYER_TAX_INR_KEY] = old_rsu_values[RSU_EMPLOYER_TAX_INR_KEY]
+        if merged_rsu:
+            new_rsu_values = validate_rsu_detail(
+                event_type=ev_type,
+                quantity=calc_qty if calc_qty > ZERO else qty_d,
+                detail=merged_rsu,
+                currency=row["currency"],
+            )
+
+    if new_rsu_values != old_rsu_values:
+        rsu_detail_changed = True
+
     if not (
         type_changed
         or date_changed
@@ -1785,6 +2318,8 @@ def edit_event(
         or detail_changed
         or epf_detail_changed
         or nps_detail_changed
+        or foreign_div_detail_changed
+        or rsu_detail_changed
     ):
         facts = (
             _stored_facts(row, old_detail)
@@ -1832,6 +2367,13 @@ def edit_event(
         new_detail.pop(EPF_TAXABLE_CORPUS_KEY, None)
         new_detail.update(new_epf_values)
         new_detail.update(new_epf_opening_values)
+    new_detail.pop("foreign_tax_withheld", None)
+    new_detail.pop("dividend_tax_date", None)
+    new_detail.pop("dividend_tax_country", None)
+    new_detail.update(new_foreign_div_values)
+    for k in RSU_ALL_DETAIL_KEYS:
+        new_detail.pop(k, None)
+    new_detail.update(new_rsu_values)
     if ev_type in ACQUISITION_EVENT_TYPES:
         if ev_type in TRADE_DATE_ACQUISITION_EVENT_TYPES:
             # Dated by its own trade date; never carry an unknown purchase date or stale date.
@@ -1958,8 +2500,32 @@ def edit_event(
                 "employer_amount": employer_amount,
                 "voluntary_amount": voluntary_amount,
                 "taxable_corpus": taxable_corpus,
+                "foreign_tax_withheld": foreign_tax_withheld,
+                "dividend_tax_date": dividend_tax_date,
+                "dividend_tax_country": dividend_tax_country,
+                "vested_shares": vested_shares,
+                "withheld_shares": withheld_shares,
+                "salary_tax_withheld": salary_tax_withheld,
+                "employer_tax_inr_per_share": employer_tax_inr_per_share,
+                "rsu_vest_key": rsu_vest_key,
+                "linked_vest_key": linked_vest_key,
+                "grant_number": grant_number,
+                "vest_date": vest_date,
             }
             origin = f"e{record_row_action(conn, 'edit', still_active, meta=action_metadata, **{k: v for k, v in sent.items() if v is not None})}"
+        from chavanni.core.ledger.models import validate_event_currency_and_detail
+
+        inst_ccy_row = conn.execute(
+            "SELECT kind, currency FROM instruments WHERE id = ?",
+            (int(row["instrument_id"]),),
+        ).fetchone()
+        if inst_ccy_row is not None:
+            validate_event_currency_and_detail(
+                event_currency=str(row["currency"] or "INR"),
+                instrument_currency=str(inst_ccy_row["currency"] or "INR"),
+                instrument_kind=str(inst_ccy_row["kind"] or ""),
+                detail=new_detail,
+            )
         cur = conn.execute(
             """
             INSERT INTO ledger_events (
@@ -1992,7 +2558,7 @@ def edit_event(
             check_new_shortfalls(conn, [inst_id], before_unmatched)
 
     facts = (
-        acquisition_facts(ev_type, new_detail, amt_d, fees_d)
+        acquisition_facts(ev_type, new_detail, amt_d)
         if ev_type in ACQUISITION_EVENT_TYPES
         else KNOWN
     )

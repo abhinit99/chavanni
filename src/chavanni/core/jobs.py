@@ -6,27 +6,32 @@ import fcntl
 import json
 import logging
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 
+import httpx
+
 from chavanni.core.backup_encryption import encryption_state, write_encrypted_copies
 from chavanni.core.backup_folders import (
+    ALLOWED_BACKUP_KINDS,
     SECOND_DAILY_RE,
     SECOND_MONTHLY_RE,
     SecondBackupError,
     ensure_second_folder_ready,
+    marker_problem,
     prune_own_copies,
     write_second_copy,
 )
 from chavanni.core.clock import today_ist
 from chavanni.core.config import Config
-from chavanni.core.db.backup import write_checked_backup
+from chavanni.core.db.backup import remove_old_partial_copies, write_checked_backup
 from chavanni.core.db.connect import connect_rw, write_tx
 from chavanni.core.feeds.amfi import sync_amfi_nav
 from chavanni.core.feeds.benchmark import sync_nifty_benchmark
 from chavanni.core.feeds.equity_metadata import sync_equity_metadata
+from chavanni.core.feeds.fund_costs import sync_fund_costs
 from chavanni.core.feeds.historical_equity import sync_historical_equity_prices
 from chavanni.core.feeds.historical_mf import sync_historical_mf_navs
 from chavanni.core.feeds.mf_portfolios import (
@@ -60,6 +65,8 @@ def backup_database(conn: sqlite3.Connection, config: Config) -> dict[str, objec
 
     ensure_private_dir(daily_dir)
     ensure_private_dir(monthly_dir)
+    for kind in ALLOWED_BACKUP_KINDS:
+        remove_old_partial_copies(config.backups_dir / kind)
 
     dest = guard_sample_write(config, daily_dir / f"chavanni-{today.isoformat()}.db")
     write_checked_backup(conn, dest)
@@ -115,6 +122,8 @@ def backup_database(conn: sqlite3.Connection, config: Config) -> dict[str, objec
                     "subfolder of them. Choose a separate folder or drive."
                 )
             ensure_second_folder_ready(folder, config)
+            for kind in ("daily", "monthly"):
+                remove_old_partial_copies(folder / kind)
             encryption = encryption_state(conn, config, folder)
             if encryption.enabled:
                 daily_second, monthly_second = write_encrypted_copies(
@@ -167,8 +176,9 @@ def backup_database(conn: sqlite3.Connection, config: Config) -> dict[str, objec
                 "path": str(folder),
                 "status": "failed",
                 "error": message,
-                # Lets Settings drop this message once the passphrase is entered.
+                # Let Settings drop this message once the passphrase is entered or the folder is marked.
                 "passphrase_needed": encryption is not None and encryption.problem is not None,
+                "folder_not_ready": marker_problem(folder, config) is not None,
                 **previous,
             }
             log.warning("Second backup folder %s failed: %s", folder, message)
@@ -218,6 +228,9 @@ PART_JOB_NAMES: dict[str, str] = {
     "sync_equity_metadata": "sync-equity-metadata",
     "sync_historical_nav": "sync-historical-nav",
     "sync_historical_equity": "sync-historical-equity",
+    "sync_us_prices": "sync-us-prices",
+    "sync_fx_rates": "sync-fx-rates",
+    "sync_fund_costs": "sync-fund-costs",
 }
 
 
@@ -269,14 +282,66 @@ def _has_nps_holdings(conn: sqlite3.Connection) -> bool:
     )
 
 
-def _sync_nav_with_nps(conn: sqlite3.Connection, config: Config | None = None) -> dict[str, object]:
+class _NpsNavFailed(RuntimeError):
+    """The AMFI NAVs were saved, but the NPS file could not be read."""
+
+    def __init__(self, amfi: dict[str, object], cause: Exception) -> None:
+        nps = _error_summary(cause)
+        super().__init__(f"NPS NAVs: {nps['error']}")
+        self.partial_summary = {**amfi, "nps": nps}
+
+
+class AllSyncsFailed(RuntimeError):
+    """No feed could be updated, as without a network."""
+
+    def __init__(self, summary: dict[str, object]) -> None:
+        first = failed_parts(summary)[0]
+        super().__init__(f"No feed could be updated. {first['label']}: {first['error']}")
+        self.partial_summary = summary
+
+
+# What each part of a `sync-all` summary is called in messages.
+PART_LABELS: dict[str, str] = {
+    "sync_nav": "AMFI NAVs",
+    "nps": "NPS NAVs",
+    "sync_bhavcopy": "NSE prices",
+    "sync_benchmark": "Nifty 50",
+    "sync_mf_portfolios": "Fund holdings",
+    "sync_equity_metadata": "Sectors and market caps",
+    "sync_historical_nav": "Older NAVs",
+    "sync_historical_equity": "Older share prices",
+    "sync_us_prices": "US share prices",
+    "sync_corporate_actions": "Corporate actions",
+    "sync_fx_rates": "SBI exchange rates",
+    "sync_fund_costs": "Fund expense ratios",
+}
+
+
+def failed_parts(summary: object) -> list[dict[str, str]]:
+    """The parts of a `sync-all` summary that failed, as `{"label", "error"}`."""
+    if not isinstance(summary, dict):
+        return []
+    parts = list(summary.items())
+    if isinstance(summary.get("sync_nav"), dict):
+        parts.insert(1, ("nps", summary["sync_nav"].get("nps")))
+    return [
+        {"label": PART_LABELS[key], "error": str(part["error"])}
+        for key, part in parts
+        if key in PART_LABELS and isinstance(part, dict) and "error" in part
+    ]
+
+
+def _sync_nav_with_nps(conn: sqlite3.Connection) -> dict[str, object]:
     """AMFI NAVs, plus the official NPS bulk NAV file when an NPS scheme is held and the feed is on."""
     from chavanni.core.settings import get_app_settings
 
     out = dict(sync_amfi_nav(conn))
     feed_on = get_app_settings(conn).get("nps_nav_feed_enabled", "false") == "true"
     if feed_on and _has_nps_holdings(conn):
-        nps = sync_nps_nav(conn)
+        try:
+            nps = sync_nps_nav(conn)
+        except Exception as exc:
+            raise _NpsNavFailed(out, exc) from exc
         out["nps"] = nps
         if nps.get("data_date") and (
             not out.get("data_date") or str(nps["data_date"]) > str(out["data_date"])
@@ -285,14 +350,58 @@ def _sync_nav_with_nps(conn: sqlite3.Connection, config: Config | None = None) -
     return out
 
 
+# `sync-all` downloads the expense ratio file again once the last good download is this old.
+_FUND_COSTS_REFRESH_DAYS = 7
+
+
+def _sample_data_showing(config: Config) -> bool:
+    """Checked just before a download, as the person may have opened sample data meanwhile."""
+    from chavanni.core.data_mode import read_active_mode
+
+    return config.sample_mode or read_active_mode(config) == "sample"
+
+
+def _fund_costs_due(conn: sqlite3.Connection) -> bool:
+    """Whether `sync-all` should download expense ratios; never depends on what is held."""
+    from chavanni.core.settings import get_app_settings
+
+    if get_app_settings(conn).get("sched_sync_fund_costs_enabled", "true") != "true":
+        return False
+    last = latest_feed_data_date(conn, "sync-fund-costs")
+    if last is None or (today_ist() - last).days >= _FUND_COSTS_REFRESH_DAYS:
+        return True
+    # Ratios saved before exit-load terms were kept: get the terms now rather than next week.
+    return (
+        conn.execute(
+            "SELECT 1 FROM fund_expense_ratios WHERE exit_load_withheld IS NULL LIMIT 1"
+        ).fetchone()
+        is not None
+    )
+
+
+def _run_sync_fund_costs(conn: sqlite3.Connection, _config: Config) -> dict[str, object]:
+    return sync_fund_costs(conn)
+
+
 def _sync_all(conn: sqlite3.Connection, config: Config) -> dict[str, object]:
-    nav = _call_part(conn, "sync_nav", lambda: _sync_nav_with_nps(conn, config))
-    bhav = _call_part(conn, "sync_bhavcopy", lambda: sync_nse_bhavcopy(conn))
-    try:
-        bench: dict[str, object] = _call_part(conn, "sync_benchmark", lambda: sync_nifty_benchmark(conn))
-    except Exception as exc:
-        bench = _error_summary(exc)
-    out: dict[str, object] = {"sync_nav": nav, "sync_bhavcopy": bhav, "sync_benchmark": bench}
+    """Run every feed. One that fails is noted in the summary and doesn't stop the others."""
+
+    def nav() -> dict:
+        try:
+            return _sync_nav_with_nps(conn)
+        except _NpsNavFailed as exc:
+            return exc.partial_summary
+
+    out: dict[str, object] = {}
+    for key, fn in (
+        ("sync_nav", nav),
+        ("sync_bhavcopy", lambda: sync_nse_bhavcopy(conn)),
+        ("sync_benchmark", lambda: sync_nifty_benchmark(conn)),
+    ):
+        try:
+            out[key] = _call_part(conn, key, fn)
+        except Exception as exc:
+            out[key] = _error_summary(exc)
 
     try:
         from chavanni.core.settings import effective_staleness_days
@@ -408,7 +517,55 @@ def _sync_all(conn: sqlite3.Connection, config: Config) -> dict[str, object]:
                 err_part = {**partial, **err_part}
             out["sync_corporate_actions"] = err_part
 
+    from chavanni.core.feeds.sbi_fx import fx_rate_feed_enabled, sync_sbi_fx_rates
+    from chavanni.core.fx import has_foreign_trades
+
+    if fx_rate_feed_enabled(conn) and has_foreign_trades(conn):
+        try:
+            out["sync_fx_rates"] = _call_part(
+                conn, "sync_fx_rates", lambda: sync_sbi_fx_rates(conn)
+            )
+        except Exception as exc:
+            out["sync_fx_rates"] = _error_summary(exc)
+
+    from chavanni.core.feeds.historical_equity import (
+        has_us_equity_holdings,
+        sync_us_equity_prices,
+        us_price_feed_enabled,
+    )
+
+    if us_price_feed_enabled(conn) and has_us_equity_holdings(conn, open_only=True):
+        try:
+            out["sync_us_prices"] = _call_part(
+                conn, "sync_us_prices", lambda: sync_us_equity_prices(conn)
+            )
+        except Exception as exc:
+            out["sync_us_prices"] = _error_summary(exc)
+
+    if _fund_costs_due(conn) and not _sample_data_showing(config):
+        try:
+            out["sync_fund_costs"] = _call_part(
+                conn, "sync_fund_costs", lambda: sync_fund_costs(conn)
+            )
+        except Exception as exc:
+            out["sync_fund_costs"] = _error_summary(exc)
+
+    feeds = [part for key in FEED_JOBS.values() if isinstance(part := out.get(key), dict)]
+    if feeds and all("error" in part for part in feeds):
+        raise AllSyncsFailed(out)
     return out
+
+
+def _run_sync_fx_rates(conn: sqlite3.Connection, _cfg: Config) -> dict[str, object]:
+    from chavanni.core.feeds.sbi_fx import sync_sbi_fx_rates
+
+    return sync_sbi_fx_rates(conn)
+
+
+def _run_sync_us_prices(conn: sqlite3.Connection, _cfg: Config) -> dict[str, object]:
+    from chavanni.core.feeds.historical_equity import sync_us_equity_prices
+
+    return sync_us_equity_prices(conn)
 
 
 def _run_sync_corporate_actions(conn: sqlite3.Connection, _cfg: Config) -> dict[str, object]:
@@ -553,12 +710,14 @@ def _run_plugins(_conn: sqlite3.Connection, cfg: Config) -> dict[str, object]:
 
 
 JOBS: dict[str, Callable[[sqlite3.Connection, Config], dict]] = {
-    "sync-nav": lambda conn, cfg: _sync_nav_with_nps(conn, cfg),
+    "sync-nav": lambda conn, _cfg: _sync_nav_with_nps(conn),
     "sync-nps-nav": lambda conn, _cfg: sync_nps_nav(conn),
     "sync-historical-nav": lambda conn, _cfg: sync_historical_mf_navs(conn),
     "sync-historical-equity": lambda conn, _cfg: sync_historical_equity_prices(conn),
+    "sync-us-prices": _run_sync_us_prices,
     "sync-bhavcopy": lambda conn, _cfg: sync_nse_bhavcopy(conn),
     "sync-corporate-actions": _run_sync_corporate_actions,
+    "sync-fx-rates": _run_sync_fx_rates,
     "propose-corporate-actions": _run_propose_corporate_actions,
     "evaluate-alerts": _run_evaluate_alerts,
     "deliver-alerts": _run_deliver_alerts,
@@ -566,9 +725,14 @@ JOBS: dict[str, Callable[[sqlite3.Connection, Config], dict]] = {
     "sync-equity-metadata": lambda conn, _cfg: sync_equity_metadata(conn),
     "sync-mf-portfolios": lambda conn, _cfg: sync_mf_portfolios(conn),
     "sync-benchmark": lambda conn, _cfg: sync_nifty_benchmark(conn),
+    "sync-fund-costs": _run_sync_fund_costs,
     "sync-all": _sync_all,
     "backup": backup_database,
 }
+
+
+# "Get missing prices" runs outside JOBS, under its own lock and `job_runs` name.
+US_PRICE_HISTORY_JOB = "us-price-history"
 
 
 # Feed jobs whose results also come from `sync-all`, with the key of their part of its summary.
@@ -576,7 +740,10 @@ FEED_JOBS: dict[str, str] = {
     "sync-nav": "sync_nav",
     "sync-bhavcopy": "sync_bhavcopy",
     "sync-corporate-actions": "sync_corporate_actions",
+    "sync-fx-rates": "sync_fx_rates",
+    "sync-us-prices": "sync_us_prices",
     "sync-benchmark": "sync_benchmark",
+    "sync-fund-costs": "sync_fund_costs",
 }
 
 
@@ -697,9 +864,36 @@ def latest_feed_data_date(conn: sqlite3.Connection, job_name: str) -> date | Non
     """One data-date definition shared by Overview freshness chips and Settings schedules.
 
     For the benchmark feed, a database with seeded prices but no benchmark job run falls back to
-    the newest stored benchmark price date.
+    the newest stored benchmark price date. For SBI exchange rates, returns the newest date across
+    the latest sync run, stored `sbi_tt_buy` rows, and the bundled copy so an older sync run never
+    hides a newer bundled archive after an upgrade.
     """
     check = latest_feed_check(conn, job_name)
+    if job_name == "sync-fx-rates":
+        from chavanni.core.fx import DEFAULT_QUOTE, SOURCE_SBI_TT_BUY, load_bundled_sbi_usd_rates
+
+        row = conn.execute(
+            """
+            SELECT MAX(as_of) AS d FROM fx_rates
+            WHERE base = 'USD' AND quote = ? AND source = ?
+            """,
+            (DEFAULT_QUOTE, SOURCE_SBI_TT_BUY),
+        ).fetchone()
+        db_d = _parse_data_date(str(row["d"])) if row is not None and row["d"] else None
+        bundled = load_bundled_sbi_usd_rates()
+        bundled_d = max(bundled) if bundled else None
+        candidates = [d for d in (check.data_date, db_d, bundled_d) if d is not None]
+        return max(candidates) if candidates else None
+    if job_name == "sync-us-prices":
+        from chavanni.core.feeds.historical_equity import US_PRICE_SOURCE
+
+        row = conn.execute(
+            "SELECT MAX(as_of) AS d FROM prices WHERE source = ?",
+            (US_PRICE_SOURCE,),
+        ).fetchone()
+        db_d = _parse_data_date(str(row["d"])) if row is not None and row["d"] else None
+        candidates = [d for d in (check.data_date, db_d) if d is not None]
+        return max(candidates) if candidates else None
     if check.data_date is not None:
         return check.data_date
     if job_name == "sync-benchmark":
@@ -715,12 +909,16 @@ def latest_feed_data_date(conn: sqlite3.Connection, job_name: str) -> date | Non
     return None
 
 
+class JobAlreadyRunning(RuntimeError):
+    """Another process or thread is running this job now."""
+
+
 def running_jobs(config: Config) -> list[str]:
     """Return sorted names of jobs whose flock is currently held by any process."""
     if not config.locks_dir.is_dir():
         return []
     active: list[str] = []
-    for job_name in sorted(JOBS):
+    for job_name in sorted((*JOBS, US_PRICE_HISTORY_JOB)):
         lock_path = config.locks_dir / f"{job_name}.lock"
         if not lock_path.exists() or lock_path.is_symlink():
             continue
@@ -751,7 +949,7 @@ def clear_interrupted_job_runs(conn: sqlite3.Connection, config: Config) -> int:
     cleared = 0
     for row in rows:
         job_name = str(row["job_name"])
-        if job_name not in JOBS:
+        if job_name not in JOBS and job_name != US_PRICE_HISTORY_JOB:
             continue
         fh = open_private_lock_file(config.locks_dir / f"{job_name}.lock", "w")
         try:
@@ -779,15 +977,15 @@ def clear_interrupted_job_runs(conn: sqlite3.Connection, config: Config) -> int:
     return cleared
 
 
-def run_job(config: Config, job_name: str) -> JobResult:
-    """Execute a registered job under non-blocking flock and record job_runs row."""
-    if job_name not in JOBS:
-        raise KeyError(f"Unknown job '{job_name}'. Available: {', '.join(sorted(JOBS))}")
-    if config.sample_mode and job_name not in ("backup", "run-plugins"):
-        raise RuntimeError(
-            "Feeds and sync jobs do not run for sample data; sample mode makes no network requests."
-        )
-
+def _execute_locked_job(
+    config: Config,
+    job_name: str,
+    runner: Callable[[sqlite3.Connection], dict[str, object]],
+    *,
+    clear_stale_running: bool = False,
+    delete_row_on_busy: bool = False,
+) -> JobResult:
+    """Execute `runner` under `<job_name>.lock` and record its `job_runs` row."""
     config.ensure_dirs()
     lock_path: Path = config.locks_dir / f"{job_name}.lock"
     lock_fh = open_private_lock_file(lock_path, "w")
@@ -795,21 +993,22 @@ def run_job(config: Config, job_name: str) -> JobResult:
         try:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise RuntimeError(f"Job '{job_name}' is already running.") from exc
+            raise JobAlreadyRunning(f"Job '{job_name}' is already running.") from exc
 
         conn = connect_rw(config.db_path)
         started_at = datetime.now(UTC).isoformat()
         try:
             with write_tx(conn):
-                conn.execute(
-                    """
-                    UPDATE job_runs
-                    SET status = 'failed', finished_at = ?,
-                        error = 'Interrupted before this run'
-                    WHERE job_name = ? AND status = 'running'
-                    """,
-                    (started_at, job_name),
-                )
+                if clear_stale_running:
+                    conn.execute(
+                        """
+                        UPDATE job_runs
+                        SET status = 'failed', finished_at = ?,
+                            error = 'Interrupted before this run'
+                        WHERE job_name = ? AND status = 'running'
+                        """,
+                        (started_at, job_name),
+                    )
                 cur = conn.execute(
                     """
                     INSERT INTO job_runs (job_name, status, started_at)
@@ -820,7 +1019,16 @@ def run_job(config: Config, job_name: str) -> JobResult:
                 run_id = int(cur.lastrowid)
 
             try:
-                summary = JOBS[job_name](conn, config)
+                try:
+                    summary = runner(conn)
+                except JobAlreadyRunning:
+                    if delete_row_on_busy:
+                        # A job this one starts first is busy in another process, so nothing ran here.
+                        if conn.in_transaction:
+                            conn.rollback()
+                        with write_tx(conn):
+                            conn.execute("DELETE FROM job_runs WHERE id = ?", (run_id,))
+                    raise
                 finished_at = datetime.now(UTC).isoformat()
                 with write_tx(conn):
                     conn.execute(
@@ -853,7 +1061,7 @@ def run_job(config: Config, job_name: str) -> JobResult:
                                 run_id,
                             ),
                         )
-                except Exception:
+                except Exception:  # report the job's own error, raised below
                     pass
                 raise
         finally:
@@ -861,6 +1069,48 @@ def run_job(config: Config, job_name: str) -> JobResult:
     finally:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
         lock_fh.close()
+
+
+def run_job(config: Config, job_name: str) -> JobResult:
+    """Execute a registered job under non-blocking flock and record job_runs row."""
+    if job_name not in JOBS:
+        raise KeyError(f"Unknown job '{job_name}'. Available: {', '.join(sorted(JOBS))}")
+    if config.sample_mode and job_name not in ("backup", "run-plugins"):
+        raise RuntimeError(
+            "Feeds and sync jobs do not run for sample data; sample mode makes no network requests."
+        )
+    if job_name == "sync-fund-costs" and _sample_data_showing(config):
+        # Refused before a run is recorded: one marked "ok" would hide an earlier failure and
+        # count as this week's download.
+        raise RuntimeError("Expense ratios are not downloaded while sample data is showing.")
+    return _execute_locked_job(
+        config,
+        job_name,
+        lambda conn: JOBS[job_name](conn, config),
+        clear_stale_running=True,
+        delete_row_on_busy=True,
+    )
+
+
+def run_us_price_history_job(config: Config, instrument_ids: Collection[int]) -> JobResult:
+    """Ask again for the whole price history of these US shares, to fill single missing days.
+
+    Recorded under its own name, so the daily `sync-us-prices` still runs for every holding.
+    """
+    if config.sample_mode:
+        raise RuntimeError(
+            "Feeds and sync jobs do not run for sample data; sample mode makes no network requests."
+        )
+    from chavanni.core.feeds.historical_equity import sync_us_equity_prices
+
+    return _execute_locked_job(
+        config,
+        US_PRICE_HISTORY_JOB,
+        lambda conn: sync_us_equity_prices(
+            conn, instrument_ids=set(instrument_ids), refetch_history=True
+        ),
+        clear_stale_running=True,
+    )
 
 
 def run_corporate_actions_backfill_job(
@@ -870,6 +1120,7 @@ def run_corporate_actions_backfill_job(
     *,
     delay_seconds: float = 0.0,
     max_span_days: int | None = 366,
+    http: httpx.Client | None = None,
 ) -> JobResult:
     """Run historical NSE corporate-action backfill under `sync-corporate-actions.lock`."""
     if config.sample_mode:
@@ -878,73 +1129,15 @@ def run_corporate_actions_backfill_job(
         )
     from chavanni.core.feeds.corporate_actions_sync import run_corporate_actions_backfill
 
-    job_name = "sync-corporate-actions"
-    config.ensure_dirs()
-    lock_path: Path = config.locks_dir / f"{job_name}.lock"
-    lock_fh = open_private_lock_file(lock_path, "w")
-    try:
-        try:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise RuntimeError(f"Job '{job_name}' is already running.") from exc
-
-        conn = connect_rw(config.db_path)
-        started_at = datetime.now(UTC).isoformat()
-        try:
-            with write_tx(conn):
-                cur = conn.execute(
-                    """
-                    INSERT INTO job_runs (job_name, status, started_at)
-                    VALUES (?, 'running', ?)
-                    """,
-                    (job_name, started_at),
-                )
-                run_id = int(cur.lastrowid)
-            try:
-                summary = run_corporate_actions_backfill(
-                    conn,
-                    start_date,
-                    end_date,
-                    delay_seconds=delay_seconds,
-                    max_span_days=max_span_days,
-                )
-                finished_at = datetime.now(UTC).isoformat()
-                with write_tx(conn):
-                    conn.execute(
-                        """
-                        UPDATE job_runs
-                        SET status = 'ok', finished_at = ?, summary = ?
-                        WHERE id = ?
-                        """,
-                        (finished_at, json.dumps(summary), run_id),
-                    )
-                return JobResult(job_name=job_name, status="ok", summary=summary)
-            except Exception as exc:
-                if conn.in_transaction:
-                    conn.rollback()
-                finished_at = datetime.now(UTC).isoformat()
-                err_msg = f"{type(exc).__name__}: {exc}"
-                partial_summary = getattr(exc, "partial_summary", None)
-                try:
-                    with write_tx(conn):
-                        conn.execute(
-                            """
-                            UPDATE job_runs
-                            SET status = 'failed', finished_at = ?, error = ?, summary = COALESCE(?, summary)
-                            WHERE id = ?
-                            """,
-                            (
-                                finished_at,
-                                err_msg,
-                                json.dumps(partial_summary) if isinstance(partial_summary, dict) else None,
-                                run_id,
-                            ),
-                        )
-                except Exception:
-                    pass
-                raise
-        finally:
-            conn.close()
-    finally:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
-        lock_fh.close()
+    return _execute_locked_job(
+        config,
+        "sync-corporate-actions",
+        lambda conn: run_corporate_actions_backfill(
+            conn,
+            start_date,
+            end_date,
+            http=http,
+            delay_seconds=delay_seconds,
+            max_span_days=max_span_days,
+        ),
+    )

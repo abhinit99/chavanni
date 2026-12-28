@@ -10,21 +10,21 @@ import struct
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
 
 from chavanni.core.backup_folders import (
     marker_path,
     read_marker,
+    write_second_copy_metadata,
 )
 from chavanni.core.config import Config
 from chavanni.core.db import full_backup as fb
+from chavanni.core.db.atomic_restore import recover_restore_journal
 from chavanni.core.db.connect import connect_rw
 from chavanni.core.db.full_backup import (
     FULL_BACKUP_MAGIC,
     PassphraseError,
     create_full_backup_bytes,
     create_full_backup_file,
-    recover_restore_journal,
     restore_full_backup,
 )
 from chavanni.core.db.migrate import migrate
@@ -32,10 +32,9 @@ from chavanni.core.db.restore import RestoreError, restore_database
 from chavanni.core.jobs import run_job
 from chavanni.core.secrets import get_secret, master_key_path, set_secret
 from chavanni.web.app import create_app
-from chavanni.web.auth import create_session, session_cookie_name
+from tests.support.app import client_with_own_connection as _client
 
 PASS = "a long test passphrase 33"
-PASS2 = "another long test passphrase 33"
 
 
 def _cfg(root: Path, name: str) -> Config:
@@ -537,7 +536,7 @@ def test_other_installation_folder_refused_and_copies_never_overwritten_or_prune
         path = b_daily / f"chavanni-2024-01-{i + 1:02d}.db"
         path.write_bytes(b"old")
         # Only files with our metadata list count as ours; write metadata like the app does.
-        fb.write_second_copy_metadata(path, fb.installation_id(cfg_b), "daily")
+        write_second_copy_metadata(path, fb.installation_id(cfg_b), "daily")
     res_b3 = run_job(cfg_b, "backup")
     assert res_b3.summary["second_backup"]["status"] == "ok"
     assert foreign_old.exists() and foreign_old2.exists() and foreign_today.exists()
@@ -699,17 +698,6 @@ def test_unverified_bundle_has_no_restore_command_and_daily_backups_say_what_the
     entry = next(e for e in entries if e["path"] == str(bad_bundle))
     assert entry["verified"] is False
     assert entry["restore_command"] is None
-
-
-def _client(cfg: Config) -> TestClient:
-    conn = connect_rw(cfg.db_path)
-    try:
-        sess = create_session(conn, scope="full")
-    finally:
-        conn.close()
-    client = TestClient(create_app(cfg), base_url="https://localhost")
-    client.cookies.set(session_cookie_name(cfg), sess.session_id)
-    return client
 
 
 def test_interrupted_restore_is_recovered_by_web_and_cli_start(tmp_path: Path) -> None:

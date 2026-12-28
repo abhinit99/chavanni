@@ -1,7 +1,6 @@
 import { BookOpen, ChevronDown, ChevronRight, Download, Upload, X } from "../ui/icons";
 import React, { useEffect, useRef, useState } from "react";
 import { ContributeRecipeModal } from "./ContributeRecipeModal";
-import { InboxErrorBanner } from "./InboxErrorBanner";
 import { InboxPreview } from "./InboxPreview";
 import type { InboxImportState } from "../../hooks/useInboxImport";
 import {
@@ -12,6 +11,7 @@ import {
 } from "../../lib/inbox";
 import { maskPanText } from "../../lib/pan";
 import { CDSL_CSV_SOURCE_KIND, CDSL_TILDE_SOURCE_KIND, STATEMENT_FILE_ACCEPT } from "../../lib/sourceLabels";
+import { maskInrText } from "../../lib/privacy";
 import { Button, Callout, Card, Field, IconButton, Input, Select } from "../ui";
 
 export const InboxUploadTab: React.FC<{
@@ -20,13 +20,18 @@ export const InboxUploadTab: React.FC<{
   accounts: AccountDto[];
   privacy: boolean;
 }> = ({ s, pans, accounts, privacy }) => {
-  const { files, dragActive, setDragActive, fileInputRef, password, setPassword, sourceKind, setSourceKind, stepText, batchItems, commitResult, manualCommits = [], dismissManualCommit, dismissAllManualCommits, previewing, previewSlow, committing, error, guideOpen, setGuideOpen, addFiles, removeFile, clearAllFiles, handlePreview, downloadCsvTemplate, currentStep } = s;
+  const { files, dragActive, setDragActive, fileInputRef, password, setPassword, sourceKind, setSourceKind, stepText, batchItems, commitResult, commitWarnings = [], manualCommits = [], dismissManualCommit, dismissAllManualCommits, previewing, previewSlow, committing, error, guideOpen, setGuideOpen, addFiles, removeFile, clearAllFiles, handlePreview, downloadCsvTemplate, currentStep } = s;
   const [contributingContext, setContributingContext] = useState<ContributedFormatContext | null>(
     null
   );
   const commitResultRef = useRef<HTMLDivElement | null>(null);
+  const announcedResultRef = useRef<string | null>(null);
   useEffect(() => {
-    if (commitResult) commitResultRef.current?.focus();
+    // Coming back from another page shows the same result again; don't move focus to it twice.
+    if (commitResult && commitResult !== announcedResultRef.current) {
+      commitResultRef.current?.focus();
+    }
+    announcedResultRef.current = commitResult;
   }, [commitResult]);
   return (
     <div className="space-y-4">
@@ -133,8 +138,9 @@ export const InboxUploadTab: React.FC<{
                   </span>
                   <span className="block text-xs">
                     Supports: CAMS / KFintech / MFCentral MF CAS PDF · NSDL / CDSL Demat CAS PDF · Zerodha
-                    Console CSV / XLSX · Groww, Kuvera and Upstox CSV · CDSL Easi transaction file or
-                    CSV · Chavanni CSV · any other CSV or Excel file, by matching its columns
+                    Console CSV / XLSX · E*TRADE Stock Plan XLSX · Charles Schwab CSV · Groww, Kotak Neo,
+                    Kuvera and Upstox CSV · CDSL Easi transaction file or CSV · Chavanni CSV · any other CSV or Excel file,
+                    by matching its columns
                   </span>
                 </span>
               )}
@@ -199,6 +205,11 @@ export const InboxUploadTab: React.FC<{
                     { value: "zerodha_xlsx", label: "Zerodha Tradebook XLSX" },
                     { value: CDSL_TILDE_SOURCE_KIND, label: "CDSL Easi transaction file (tilde-delimited)" },
                     { value: CDSL_CSV_SOURCE_KIND, label: "CDSL Easi Transaction-cum-Holding CSV" },
+                    { value: "etrade_benefit_history", label: "E*TRADE Stock Plan Benefit History (XLSX)" },
+                    { value: "etrade_gl", label: "E*TRADE Stock Plan Gains & Losses Expanded (XLSX)" },
+                    { value: "etrade_cash_transactions", label: "E*TRADE Stock Plan Cash Transactions (XLSX)" },
+                    { value: "schwab_awards_transactions", label: "Schwab Equity Awards transactions (CSV)" },
+                    { value: "schwab_brokerage", label: "Schwab brokerage history (CSV)" },
                     { value: "chavanni_csv", label: "Chavanni Universal CSV" },
                   ]}
                 />
@@ -222,7 +233,7 @@ export const InboxUploadTab: React.FC<{
                 Download CSV template
               </Button>
               {stepText && (
-                <span className="text-sm text-ink-muted">
+                <span className="min-w-0 text-sm text-ink-muted wrap-anywhere">
                   {stepText}
                   {previewing && previewSlow
                     ? " Still reading, or waiting for another file to finish…"
@@ -307,6 +318,32 @@ export const InboxUploadTab: React.FC<{
                 </div>
                 <div className="p-3 rounded-box bg-surface border border-rule space-y-1">
                   <div className="font-semibold text-ink">
+                    E*TRADE Stock Plan (RSU, ESPP &amp; Dividends)
+                  </div>
+                  <p className="text-ink-muted leading-relaxed">
+                    In <strong>E*TRADE → At Work → My Account</strong>, export Excel files:{" "}
+                    <strong>Benefit History → Download Expanded</strong> (<code>BenefitHistory.xlsx</code>{" "}
+                    for vests &amp; ESPP purchases), <strong>Gains &amp; Losses → Download Expanded</strong>{" "}
+                    (<code>G&amp;L_Expanded.xlsx</code> for sales, one per year), and{" "}
+                    <strong>Transactions / Cash</strong> (<code>Cash_Transactions_*.xlsx</code> for
+                    dividends). Drop them together in any order. Skip <code>ByBenefitType.xlsx</code>{" "}
+                    and 90-day statement PDFs.
+                  </p>
+                </div>
+                <div className="p-3 rounded-box bg-surface border border-rule space-y-1">
+                  <div className="font-semibold text-ink">
+                    Charles Schwab (Brokerage &amp; Equity Awards)
+                  </div>
+                  <p className="text-ink-muted leading-relaxed">
+                    In <strong>Accounts → History</strong>, choose your brokerage account or{" "}
+                    <strong>Equity Award Center</strong>, the longest date range and all transaction
+                    types, then <strong>Search → Export → CSV</strong>. Drop both files in any order,
+                    as downloaded. Trades and dividends are added. Vests, ESPP purchases, share
+                    transfers and splits are listed for you to enter.
+                  </p>
+                </div>
+                <div className="p-3 rounded-box bg-surface border border-rule space-y-1">
+                  <div className="font-semibold text-ink">
                     EPF, PPF &amp; NPS
                   </div>
                   <p className="text-ink-muted leading-relaxed">
@@ -319,11 +356,25 @@ export const InboxUploadTab: React.FC<{
             )}
           </Card>
 
-          <InboxErrorBanner error={error} />
+          {error && <Callout tone="error" className="wrap-anywhere">{error}</Callout>}
 
           {commitResult && (
-            <div ref={commitResultRef} role="status" tabIndex={-1}>
-              <Callout tone="success">{commitResult}</Callout>
+            <div ref={commitResultRef} role="status" tabIndex={-1} className="space-y-2">
+              <Callout tone="success" className="wrap-anywhere">{commitResult}</Callout>
+              {commitWarnings.length > 0 && (
+                <Callout
+                  tone="warning"
+                  title={<>Import notices ({commitWarnings.length})</>}
+                >
+                  <ul className="list-disc pl-5 space-y-0.5 text-sm">
+                    {commitWarnings.map((w, idx) => (
+                      <li key={idx} className="wrap-anywhere">
+                        {privacy ? maskInrText(w) : w}
+                      </li>
+                    ))}
+                  </ul>
+                </Callout>
+              )}
             </div>
           )}
 
@@ -357,7 +408,7 @@ export const InboxUploadTab: React.FC<{
                 {manualCommits.map((ctx) => (
                   <div
                     key={ctx.importFileId}
-                    className="inline-flex items-center gap-2 px-2.5 py-1 rounded-box border border-rule bg-surface"
+                    className="inline-flex flex-wrap items-center gap-2 px-2.5 py-1 rounded-box border border-rule bg-surface"
                   >
                     <span className="font-semibold text-ink max-w-[200px] truncate">
                       {maskPanText(ctx.fileName)}

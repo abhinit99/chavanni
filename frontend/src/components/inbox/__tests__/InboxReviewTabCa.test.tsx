@@ -3,7 +3,7 @@ import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HoldingDetailSummary } from "../../holdings/HoldingDetailSummary";
 import { ReconcilePage } from "../../../pages/ReconcilePage";
-import { InboxReviewTab } from "../InboxReviewTab";
+import InboxReviewTab from "../InboxReviewTab";
 
 const ISO_DAY = [2026, 12, 23].join("-");
 const ISO_TS = `${ISO_DAY}T10:00:00+00:00`;
@@ -249,7 +249,8 @@ describe("Corporate actions UI surfaces", () => {
         onFixOpeningLot={() => {}}
       />
     );
-    expect(screen.getByText(hint)).toBeTruthy();
+    // Reconcile has it twice: in the table, and in the list that phones show instead.
+    expect(screen.getAllByText(hint)).toHaveLength(2);
 
     render(
       <HoldingDetailSummary
@@ -270,6 +271,7 @@ describe("Corporate actions UI surfaces", () => {
               quality: { state: "exact", badge: null, reasons: [], summary: "", actions: [] },
               unmatched_sales: [],
             },
+            corporate_actions: [],
             pending_bonus: [],
             reconcile_corporate_action_hint: hint,
           } as never
@@ -287,6 +289,6 @@ describe("Corporate actions UI surfaces", () => {
         onQuickAddTransaction={() => {}}
       />
     );
-    expect(screen.getAllByText(hint).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText(hint).length).toBeGreaterThanOrEqual(3);
   });
 });

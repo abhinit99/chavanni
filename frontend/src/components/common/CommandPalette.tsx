@@ -22,11 +22,13 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { panOptionLabel } from "../../lib/pan";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import type { components } from "../../api/schema";
-import type { NavTab, PanOption } from "../shell/AppShell";
+import { apiFetch } from "../../lib/api";
+import type { PanOption } from "../shell/AppShell";
 import { setTheme, setThemeMode, useTheme } from "../../theme/store";
 import { MODES, THEMES } from "../../theme/themes";
 import { IconButton } from "../ui";
 import { cx } from "../ui/cx";
+import { instrumentKindLabel } from "../../lib/labels";
 
 type HoldingDto = components["schemas"]["HoldingDto"];
 type InstrumentSearchDto = components["schemas"]["InstrumentSearchDto"];
@@ -40,7 +42,8 @@ export interface CommandPaletteProps {
   selectedPan: string;
   privacy: boolean;
   holdings: HoldingDto[];
-  onNavigate: (tab: NavTab, extra?: { instrumentId?: number }) => void;
+  /** Opens a screen by its path, such as `/inbox?tab=alerts`. */
+  onNavigate: (path: string) => void;
   onSelectPan: (pan: string) => void;
   onOpenManual: () => void;
   onSyncAll: () => void;
@@ -53,10 +56,78 @@ interface PaletteItem {
   section: string;
   label: string;
   sub?: string;
+  /** Other words people type for this. */
+  keywords?: string;
   shortcut?: string;
   icon: React.ComponentType<{ className?: string }>;
   onSelect: () => void;
 }
+
+/** Places inside a screen. They appear only while searching, so the first list stays short. */
+const DEEPER: Array<{ path: string; label: string; sub: string; keywords: string }> = [
+  {
+    path: "/inbox?tab=upload",
+    label: "Import a statement",
+    sub: "Inbox → Import: CAS PDF, broker CSV or Excel",
+    keywords: "imports upload file cams kfintech mfcentral nsdl cdsl zerodha groww tradebook template",
+  },
+  {
+    path: "/inbox?tab=review",
+    label: "To review",
+    sub: "Inbox: files and changes that wait for your approval",
+    keywords: "approve reject proposal corporate action bonus split merger",
+  },
+  {
+    path: "/inbox?tab=alerts",
+    label: "Alerts & phone webhook",
+    sub: "Inbox → Alerts: rules and messages to your phone",
+    keywords: "notification telegram ntfy discord slack rule",
+  },
+  {
+    path: "/inbox?tab=history",
+    label: "Import history",
+    sub: "Inbox → History: see, read again or reverse an import",
+    keywords: "undo reverse imports reread",
+  },
+  {
+    path: "/settings?tab=general",
+    label: "General",
+    sub: "Settings: theme and dismissed notes",
+    keywords: "appearance look snoozed",
+  },
+  {
+    path: "/settings?tab=family",
+    label: "Family & PANs",
+    sub: "Settings: people, accounts and linked folios",
+    keywords: "pan person member account demat",
+  },
+  {
+    path: "/settings?tab=system",
+    label: "Sync & Backups",
+    sub: "Settings: feeds, schedule, backup, restore and diagnostics",
+    keywords: "sync jobs job passphrase encrypted ignored instruments logs database",
+  },
+  {
+    path: "/settings?tab=extensions",
+    label: "Extensions",
+    sub: "Settings: broker recipes, plugins and the corporate-action proposer",
+    keywords: "recipe plugin wasm zip toml corporate action",
+  },
+  {
+    path: "/settings?tab=security",
+    label: "Security & Secrets",
+    sub: "Settings: passkeys, sessions, recovery key and PDF passwords",
+    keywords: "passkey password sign out login secret",
+  },
+  {
+    path: "/settings?tab=mcp",
+    label: "Connected apps & AI",
+    sub: "Settings: tokens for apps, AI assistants and MCP",
+    keywords: "token api rest mcp claude agent",
+  },
+];
+
+const NO_HITS = { query: "", rows: [] as InstrumentSearchDto[] };
 
 const SHORTCUTS_LIST: Array<{ keys: string[]; label: string }> = [
   { keys: ["⌘ / Ctrl", "K"], label: "Open quick jump & command palette" },
@@ -103,7 +174,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 }) => {
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
-  const [remoteHits, setRemoteHits] = useState<InstrumentSearchDto[]>([]);
+  const [remoteHits, setRemoteHits] = useState<{ query: string; rows: InstrumentSearchDto[] }>(NO_HITS);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const paletteRef = useRef<HTMLDivElement | null>(null);
   const shortcutsRef = useRef<HTMLDivElement | null>(null);
@@ -114,7 +185,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     if (open) {
       setQuery("");
       setActiveIdx(0);
-      setRemoteHits([]);
+      setRemoteHits(NO_HITS);
       setTimeout(() => inputRef.current?.focus(), 20);
     }
   }, [open]);
@@ -122,16 +193,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   useEffect(() => {
     if (!open) return;
     const q = query.trim();
-    if (q.length < 2) {
-      setRemoteHits([]);
-      return;
-    }
+    if (q.length < 2) return;
     const timer = setTimeout(async () => {
       try {
-        const res = await fetch(`/api/instruments/search?q=${encodeURIComponent(q)}`);
+        const res = await apiFetch(`/api/instruments/search?q=${encodeURIComponent(q)}`);
         if (res.ok) {
           const rows = (await res.json()) as InstrumentSearchDto[];
-          setRemoteHits(rows.slice(0, 6));
+          setRemoteHits({ query: q, rows: rows.slice(0, 6) });
         }
       } catch {
         // ignore transient search errors
@@ -152,7 +220,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         sub: "Net worth, returns & margin notes",
         shortcut: "g o",
         icon: LayoutDashboard,
-        onSelect: () => onNavigate("overview"),
+        onSelect: () => onNavigate("/overview"),
       },
       {
         id: "nav-holdings",
@@ -161,7 +229,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         sub: "Positions, FIFO lots & transactions",
         shortcut: "g h",
         icon: Layers,
-        onSelect: () => onNavigate("holdings"),
+        onSelect: () => onNavigate("/holdings"),
       },
       {
         id: "nav-health",
@@ -170,7 +238,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         sub: "Completeness, what to fix first, sources, feeds & backups",
         shortcut: "g d",
         icon: Activity,
-        onSelect: () => onNavigate("health"),
+        onSelect: () => onNavigate("/health"),
       },
       {
         id: "nav-tax",
@@ -179,16 +247,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         sub: "Schedule 112A, harvesting, dividends & interest",
         shortcut: "g t",
         icon: FileSpreadsheet,
-        onSelect: () => onNavigate("tax"),
+        onSelect: () => onNavigate("/tax"),
       },
       {
         id: "nav-inbox",
         section: "Navigate",
         label: "Inbox",
-        sub: "Upload CAS PDFs, Zerodha, CDSL & sync jobs",
+        sub: "Import statements, review changes & see alerts",
         shortcut: "g i",
         icon: Inbox,
-        onSelect: () => onNavigate("inbox"),
+        onSelect: () => onNavigate("/inbox"),
       },
       {
         id: "nav-reconcile",
@@ -197,7 +265,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         sub: "Compare statements vs computed ledger",
         shortcut: "g r",
         icon: ArrowLeftRight,
-        onSelect: () => onNavigate("reconcile"),
+        onSelect: () => onNavigate("/reconcile"),
       },
       {
         id: "nav-overlap",
@@ -206,16 +274,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         sub: "Exposure, SEBI overlap & plan audit",
         shortcut: "g l",
         icon: PieChart,
-        onSelect: () => onNavigate("overlap"),
+        onSelect: () => onNavigate("/overlap"),
       },
       {
         id: "nav-settings",
         section: "Navigate",
         label: "Settings",
-        sub: "Family PANs, backups, passkeys & MCP agents",
+        sub: "General, family, sync, backups, extensions, security & connected apps",
         shortcut: "g s",
         icon: Settings,
-        onSelect: () => onNavigate("settings"),
+        onSelect: () => onNavigate("/settings"),
       },
       {
         id: "act-manual",
@@ -280,6 +348,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       })),
     ];
 
+    const deeper: PaletteItem[] = DEEPER.map((d) => ({
+      id: `go-${d.path}`,
+      section: "Navigate",
+      label: d.label,
+      sub: d.sub,
+      keywords: d.keywords,
+      icon: d.path.startsWith("/inbox") ? Inbox : Settings,
+      onSelect: () => onNavigate(d.path),
+    }));
+
     const holdingMap = new Map<number, HoldingDto>();
     for (const h of holdings) holdingMap.set(h.instrument_id, h);
 
@@ -287,32 +365,35 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       id: `hold-${h.instrument_id}`,
       section: "Holdings",
       label: h.name,
-      sub: `${h.isin || h.ticker || h.kind.toUpperCase()} · Click to inspect lots`,
+      sub: `${h.isin || h.ticker || instrumentKindLabel(h.kind)} · Click to inspect lots`,
+      keywords: h.ticker || "",
       icon: Layers,
-      onSelect: () => onNavigate("holdings", { instrumentId: h.instrument_id }),
+      onSelect: () => onNavigate(`/holdings?instrument=${h.instrument_id}`),
     }));
 
-    const remoteItems: PaletteItem[] = remoteHits
+    // Results for an earlier search must not sit under Enter while the next ones load.
+    const hits = remoteHits.query === query.trim() ? remoteHits.rows : [];
+    const remoteItems: PaletteItem[] = hits
       .filter((r) => !holdingMap.has(r.id))
       .map((r) => ({
         id: `cat-${r.id}`,
         section: "Catalog",
         label: r.name,
-        sub: `${r.kind.toUpperCase()} · ${r.isin || r.ticker || "Catalog"} (open Holdings)`,
+        sub: `${instrumentKindLabel(r.kind)} · ${r.isin || r.ticker || "Catalog"} (open Holdings)`,
         icon: Search,
-        onSelect: () => onNavigate("holdings", { instrumentId: r.id }),
+        onSelect: () => onNavigate(`/holdings?instrument=${r.id}`),
       }));
 
-    const combined = [...holdingItems, ...all, ...remoteItems];
-    if (!q) {
-      return all;
-    }
-    return combined.filter(
-      (item) =>
-        item.label.toLowerCase().includes(q) ||
-        (item.sub && item.sub.toLowerCase().includes(q)) ||
-        item.section.toLowerCase().includes(q)
-    );
+    if (!q) return all;
+    const words = q.split(/\s+/);
+    const matches = (item: PaletteItem) => {
+      const text = `${item.label} ${item.sub ?? ""} ${item.section} ${item.keywords ?? ""}`.toLowerCase();
+      return words.every((word) => text.includes(word));
+    };
+    const found = [...holdingItems, ...deeper, ...all].filter(matches);
+    const exact = found.filter((item) => item.label.toLowerCase() === q);
+    // The server already matched its results, also by codes that aren't shown.
+    return [...exact, ...found.filter((item) => !exact.includes(item)), ...remoteItems];
   }, [
     query,
     holdings,
@@ -382,7 +463,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                   <X />
                 </IconButton>
               </div>
-              <div className="p-4 divide-y divide-rule max-h-[70vh] overflow-y-auto">
+              <div className="p-4 divide-y divide-rule max-h-[70vh] overflow-y-auto" tabIndex={0}>
                 {SHORTCUTS_LIST.map((s) => (
                   <div key={s.label} className="py-2 flex items-center justify-between gap-3 text-base">
                     <span className="text-ink">{s.label}</span>

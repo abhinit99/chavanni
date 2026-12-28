@@ -18,6 +18,7 @@ from chavanni.core.db.connect import write_tx
 from chavanni.core.feeds.lookups import PER_HOLDING_LOOKUPS_KEY
 from chavanni.core.ingest.accounts import normalize_account_name
 from chavanni.core.ledger.mutations import IGNORED_INSTRUMENTS_KEY
+from chavanni.core.permissions import is_database_busy
 from chavanni.core.scheduler import SCHEDULED_JOBS, scheduler_setting_keys, validate_cron
 
 if TYPE_CHECKING:
@@ -192,8 +193,6 @@ def normalize_setting_value(key: str, value: object) -> str:
 def set_app_settings(
     conn: sqlite3.Connection,
     updates: Mapping[str, str],
-    *,
-    config: Config | None = None,
 ) -> dict[str, str]:
     """Validate and upsert application settings (second-folder marking is a Settings confirmation)."""
     now = datetime.now(UTC).isoformat()
@@ -295,7 +294,6 @@ def parse_allowed_pan_ids(raw: str | None) -> list[str] | None:
 
 # The longest an MCP token may be made to live, from the API and the CLI alike.
 MCP_TOKEN_MAX_DAYS = 3650
-MCP_TOKEN_DEFAULT_DAYS = 365
 TOKEN_EXPIRY_WARN_DAYS = 30
 TOKEN_IN_USE_WINDOW_DAYS = 90
 
@@ -503,18 +501,13 @@ def recheck_mcp_token_write_permission(
 def touch_mcp_token(conn: sqlite3.Connection, token_id: int) -> None:
     """Record token last_used_at timestamp."""
     now = datetime.now(UTC).isoformat()
-    with write_tx(conn):
-        conn.execute("UPDATE mcp_tokens SET last_used_at = ? WHERE id = ?", (now, token_id))
-
-
-def verify_mcp_token(conn: sqlite3.Connection, raw_token: str) -> int | None:
-    """Verify a Bearer token against active, unpaused mcp_tokens rows and update last_used_at."""
-    res = check_mcp_token_ro(conn, raw_token)
-    if res is None or res.paused:
-        return None
-    if res.needs_touch:
-        touch_mcp_token(conn, res.token_id)
-    return res.token_id
+    try:
+        with write_tx(conn):
+            conn.execute("UPDATE mcp_tokens SET last_used_at = ? WHERE id = ?", (now, token_id))
+    except sqlite3.OperationalError as exc:
+        if not is_database_busy(exc):
+            raise
+        # A busy database must not refuse a good token; the next request tries again.
 
 
 def list_mcp_tokens(conn: sqlite3.Connection) -> list[dict]:

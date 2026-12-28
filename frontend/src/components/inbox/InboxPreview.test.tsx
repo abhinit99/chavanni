@@ -103,12 +103,9 @@ function state(batchItems: BatchItem[], panMap: Record<string, string> = {}): In
     totalCommitCount: 1,
     handleCommit: () => {},
     repreviewWithPanMap: () => Promise.resolve(),
-    setAccountOverrides: () => {},
     setAnswers: () => {},
-    setBatchItems: () => {},
     setDiffFilter: () => {},
     setExpandedIds: () => {},
-    setPanMap: () => {},
     choosePanForAccounts: () => ({}),
     setCustomPanAccounts: () => {},
     setRevealedPanInputs: () => {},
@@ -194,6 +191,7 @@ describe("InboxPreview reread", () => {
             person: "Aarav (******234F)",
             account: "Zerodha · ZERODHA-PRIMARY",
             name: "HDFC Bank Ltd",
+            instrument_kind: "equity",
             units_before: "50",
             units_after: "60",
           },
@@ -452,7 +450,9 @@ describe("InboxPreview account owners", () => {
       pan_required_message: null,
     };
     const asha = preview({
-      unconfirmed_accounts: [{ ...base, external_id: "HOME-1", detected_pan: "ABCDE1234F" }],
+      unconfirmed_accounts: [
+        { ...base, account_key: "demat:Manual:HOME-1@ABCDE1234F", external_id: "HOME-1", detected_pan: "ABCDE1234F" },
+      ],
     });
     const ravi = preview({
       filename: "ravi.csv",
@@ -463,6 +463,8 @@ describe("InboxPreview account owners", () => {
     const b = item(ravi);
     b.id = "b";
     const s = state([a, b], {
+      "demat:Manual:HOME-1@ABCDE1234F|ABCDE1234F": "ABCDE1234F",
+      "demat:Manual:HOME-1@ABCDE1234F": "ABCDE1234F",
       "demat:Manual:ACC-1@ABCDE1234F|ABCDE1234F": "ABCDE1234F",
       "demat:Manual:ACC-1@ABCDE1234F": "ABCDE1234F",
     });
@@ -526,6 +528,38 @@ describe("InboxPreview account owners", () => {
     expect(screen.getByText("Manual · ACC-1 (••••••111Q)")).toBeTruthy();
     expect(screen.getByText(/File:.*nopan\.csv/)).toBeTruthy();
     expect(screen.getByText(/File:.*ravi\.csv/)).toBeTruthy();
+  });
+
+  it("says one owner choice covers every listed file, counting files with the same name", () => {
+    const shared = {
+      account_key: "broker:E*TRADE:STOCK-PLAN",
+      institution: "E*TRADE",
+      external_id: "STOCK-PLAN",
+      kind: "broker",
+      detected_pan: null,
+      existing_pan: "ABCDE1234F",
+      holding_pattern: "single",
+      needs_confirmation: false,
+      is_secondary_joint_copy: false,
+      linked_account_without_pan: false,
+      owner_conflict: false,
+      owner_choice_required: true,
+      pan_required: true,
+      pan_required_message: "Choose whose file this is: E*TRADE · STOCK-PLAN.",
+    };
+    const items = ["one", "two"].map((id) => {
+      const it = item(
+        preview({ filename: "BenefitHistory.xlsx", unconfirmed_accounts: [{ ...shared }] })
+      );
+      it.id = id;
+      return it;
+    });
+    const s = state(items);
+    s.mergedAccounts = [items[0].preview!.unconfirmed_accounts[0]];
+    render(<InboxPreview s={s} pans={pans} accounts={[]} privacy={false} />);
+    expect(screen.getByText("Choose whose files these are")).toBeTruthy();
+    expect(screen.getByText("File: BenefitHistory.xlsx (2 files)")).toBeTruthy();
+    expect(screen.getByText(/covers all 2 files. Upload another person's files separately/)).toBeTruthy();
   });
 
   it("shows a refused owner PAN next to that account rather than as a parse error", () => {

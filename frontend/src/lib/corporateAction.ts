@@ -132,18 +132,6 @@ export function unitWord(count: string, wholeUnits = true): string {
   return count.trim() === "1" ? base : `${base}s`;
 }
 
-/** "1 share" / "2 shares" (kept for callers that only deal in shares). */
-export function sharesWord(count: string, wholeUnits = true): string {
-  return unitWord(count, wholeUnits);
-}
-
-/** Units as the API sends them ("22", "7.5") with Indian digit grouping. */
-export function formatUnits(units: string): string {
-  const n = Number(units);
-  if (!Number.isFinite(n)) return units;
-  return n.toLocaleString("en-IN", { maximumFractionDigits: 4 });
-}
-
 function costShareFromSaved(saved: {
   new_cost_pct?: string | null;
   retained_cost_pct?: string | null;

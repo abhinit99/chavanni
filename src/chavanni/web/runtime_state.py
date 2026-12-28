@@ -89,6 +89,8 @@ class RuntimeRecord:
     started_at: str
     updated_at: str
     instance_id: str
+    # None in a record that 0.5.0 or older wrote.
+    version: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -101,6 +103,7 @@ class RuntimeRecord:
             "started_at": self.started_at,
             "updated_at": self.updated_at,
             "instance_id": self.instance_id,
+            "version": self.version,
         }
 
     @classmethod
@@ -116,6 +119,7 @@ class RuntimeRecord:
         started_at = data.get("started_at")
         updated_at = data.get("updated_at")
         instance_id = data.get("instance_id")
+        version = data.get("version")
         if mode not in ("start", "web") or status not in ("starting", "ready"):
             return None
         if isinstance(pid, bool) or not isinstance(pid, int):
@@ -137,6 +141,7 @@ class RuntimeRecord:
             started_at=started_at,
             updated_at=updated_at,
             instance_id=instance_id,
+            version=version if isinstance(version, str) and version else None,
         )
 
 
@@ -294,7 +299,7 @@ def remove_runtime_record(cfg: Config, instance_id: str) -> bool:
         return False
 
 
-def _probe_local_health(port: int, *, timeout: float = 1.0) -> bool:
+def probe_local_health(port: int, *, timeout: float = 1.0) -> bool:
     if port <= 0 or port > 65535:
         return False
     conn: http.client.HTTPConnection | None = None
@@ -314,7 +319,7 @@ def _probe_local_health(port: int, *, timeout: float = 1.0) -> bool:
                 pass
 
 
-def detect_live_cross_host_owner(cfg: Config, record: RuntimeRecord) -> bool:
+def detect_live_cross_host_owner(record: RuntimeRecord) -> bool:
     """Return True if `record` indicates a live server on another hostname sharing this folder.
 
     When `web.lock` is not held locally on the same hostname, the prior process is dead and its
@@ -323,6 +328,106 @@ def detect_live_cross_host_owner(cfg: Config, record: RuntimeRecord) -> bool:
     """
     if record.hostname == socket.gethostname():
         return False
+    return record_is_live(record)
+
+
+class CrossHostOwnerError(RuntimeError):
+    """Another live Chavanni process on another host/container owns this data folder."""
+
+    def __init__(self, record: RuntimeRecord) -> None:
+        self.record = record
+        super().__init__(f"{record.hostname} ({record.mode})")
+
+
+class RuntimeClaimError(RuntimeError):
+    """Another Chavanni process raced to claim `locks/web.runtime.json`."""
+
+
+def clear_stale_runtime_record(cfg: Config) -> None:
+    """Verify no cross-host owner is live and clear any stale runtime record."""
+    rt_path = runtime_record_path(cfg)
+    try:
+        snap_stat: os.stat_result | None = os.lstat(rt_path)
+    except FileNotFoundError:
+        snap_stat = None
+    existing = read_runtime_record(cfg)
+    if existing is not None and detect_live_cross_host_owner(existing):
+        raise CrossHostOwnerError(existing)
+    if existing is not None or snap_stat is not None:
+        if not remove_stale_runtime_record(
+            cfg,
+            snap_stat,
+            existing.instance_id if existing is not None else None,
+        ):
+            raise RuntimeClaimError("Runtime record was replaced concurrently.")
+
+
+def claim_runtime_session(
+    cfg: Config,
+    *,
+    mode: Literal["start", "web"],
+    host: str,
+    port: int,
+    version: str,
+    on_tick: Callable[[], None] | None = None,
+    owner_log: logging.Logger | None = None,
+    ownership_lost: threading.Event | None = None,
+) -> tuple[RuntimeRecord, RuntimeHeartbeat]:
+    """Write an exclusive `starting` runtime record and start its heartbeat thread.
+
+    If another instance takes the record over, `ownership_lost` is set. Unix also sends this
+    process SIGTERM as before; Windows cannot signal itself, so its server polls the event.
+    """
+    import signal
+
+    rt_path = runtime_record_path(cfg)
+    instance_id = secrets.token_hex(16)
+    now_iso = datetime.now(UTC).isoformat()
+    initial_record = RuntimeRecord(
+        mode=mode,
+        status="starting",
+        pid=os.getpid(),
+        host=host,
+        port=port,
+        hostname=socket.gethostname(),
+        started_at=now_iso,
+        updated_at=now_iso,
+        instance_id=instance_id,
+        version=version,
+    )
+    try:
+        write_runtime_record(cfg, initial_record, exclusive=True)
+    except FileExistsError as exc:
+        raise RuntimeClaimError("Runtime record was claimed concurrently.") from exc
+
+    logger = owner_log or log
+
+    def _on_ownership_lost() -> None:
+        logger.critical(
+            "Runtime record %s was claimed by another Chavanni instance; shutting down.",
+            rt_path,
+        )
+        if ownership_lost is not None:
+            ownership_lost.set()
+        if os.name != "nt":
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    heartbeat = RuntimeHeartbeat(
+        cfg,
+        initial_record,
+        on_tick=on_tick,
+        on_ownership_lost=_on_ownership_lost,
+    )
+    try:
+        heartbeat.start()
+    except BaseException:
+        remove_runtime_record(cfg, instance_id)
+        raise
+    return initial_record, heartbeat
+
+
+def record_is_live(record: RuntimeRecord) -> bool:
+    """Whether the server wrote its record lately or answers on this computer."""
     try:
         updated = datetime.fromisoformat(record.updated_at)
         if updated.tzinfo is None:
@@ -332,7 +437,7 @@ def detect_live_cross_host_owner(cfg: Config, record: RuntimeRecord) -> bool:
             return True
     except ValueError:
         pass
-    return _probe_local_health(record.port)
+    return probe_local_health(record.port)
 
 
 class RuntimeHeartbeat:
@@ -404,7 +509,10 @@ class RuntimeHeartbeat:
         self._stop_event.set()
         t = self._thread
         if t is not None:
-            t.join(timeout=timeout)
+            # Quitting can interrupt start() before the thread runs. It then ends by itself, because
+            # the stop event is already set.
+            with contextlib.suppress(RuntimeError):
+                t.join(timeout=timeout)
             self._thread = None
 
 

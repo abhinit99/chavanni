@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -15,11 +16,14 @@ from chavanni.core.alerts import (
     PrivacyGuardError,
     PrivacySnapshot,
     _encode_rfc2047_header,
+    alerts_status,
     assert_outbound_privacy,
     deliver_due_alerts,
     dismiss_alert,
     get_webhook_config_dto,
+    has_due_alert_deliveries,
     ingest_alerts,
+    list_alerts,
     render_custom_template,
     resume_webhook,
     save_webhook_config,
@@ -219,6 +223,99 @@ def test_webhook_presets_destination_binding_and_ntfy_unicode_title(tmp_path, mo
         conn.close()
 
 
+@pytest.mark.parametrize("own_network", [True, False])
+def test_custom_webhook_gets_a_link_a_phone_can_open_and_the_owners_authority(
+    tmp_path, monkeypatch, own_network
+):
+    cfg, conn = _make_cfg(tmp_path)
+    own_address = "https://nas.tailb1234c.test"  # looks like a PAN - privacy-scan: allow
+    cfg = replace(cfg, public_origin=own_address)
+    ca_file = cfg.config_dir / "webhook-ca.pem"
+    ca_file.write_text("made up")
+    sent = []
+
+    def fake_safe_request(_method, _url, *, headers=None, content=None, policy=None):
+        sent.append((json.loads(content), policy))
+        return SafeHttpResponse(status_code=200, headers={}, body=b"ok")
+
+    monkeypatch.setattr("chavanni.core.alerts.safe_request", fake_safe_request)
+    try:
+        save_webhook_config(
+            conn,
+            cfg,
+            {
+                "enabled": True,
+                "preset": "custom",
+                "min_severity": "info",
+                "custom_url": "https://hook.example.test/x",
+                "body_template": '{"open": "{link}"}',
+                "allow_local_address": own_network,
+            },
+        )
+        send_test_webhook(conn, cfg)
+        alert = AlertInput(
+            source=BUILTIN_SOURCE,
+            dedup_key="k",
+            rule_id="ltcg_112a_headroom",
+            severity="action",
+            title="Headroom left",
+            body="Open Tax.",
+            link="/tax",
+        )
+        ingest_alerts(conn, cfg, [alert])
+        assert deliver_due_alerts(cfg)["delivered"] == 1
+    finally:
+        conn.close()
+    assert [body["open"] for body, _ in sent] == [
+        f"{own_address}/inbox?tab=alerts",
+        f"{own_address}/tax",
+    ]
+    # Services on the internet are checked against the public authorities only.
+    assert {policy.extra_ca_file for _, policy in sent} == {ca_file if own_network else None}
+
+
+@pytest.mark.parametrize(
+    ("origin", "public"),
+    [
+        ("https://money.my-home.test:8443/", "https://money.my-home.test:8443"),
+        ("https://name:secret@money.my-home.test/?x=1", "https://money.my-home.test"),
+        ("http://localhost:8765", None),
+        ("https://chavanni.home.example.com", None),  # the placeholder in docker-compose.yml
+    ],
+)
+def test_the_public_address_is_one_that_other_devices_can_open(tmp_path, monkeypatch, origin, public):
+    monkeypatch.setenv("CHAVANNI_ORIGIN", origin)
+    assert Config.load(data_dir=tmp_path, config_dir=tmp_path).public_origin == public
+
+
+def test_dismissing_an_unknown_figure_does_not_hide_the_known_one(tmp_path):
+    cfg, conn = _make_cfg(tmp_path)
+
+    def ingest(*, unknown: bool) -> list[dict]:
+        item = AlertInput(
+            source=BUILTIN_SOURCE,
+            dedup_key="headroom",
+            rule_id="ltcg_112a_headroom",
+            severity="info",
+            title="112A headroom",
+            body="Open Tax.",
+            link="/tax",
+            figure_unknown=unknown,
+        )
+        ingest_alerts(conn, cfg, [item])
+        return list_alerts(conn)["alerts"]
+
+    try:
+        [alert] = ingest(unknown=True)
+        dismiss_alert(conn, alert["id"])
+        assert ingest(unknown=True) == []
+        assert len(ingest(unknown=False)) == 1
+        dismiss_alert(conn, alert["id"])
+        assert ingest(unknown=False) == []
+    finally:
+        conn.close()
+
+
 def test_ntfy_title_cut_after_a_space_is_a_valid_header() -> None:
     title = _encode_rfc2047_header("x" * 249 + " rest of a long title")
     assert title == "x" * 249
@@ -404,6 +501,9 @@ def test_scheduler_tick_sweeps_due_deliveries_when_no_cron_due(tmp_path, monkeyp
                 "('sched_sync_benchmark_enabled', 'false', '2026-01-01T00:00:00Z'),"
                 "('sched_sync_mf_portfolios_enabled', 'false', '2026-01-01T00:00:00Z'),"
                 "('sched_sync_corporate_actions_enabled', 'false', '2026-01-01T00:00:00Z'),"
+                "('sched_sync_fx_rates_enabled', 'false', '2026-01-01T00:00:00Z'),"
+                "('sched_sync_us_prices_enabled', 'false', '2026-01-01T00:00:00Z'),"
+                "('sched_sync_fund_costs_enabled', 'false', '2026-01-01T00:00:00Z'),"
                 "('sched_evaluate_alerts_enabled', 'false', '2026-01-01T00:00:00Z'),"
                 "('sched_backup_enabled', 'false', '2026-01-01T00:00:00Z'),"
                 "('sched_run_plugins_enabled', 'false', '2026-01-01T00:00:00Z')"
@@ -434,7 +534,7 @@ def test_scheduler_tick_sweeps_due_deliveries_when_no_cron_due(tmp_path, monkeyp
             SafeHttpResponse(status_code=200, headers={}, body=b""),
         )[1],
     )
-    loop = SchedulerLoop(cfg, emit_stdout=False)
+    loop = SchedulerLoop(cfg)
     due = loop.tick()
     assert due == []
     assert loop.wait_for_active_jobs(timeout=5.0)
@@ -652,3 +752,147 @@ def test_secret_decryption_failure_is_permanent_sanitized_error(tmp_path):
         assert "decrypted" in str(row["last_error"]).lower()
     finally:
         conn.close()
+
+
+def test_webhook_429_retry_after_clamping_backoff_and_max_attempts_exhaustion(
+    tmp_path, monkeypatch
+):
+    from chavanni.core.alerts import BACKOFF_SECONDS, MAX_DELIVERY_ATTEMPTS
+
+    cfg, conn = _make_cfg(tmp_path)
+    try:
+        save_webhook_config(
+            conn,
+            cfg,
+            {
+                "enabled": True,
+                "preset": "discord",
+                "min_severity": "info",
+                "discord_url": "https://discord.com/api/webhooks/12345/abcdefTOKEN",
+            },
+        )
+        ingest_alerts(
+            conn,
+            cfg,
+            [
+                AlertInput(
+                    source=BUILTIN_SOURCE,
+                    dedup_key="rate-limit-1",
+                    rule_id="statement_stale",
+                    severity="warning",
+                    title="Rate-limited alert",
+                    body="Retry me carefully.",
+                )
+            ],
+        )
+    finally:
+        conn.close()
+
+    # Test lowercase retry-after inside range (120s), below clamp (5s -> 30s), above clamp (9999s -> 1800s),
+    # then final 4th attempt exhausting MAX_DELIVERY_ATTEMPTS -> terminal 'failed'.
+    responses = [
+        SafeHttpResponse(status_code=429, headers={"retry-after": "120"}, body=b"slow down"),
+        SafeHttpResponse(status_code=429, headers={"retry-after": "5"}, body=b"slow down"),
+        SafeHttpResponse(status_code=429, headers={"retry-after": "9999"}, body=b"slow down"),
+        SafeHttpResponse(status_code=429, headers={"retry-after": "60"}, body=b"slow down"),
+    ]
+    expected_delays = [120, 30, 1800]
+    calls = 0
+
+    def fake_send(*_a, **_kw):
+        nonlocal calls
+        calls += 1
+        return responses[calls - 1]
+
+    monkeypatch.setattr("chavanni.core.alerts.safe_request", fake_send)
+
+    for attempt_idx in range(1, MAX_DELIVERY_ATTEMPTS + 1):
+        before = datetime.now(UTC)
+        res = deliver_due_alerts(cfg)
+        after = datetime.now(UTC)
+        conn = connect_rw(cfg.db_path)
+        try:
+            row = conn.execute(
+                "SELECT status, attempt_count, http_status, next_attempt_at FROM alert_deliveries"
+            ).fetchone()
+            assert row["attempt_count"] == attempt_idx
+            assert row["http_status"] == 429
+            if attempt_idx < MAX_DELIVERY_ATTEMPTS:
+                assert res["retried"] == 1 and res["failed"] == 0
+                assert row["status"] == "pending"
+                next_at = datetime.fromisoformat(row["next_attempt_at"])
+                expected = expected_delays[attempt_idx - 1]
+                assert before + timedelta(seconds=expected - 2) <= next_at <= after + timedelta(seconds=expected + 2)
+                # Rewind next_attempt_at so the next loop iteration is due immediately.
+                with write_tx(conn):
+                    conn.execute(
+                        "UPDATE alert_deliveries SET next_attempt_at = ?",
+                        ((datetime.now(UTC) - timedelta(seconds=5)).isoformat(),),
+                    )
+            else:
+                assert res["failed"] == 1 and res["retried"] == 0
+                assert row["status"] == "failed"
+                assert row["next_attempt_at"] is None
+        finally:
+            conn.close()
+
+    # A fifth sweep must make zero further network attempts.
+    assert deliver_due_alerts(cfg)["attempted"] == 0
+    assert calls == MAX_DELIVERY_ATTEMPTS
+
+    # Also verify HTTP 429 without Retry-After uses BACKOFF_SECONDS (60, 300, 900).
+    conn = connect_rw(cfg.db_path)
+    try:
+        ingest_alerts(
+            conn,
+            cfg,
+            [
+                AlertInput(
+                    source=BUILTIN_SOURCE,
+                    dedup_key="rate-limit-2",
+                    rule_id="statement_stale",
+                    severity="warning",
+                    title="Backoff alert",
+                    body="No Retry-After header.",
+                )
+            ],
+        )
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(
+        "chavanni.core.alerts.safe_request",
+        lambda *_a, **_kw: SafeHttpResponse(status_code=429, headers={}, body=b"limit"),
+    )
+    for attempt_idx, expected_backoff in enumerate(BACKOFF_SECONDS, start=1):
+        before = datetime.now(UTC)
+        res = deliver_due_alerts(cfg)
+        after = datetime.now(UTC)
+        assert res["retried"] == 1
+        conn = connect_rw(cfg.db_path)
+        try:
+            row = conn.execute(
+                "SELECT next_attempt_at, attempt_count FROM alert_deliveries ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            assert row["attempt_count"] == attempt_idx
+            next_at = datetime.fromisoformat(row["next_attempt_at"])
+            assert before + timedelta(seconds=expected_backoff - 2) <= next_at <= after + timedelta(seconds=expected_backoff + 2)
+            with write_tx(conn):
+                conn.execute(
+                    "UPDATE alert_deliveries SET next_attempt_at = ? WHERE status = 'pending'",
+                    ((datetime.now(UTC) - timedelta(seconds=5)).isoformat(),),
+                )
+        finally:
+            conn.close()
+
+
+def test_an_unreadable_alerts_table_is_an_error_not_zero_alerts(tmp_path, caplog):
+    cfg, conn = _make_cfg(tmp_path)
+    save_webhook_config(conn, cfg, {"enabled": True, "preset": "ntfy", "server_url": "https://ntfy.example.test", "ntfy_topic": "made-up"})
+    conn.execute("DROP TABLE alert_deliveries")
+    with pytest.raises(sqlite3.OperationalError):
+        alerts_status(conn)
+    # The scheduler's quick check must not stop its other jobs, so it only says so in the log.
+    assert has_due_alert_deliveries(conn) is False
+    assert "waiting alert deliveries" in caplog.text
+    conn.close()

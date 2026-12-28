@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../../lib/api";
-import { InboxReviewTab } from "./InboxReviewTab";
+import InboxReviewTab from "./InboxReviewTab";
 
 const mockApiJson = vi.fn();
 const mockApiBlob = vi.fn();
@@ -171,6 +171,90 @@ describe("InboxReviewTab", () => {
       expect(screen.queryByText(/Preview is out of date/)).toBeNull();
     });
     expect((screen.getByLabelText(/Split 5:1/) as HTMLInputElement).checked).toBe(true);
+  });
+
+  it("masks amounts in a queued file's warnings when privacy mode is on", async () => {
+    const item = {
+      id: 7,
+      kind: "statement",
+      state: "pending",
+      producer: "mcp_token:2",
+      producer_label: "Submitter",
+      title: "Cash file",
+      summary: "1 event",
+      source_count: 1,
+      created_at: new Date(2026, 0, 10).toISOString(),
+      updated_at: new Date(2026, 0, 10).toISOString(),
+      sources: [],
+      filename: "cash.xlsx",
+    };
+    mockApiJson.mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/review-items?state=all"))
+        return { items: [item], pending_count: 1, review_queue_version: "v1" };
+      if (url === "/api/review-items/7") return item;
+      return {
+        kind: "statement",
+        statement_preview: {
+          unconfirmed_accounts: [],
+          diff_events: [],
+          warnings: ["Skipped a wire totaling $1,234.56."],
+        },
+      };
+    });
+
+    render(<InboxReviewTab pans={PANS} privacy={true} />);
+    expect(await screen.findByText("Skipped a wire totaling $••••.")).toBeTruthy();
+    expect(screen.queryByText(/1,234\.56/)).toBeNull();
+  });
+
+  it("shows no units for a queued balance row, whose quantity can be the amount", async () => {
+    const item = {
+      id: 7,
+      kind: "statement",
+      state: "pending",
+      producer: "mcp_token:2",
+      producer_label: "Submitter",
+      title: "Cash file",
+      summary: "1 event",
+      source_count: 1,
+      created_at: new Date(2026, 0, 10).toISOString(),
+      updated_at: new Date(2026, 0, 10).toISOString(),
+      sources: [],
+      filename: "cash.xlsx",
+    };
+    mockApiJson.mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/review-items?state=all"))
+        return { items: [item], pending_count: 1, review_queue_version: "v1" };
+      if (url === "/api/review-items/7") return item;
+      return {
+        kind: "statement",
+        statement_preview: {
+          unconfirmed_accounts: [],
+          diff_events: [
+            ["ppf", "Demo PPF", "CONTRIBUTION", "150000.0000"],
+            ["equity", "Demo Shares", "BUY", "12.5000"],
+          ].map(([instrument_kind, instrument_name, event_type, quantity], row_index) => ({
+            row_index,
+            status: "new",
+            account_label: "Demo",
+            instrument_kind,
+            instrument_name,
+            event_type,
+            trade_date: "2024-04-05",
+            quantity,
+            amount: "150000.00",
+            currency: "INR",
+          })),
+          warnings: [],
+        },
+      };
+    });
+
+    render(<InboxReviewTab pans={PANS} privacy={true} />);
+    const quantity = async (name: string) =>
+      (await screen.findByText(name)).closest("tr")!.cells[5].textContent;
+    expect(await quantity("Demo PPF")).toBe("—");
+    expect(await quantity("Demo Shares")).toBe("12.5");
   });
 
   it("shows Transcribed by an agent badge and out-of-scope PAN warning on statement items", async () => {
@@ -378,6 +462,8 @@ describe("InboxReviewTab", () => {
                 linked_event_ids: [],
                 current_values: null,
                 field_diffs: [
+                  { field: "salary_tax_withheld", before: "938", after: "941.13", derived: false },
+                  { field: "employer_tax_inr_per_share", before: "5621.3", after: "5732.75", derived: false },
                   { field: "fees", before: "0", after: "25", derived: false },
                   { field: "price", before: "1500", after: "1502.5", derived: true },
                 ],
@@ -439,10 +525,12 @@ describe("InboxReviewTab", () => {
     // Privacy mode hides the stored and proposed amounts of each row, but not the units.
     await screen.findByText("Proposed edits (2)");
     expect(container.textContent).toContain("Qty: 2");
-    expect(container.textContent).not.toMatch(/1500|1502|3000/);
+    expect(container.textContent).not.toMatch(/1,?50[02]|3,?000|938|941|5,?621|5,?732/);
     rerender(<InboxReviewTab pans={PANS} privacy={false} />);
-    expect(container.textContent).toContain("Amount: 3000");
-    expect(container.textContent).toContain("1502.5");
+    expect(container.textContent).toContain("Amount: 3,000");
+    expect(container.textContent).toContain("1,502.5");
+    expect(container.textContent).toContain("941.13");
+    expect(container.textContent).toContain("5,732.75");
 
     expect(screen.getByText("Proposed deletions (1)")).toBeTruthy();
     expect(screen.getByText("(derived)")).toBeTruthy();
@@ -540,5 +628,85 @@ describe("InboxReviewTab", () => {
     await act(async () => sendSecond(second));
     expect(screen.getByRole("heading", { name: "First item" })).toBeTruthy();
     expect(screen.queryByRole("heading", { name: "Second item" })).toBeNull();
+  });
+
+  it("shows only the error when the list can't be loaded, and recovers with Try again", async () => {
+    mockApiJson.mockRejectedValueOnce(new ApiError(500, "Server trouble", null, null));
+    render(<InboxReviewTab pans={PANS} privacy={false} />);
+    expect((await screen.findByRole("alert")).textContent).toContain("Server trouble");
+    expect(screen.queryByText("Nothing waiting for review")).toBeNull();
+
+    mockApiJson.mockResolvedValue({ items: [], pending_count: 0, review_queue_version: "v1" });
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await screen.findByText("Nothing waiting for review");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  describe("when the open item was approved in another tab", () => {
+    const waiting = {
+      id: 5,
+      kind: "change_set",
+      state: "pending",
+      producer: "mcp_token:1",
+      producer_label: "Demo app",
+      title: "Demo split",
+      source_count: 1,
+      option_count: 1,
+      created_at: new Date(2026, 0, 10).toISOString(),
+      updated_at: new Date(2026, 0, 10).toISOString(),
+      owner_choices: {},
+      options: [],
+    };
+    const approved = {
+      ...waiting,
+      state: "applied",
+      updated_at: new Date(2026, 0, 11).toISOString(),
+    };
+    const refusal = "Review item #5 is 'applied' and cannot be approved.";
+    let current: typeof waiting;
+
+    const openWaitingItem = async () => {
+      current = waiting;
+      mockApiJson.mockImplementation(async (url: string) => {
+        if (url.startsWith("/api/review-items?state=all")) {
+          return { items: [current], pending_count: 0, review_queue_version: "v" };
+        }
+        if (url === "/api/review-items/5") return current;
+        if (url.endsWith("/preview")) {
+          return {
+            item_id: 5,
+            kind: "change_set",
+            state: "pending",
+            preview_revision: "rev-1",
+            owner_choices: {},
+            statement_preview: null,
+            change_set_preview: { can_apply: true, blocking_errors: [], operations: [] },
+          };
+        }
+        throw new ApiError(409, refusal, refusal, { code: "invalid_state" });
+      });
+      const view = render(
+        <InboxReviewTab pans={PANS} privacy={false} reviewQueueVersion="v1" />
+      );
+      const button = await screen.findByRole("button", { name: /^Approve/ });
+      await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
+      current = approved;
+      return { ...view, button };
+    };
+
+    it("moves it out of the waiting list after a refused approval and keeps the reason", async () => {
+      const { button } = await openWaitingItem();
+      fireEvent.click(button);
+      await screen.findByText("Pending (0)");
+      await waitFor(() => expect(screen.queryByRole("button", { name: /^Approve/ })).toBeNull());
+      expect(screen.getByRole("alert").textContent).toContain(refusal);
+    });
+
+    it("stops offering Approve as soon as the list is refreshed", async () => {
+      const { rerender } = await openWaitingItem();
+      rerender(<InboxReviewTab pans={PANS} privacy={false} reviewQueueVersion="v2" />);
+      await waitFor(() => expect(screen.queryByRole("button", { name: /^Approve/ })).toBeNull());
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
   });
 });

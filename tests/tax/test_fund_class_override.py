@@ -392,7 +392,13 @@ def test_sync_corrects_the_automatic_category_of_a_cas_fund(env: Env) -> None:
 def test_debt_etf_bought_after_april_2023_is_specified_and_slab_rate_in_every_year(
     env: Env, name: str, ticker: str
 ) -> None:
-    inst = env.instrument(kind="etf", ticker=ticker, exchange="NSE", name=name)
+    inst = env.instrument(
+        kind="etf",
+        ticker=ticker,
+        exchange="NSE",
+        name=name,
+        metadata='{"indian_listed": true}',
+    )
     env.trade(PAN, inst, "BUY", "2023-04-03", "1000000", "1000")
     for sell in ("2024-06-03", "2025-03-31", "2025-04-01", "2026-06-01"):
         env.trade(PAN, inst, "SELL", sell, "300000", "100")
@@ -651,7 +657,7 @@ def test_guessed_open_lot_shows_the_same_term_a_sale_would_get(
             assert bit in x["rule_note"].lower()
     mcp = create_mcp_server(env.cfg)
     res = asyncio.run(mcp.call_tool("get_lots", {"instrument_id": guess}))
-    mcp_lot = res.structured_content["result"][0]
+    mcp_lot = res.structured_content["rows"][0]
     assert (mcp_lot["tax_term"], mcp_lot["tax_section"]) == (term, section)
     assert mcp_lot["holding_from"] == "2023-06-01"
     for bit in note_bits:
@@ -673,7 +679,7 @@ def test_guessed_open_lot_without_a_price_has_an_unknown_term(env: Env) -> None:
     assert "price" in lot["rule_note"].lower()
     mcp = create_mcp_server(env.cfg)
     res = asyncio.run(mcp.call_tool("get_lots", {"instrument_id": guess}))
-    mcp_lot = res.structured_content["result"][0]
+    mcp_lot = res.structured_content["rows"][0]
     assert mcp_lot["tax_term"] is None and mcp_lot["holding_days"] is None
     assert mcp_lot["rule_note"] and mcp_lot["rule_note"].startswith("Not verified")
 

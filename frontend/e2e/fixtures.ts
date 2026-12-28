@@ -26,8 +26,7 @@ const OWNER_MARKER = ".chavanni-e2e-owner";
 const HOOKS_MARKER = ".python-hooks-ready";
 const OFFLINE_ATTEMPTS = ".offline-attempts";
 const BUILD_INDEX = path.join(REPO_ROOT, "src/chavanni/web/static/index.html");
-const SEED_DATA_SCRIPT = path.join(E2E_DIR, "seed_data.py");
-const SEED_PRICES_SCRIPT = path.join(E2E_DIR, "seed_prices.py");
+const PREPARE_DATASET_SCRIPT = path.join(E2E_DIR, "prepare_dataset.py");
 const ENV_FOLDERS = {
   CHAVANNI_DATA_DIR: "data",
   CHAVANNI_CONFIG_DIR: "config",
@@ -102,6 +101,8 @@ export function createTempEnvironment(): TempEnvironment {
       ...folders,
       // The local test server speaks http://localhost; a Secure-only cookie is not needed for it.
       CHAVANNI_COOKIE_SECURE: "0",
+      // Browser tests make no outside requests, and Summary asks whether an update is out.
+      CHAVANNI_NO_UPDATE_CHECK: "1",
       // Test-only hooks loaded by every child Python process (see sitecustomize.py in this folder).
       PYTHONPATH: [E2E_DIR, baseEnv.PYTHONPATH].filter(Boolean).join(path.delimiter),
       CHAVANNI_TEST_HOOKS_MARKER: hooksMarker,
@@ -186,13 +187,20 @@ export class AppServer {
   readonly url: string;
   readonly temp: TempEnvironment;
   readonly watcher: OutsideWatcher;
+  readonly initialSessionId: string;
   private process: ChildProcess | null = null;
   private logs = "";
 
-  constructor(temp: TempEnvironment, watcher: OutsideWatcher, url: string) {
+  constructor(
+    temp: TempEnvironment,
+    watcher: OutsideWatcher,
+    url: string,
+    initialSessionId = ""
+  ) {
     this.temp = temp;
     this.watcher = watcher;
     this.url = url;
+    this.initialSessionId = initialSessionId;
   }
 
   attach(proc: ChildProcess): void {
@@ -260,7 +268,7 @@ export class AppServer {
   }
 
   createSession(): string {
-    const output = this.runCli(["auth", "create-session"]);
+    const output = this.runCli(["auth", "create-session", "--id"]);
     const lines = output.split(/\r?\n/).filter(Boolean);
     const sid = lines[lines.length - 1]?.trim();
     if (!sid) throw new Error(`No session id in output: ${output}`);
@@ -285,13 +293,18 @@ export class AppServer {
 
 export async function signInWithCreateSession(
   server: AppServer,
-  context: BrowserContext
+  context: BrowserContext,
+  options: { fresh?: boolean } = {}
 ): Promise<void> {
   const cookieName = "chavanni_session";
+  const sessionId =
+    options.fresh || !server.initialSessionId
+      ? server.createSession()
+      : server.initialSessionId;
   await context.addCookies([
     {
       name: cookieName,
-      value: server.createSession(),
+      value: sessionId,
       url: server.url,
       httpOnly: true,
       secure: false,
@@ -304,16 +317,25 @@ export async function signInWithCreateSession(
   }
 }
 
-export async function freePort(): Promise<number> {
+function canBind(port: number): Promise<boolean> {
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
-    srv.once("error", reject);
-    srv.listen(0, "127.0.0.1", () => {
-      const address = srv.address();
-      const port = typeof address === "object" && address ? address.port : 0;
-      srv.close(() => resolve(port));
+    srv.once("error", (err: NodeJS.ErrnoException) => {
+      if (err.code === "EADDRINUSE") resolve(false);
+      else reject(err);
     });
+    srv.listen(port, "127.0.0.1", () => srv.close(() => resolve(true)));
   });
+}
+
+export async function freePort(): Promise<number> {
+  // Below the ports the OS assigns (from 32768 on Linux, 49152 on macOS). A port it picked could be
+  // given to another worker's port-0 listener before our server binds it.
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const port = crypto.randomInt(20_000, 32_768);
+    if (await canBind(port)) return port;
+  }
+  throw new Error("Could not find a free port between 20000 and 32767.");
 }
 
 async function waitForOwnServer(
@@ -361,80 +383,123 @@ async function stopServerProcess(server: AppServer): Promise<void> {
   }
 }
 
+interface DatasetTemplate {
+  temp: TempEnvironment;
+  sessionId: string;
+}
+
+const datasetTemplateCache = new Map<DatasetKind, Promise<DatasetTemplate>>();
+let templateCleanupRegistered = false;
+
+function registerTemplateCleanup(): void {
+  if (templateCleanupRegistered) return;
+  templateCleanupRegistered = true;
+  process.on("exit", () => {
+    for (const pending of datasetTemplateCache.values()) {
+      // Only resolved entries can be cleaned synchronously on exit; store temps separately too.
+      void pending;
+    }
+    for (const temp of createdTemplates) {
+      try {
+        removeTempEnvironment(temp);
+      } catch {
+        // Best effort on worker exit.
+      }
+    }
+  });
+}
+
+const createdTemplates: TempEnvironment[] = [];
+
+async function buildDatasetTemplate(dataset: DatasetKind): Promise<DatasetTemplate> {
+  registerTemplateCleanup();
+  const temp = createTempEnvironment();
+  const watcher = await startOutsideWatcher();
+  applyProxyEnv(temp.env, watcher);
+  const probe = new AppServer(temp, watcher, "");
+  try {
+    const scriptArgs = [PREPARE_DATASET_SCRIPT];
+    const addCsv = (name: string, csv: string) => {
+      const seedPath = path.join(temp.root, name);
+      fs.writeFileSync(seedPath, csv, { mode: 0o600 });
+      scriptArgs.push("--csv", seedPath);
+    };
+    const addPrices = (pairs: string[]) => {
+      for (const pair of pairs) scriptArgs.push("--price", pair);
+    };
+
+    if (dataset === "default") {
+      scriptArgs.push("--seed-demo");
+      addCsv("seed-data.csv", SEED_CSV);
+      addPrices([
+        `${HOLDING.ticker}=${HOLDING.earlierPrice},${HOLDING.currentPrice}`,
+        ...TAX_PEOPLE.map((person) => `${person.ticker}=${person.buyPrice}`),
+        `${UNKNOWN_TAX_PERSON.ticker}=${UNKNOWN_TAX_PERSON.sellPrice}`,
+      ]);
+    } else if (dataset === "two_pan") {
+      scriptArgs.push("--seed-demo");
+    } else if (dataset === "edge") {
+      addCsv("edge-data.csv", EDGE_CSV);
+      addPrices(EDGE_HOLDINGS.map((h) => `${h.ticker}=${h.earlierPrice},${h.currentPrice}`));
+    } else if (dataset === "one_pan") {
+      addCsv("one-pan.csv", ONE_PAN_CSV);
+      addPrices([`${ONE_PAN.ticker}=100.00,${ONE_PAN.currentPrice.toFixed(2)}`]);
+    }
+
+    const output = probe.runPython(scriptArgs);
+    const lines = output.split(/\r?\n/).filter(Boolean);
+    const sessionId = lines[lines.length - 1]?.trim();
+    if (!sessionId) throw new Error(`No session id from prepare_dataset.py: ${output}`);
+    probe.assertNoOutside("during test setup");
+    await watcher.close();
+    createdTemplates.push(temp);
+    return { temp, sessionId };
+  } catch (err) {
+    await watcher.close();
+    removeTempEnvironment(temp);
+    throw err;
+  }
+}
+
+function getDatasetTemplate(dataset: DatasetKind): Promise<DatasetTemplate> {
+  let entry = datasetTemplateCache.get(dataset);
+  if (!entry) {
+    entry = buildDatasetTemplate(dataset).catch((err) => {
+      datasetTemplateCache.delete(dataset);
+      throw err;
+    });
+    datasetTemplateCache.set(dataset, entry);
+  }
+  return entry;
+}
+
 export async function startServer(options: StartServerOptions = {}): Promise<AppServer> {
   if (!fs.existsSync(BUILD_INDEX)) {
     throw new Error(
       "The frontend is not built. Run `pnpm --dir frontend build` (or `pnpm --dir frontend test:e2e`)."
     );
   }
+  const dataset = options.dataset ?? "default";
+  const template = await getDatasetTemplate(dataset);
   const temp = createTempEnvironment();
   const watcher = await startOutsideWatcher();
   applyProxyEnv(temp.env, watcher);
-  const probe = new AppServer(temp, watcher, "");
+  let candidate: AppServer | null = null;
   try {
-    probe.runCli(["migrate", "--yes"]);
-    const dataset = options.dataset ?? "default";
-    const importCsv = (name: string, csv: string) => {
-      const seedPath = path.join(temp.root, name);
-      fs.writeFileSync(seedPath, csv, { mode: 0o600 });
-      const imported = probe.runPython([SEED_DATA_SCRIPT, seedPath]);
-      if (!imported.includes("Committed import #")) {
-        throw new Error(`The browser-test seed data was not imported:\n${imported}`);
-      }
-    };
-    if (dataset === "default") {
-      probe.runCli(["seed-demo"]);
-      importCsv("seed-data.csv", SEED_CSV);
-      const pricePairs = [
-        `${HOLDING.ticker}=${HOLDING.earlierPrice},${HOLDING.currentPrice}`,
-        ...TAX_PEOPLE.map((person) => `${person.ticker}=${person.buyPrice}`),
-        `${UNKNOWN_TAX_PERSON.ticker}=${UNKNOWN_TAX_PERSON.sellPrice}`,
-      ];
-      probe.runPython([
-        SEED_PRICES_SCRIPT,
-        path.join(temp.env.CHAVANNI_DATA_DIR ?? "", "chavanni.db"),
-        ...pricePairs,
-      ]);
-    } else if (dataset === "two_pan") {
-      probe.runCli(["seed-demo"]);
-    } else if (dataset === "edge") {
-      importCsv("edge-data.csv", EDGE_CSV);
-      probe.runPython([
-        SEED_PRICES_SCRIPT,
-        path.join(temp.env.CHAVANNI_DATA_DIR ?? "", "chavanni.db"),
-        ...EDGE_HOLDINGS.map((h) => `${h.ticker}=${h.earlierPrice},${h.currentPrice}`),
-      ]);
-    } else if (dataset === "one_pan") {
-      importCsv("one-pan.csv", ONE_PAN_CSV);
-      probe.runPython([
-        SEED_PRICES_SCRIPT,
-        path.join(temp.env.CHAVANNI_DATA_DIR ?? "", "chavanni.db"),
-        `${ONE_PAN.ticker}=100.00,${ONE_PAN.currentPrice.toFixed(2)}`,
-      ]);
-    }
-    // Browser tests must make no outside requests. Disable scheduled jobs so the web app's
-    // startup catch-up stays idle in the temporary test database.
-    probe.runPython([
-      "-c",
-      [
-        "from chavanni.core.config import Config",
-        "from chavanni.core.db.connect import connect_rw",
-        "from chavanni.core.scheduler import SCHEDULED_JOBS, scheduler_setting_keys",
-        "from chavanni.core.settings import set_app_settings",
-        "conn = connect_rw(Config.load().db_path)",
-        "try:",
-        "    set_app_settings(conn, {scheduler_setting_keys(spec)[0]: 'false' for spec in SCHEDULED_JOBS})",
-        "finally:",
-        "    conn.close()",
-      ].join("\n"),
-    ]);
-    const probeSession = probe.createSession();
-    probe.assertNoOutside("during test setup");
+    fs.cpSync(path.join(template.temp.root, "data"), path.join(temp.root, "data"), {
+      recursive: true,
+      force: true,
+    });
+    fs.cpSync(path.join(template.temp.root, "config"), path.join(temp.root, "config"), {
+      recursive: true,
+      force: true,
+    });
+    const probeSession = template.sessionId;
 
     let lastLogs = "";
     for (let attempt = 1; attempt <= 5; attempt += 1) {
       // Choose the port immediately before spawning the server, and retry if another process
-      // takes it in the gap. A CLI-created session proves the auth status answer is our server.
+      // takes it in the gap. A pre-created session proves the auth status answer is our server.
       const port = await freePort();
       const url = `http://localhost:${port}`;
       assertOwnedTempEnvironment(temp);
@@ -450,11 +515,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<App
         env: temp.env,
         stdio: ["ignore", "pipe", "pipe"],
       });
-      const candidate = new AppServer(temp, watcher, url);
+      candidate = new AppServer(temp, watcher, url, probeSession);
       candidate.attach(proc);
       if (await waitForOwnServer(candidate, proc, probeSession)) {
         if (!fs.existsSync(temp.hooksMarker)) {
-          await stopServerProcess(candidate);
           throw new Error("The Python test hooks did not load in the web server process.");
         }
         candidate.assertNoOutside("while starting the web server");
@@ -462,7 +526,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<App
       }
       lastLogs = candidate.logText;
       await stopServerProcess(candidate);
-      if (/address already in use|Errno 98|EADDRINUSE/i.test(lastLogs)) {
+      if (/already in use|Errno 98|EADDRINUSE/i.test(lastLogs)) {
         continue;
       }
       throw new Error(`Chavanni web failed to start:\n${lastLogs}`);
@@ -471,14 +535,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<App
       `Chavanni web could not bind a free port after 5 attempts:\n${lastLogs}`
     );
   } catch (err) {
-    await stopServerProcess(probe);
+    if (candidate) await stopServerProcess(candidate);
     await watcher.close();
     removeTempEnvironment(temp);
     throw err;
   }
 }
 
-export type DatasetKind = "default" | "empty" | "one_pan" | "two_pan" | "edge";
+type DatasetKind = "default" | "empty" | "one_pan" | "two_pan" | "edge";
 
 export interface StartServerOptions {
   dataset?: DatasetKind;

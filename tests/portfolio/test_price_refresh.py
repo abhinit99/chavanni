@@ -16,7 +16,6 @@ from chavanni.core import clock
 from chavanni.core.clock import today_ist
 from chavanni.core.config import Config
 from chavanni.core.db.connect import connect_rw, write_tx
-from chavanni.core.db.migrate import migrate
 from chavanni.core.feeds import immediate
 from chavanni.core.ingest.pipeline import commit_import, preview_import
 from chavanni.core.seed_demo import seed_demo_data
@@ -24,13 +23,7 @@ from chavanni.core.settings import create_mcp_token
 from chavanni.mcp.server import restrict_ledger
 from chavanni.web.app import create_app
 from chavanni.web.auth import create_session, session_cookie_name
-
-
-def _cfg(tmp_path: Path) -> Config:
-    cfg = Config.load(data_dir=tmp_path / "data", config_dir=tmp_path / "cfg")
-    cfg.ensure_dirs()
-    migrate(cfg.db_path)
-    return cfg
+from tests.support.app import fresh_config as _cfg
 
 
 def _seed_base(conn) -> None:
@@ -218,7 +211,7 @@ TCS,INE467B01029,2026-10-05,NSE,buy,5,4100.00,Z29A
         assert calls == []
         commit_csv(
             b"""symbol,isin,trade_date,exchange,trade_type,quantity,price,trade_id
-NEWCO,INENEW00029,2026-10-05,NSE,buy,5,100.00,Z29B
+NEWCO,INE860A01027,2026-10-05,NSE,buy,5,100.00,Z29B
 """,
             "new.csv",
         )
@@ -410,12 +403,11 @@ def test_mcp_restricted_memo_is_fresh_and_mcp_does_not_mutate_shared_cached_ledg
         assert client.get("/api/overview").status_code == 200
         assert client.get("/api/holdings").status_code == 200
         cached = app.state.ledger_cache.get()
-        cached.memo["events_by_inst"] = {}
+        assert "events_by_instrument" in cached.memo
         cached.memo.pop("statement_values", None)
         before_keys = set(cached.memo)
         restricted = restrict_ledger(cached, {"ABCDE1234F"})
         assert set(restricted.memo) == {"mcp_restricted"}
-        assert "events_by_inst" not in restricted.memo
 
         def call(tok: str, tool: str, args: dict) -> object:
             r = client.post(
@@ -434,15 +426,13 @@ def test_mcp_restricted_memo_is_fresh_and_mcp_does_not_mutate_shared_cached_ledg
             payload = body.get("structuredContent") or json.loads(body["content"][0]["text"])
             return payload.get("result", payload) if isinstance(payload, dict) else payload
 
-        events = call(only_a, "list_events", {"limit": 500})
+        events = call(only_a, "list_events", {"limit": 500})["rows"]
         assert events and all(e["owner_pan"] == "******234F" for e in events)
         assert set(cached.memo) == before_keys
-        assert cached.memo["events_by_inst"] == {}
-        # Drop the sentinel so a full MCP read that memoised on the shared ledger would add it back.
-        cached.memo.pop("events_by_inst", None)
+        # Drop one entry so that a full MCP read that used the shared ledger would add it back.
+        cached.memo.pop("events_by_instrument")
         full_before = set(cached.memo)
         call(full, "list_events", {"limit": 500})
         call(full, "get_holdings", {})
         call(full, "get_overview", {})
         assert set(cached.memo) == full_before
-        assert "events_by_inst" not in cached.memo

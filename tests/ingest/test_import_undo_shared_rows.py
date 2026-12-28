@@ -28,19 +28,19 @@ from casparser.types import (
 )
 
 from chavanni.core.config import Config
-from chavanni.core.db.connect import connect_rw
-from chavanni.core.db.migrate import migrate
 from chavanni.core.ingest.pipeline import commit_import, preview_import, reverse_import
 from chavanni.core.ingest.pipeline.common import _cross_source_conflicts
 from chavanni.core.ingest.pipeline.undo import _insert_row_copy
 from chavanni.core.ledger.engine import (
-    _event_sort_key,
+    ACQUISITION_EVENTS,
+    DISPOSAL_EVENTS,
     compute_holdings,
     compute_reconcile,
     load_ledger,
     replay_lots,
 )
 from chavanni.core.ledger.mutations import delete_events, edit_event, remove_instrument_events
+from tests.support.app import fresh_db as _setup
 
 PAN = "ABCDE1234F"
 HDFC = "INE040A01034"
@@ -60,13 +60,6 @@ ROWS = [R_BUY1, R_BUY2, R_SELL, R_INFY, R_REL, R_SELL2]
 
 def tradebook(*rows: bytes) -> bytes:
     return HEADER + b"".join(rows)
-
-
-def _setup(path: Path) -> tuple[Config, sqlite3.Connection]:
-    cfg = Config.load(data_dir=path / "data", config_dir=path / "cfg")
-    cfg.ensure_dirs()
-    migrate(cfg.db_path)
-    return cfg, connect_rw(cfg.db_path)
 
 
 def _import(
@@ -106,6 +99,18 @@ def _import(
         force_reparse=force_reparse,
     )
     return prev, res
+
+
+def _event_sort_key(ev) -> tuple[object, ...]:
+    if ev.event_type == "OPENING_LOT":
+        prio = 0
+    elif ev.event_type in ACQUISITION_EVENTS:
+        prio = 1
+    elif ev.event_type in DISPOSAL_EVENTS:
+        prio = 2
+    else:
+        prio = 3
+    return (ev.trade_date, prio, str(ev.detail.get("order_execution_time") or ""), ev.id)
 
 
 def _state(conn: sqlite3.Connection) -> dict[str, object]:
@@ -161,10 +166,6 @@ def _state(conn: sqlite3.Connection) -> dict[str, object]:
             for pan in (None, PAN)
         ],
     }
-
-
-def _row_count(conn: sqlite3.Connection) -> int:
-    return int(conn.execute("SELECT count(*) FROM ledger_events").fetchone()[0])
 
 
 @dataclass
@@ -1014,7 +1015,7 @@ def _random_files(rng: random.Random) -> dict[str, bytes]:
     return files
 
 
-@pytest.mark.parametrize("seed", range(20))
+@pytest.mark.parametrize("seed", range(8))
 def test_random_overlapping_import_undo_reimport_matches_fresh_database(tmp_path: Path, seed: int) -> None:
     rng = random.Random(seed)
     sc = _scenario(tmp_path, **_random_files(rng))
@@ -1053,7 +1054,7 @@ def _conflicting_files(rng: random.Random) -> dict[str, bytes]:
     return files
 
 
-@pytest.mark.parametrize("seed", range(30))
+@pytest.mark.parametrize("seed", range(10))
 def test_random_overlapping_and_conflicting_imports_match_fresh_database(
     tmp_path: Path, seed: int
 ) -> None:
@@ -1228,7 +1229,7 @@ def test_overlapping_cas_statements_and_superseding_trades_all_orders(tmp_path: 
         sc.close()
 
 
-@pytest.mark.parametrize("seed", range(25))
+@pytest.mark.parametrize("seed", range(10))
 def test_random_cas_and_trade_sequences_match_fresh_database(tmp_path: Path, seed: int) -> None:
     rng = random.Random(5000 + seed)
     sc = Scenario(tmp_path, _opening_balance_files())

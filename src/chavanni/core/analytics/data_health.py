@@ -11,6 +11,7 @@ All PANs, accounts, names and statements in tests are made up.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -40,6 +41,7 @@ from chavanni.core.backup_folders import (
     ENCRYPTED_COPY_EXTENSION,
     copy_meta_path,
     marker_problem,
+    read_marker,
     read_second_copy_metadata,
 )
 from chavanni.core.clock import to_ist_date, today_ist
@@ -64,11 +66,16 @@ from chavanni.core.ledger.quality import (
     DISCLOSURE_INVALID,
     DISCLOSURE_STALE,
     DISPOSAL_VALUE_UNKNOWN,
+    EARLIER_SALES_MISSING,
     FD_SNAPSHOT_ONLY,
+    FOREIGN_KIND_NOT_KNOWN,
+    LISTING_NOT_KNOWN,
     NO_DISCLOSURE,
     PARTIAL_DISCLOSURE,
     PURCHASE_DATE_UNKNOWN,
     REASON_ORDER,
+    RESIDENCY_NOT_KNOWN,
+    SALE_NOT_RECORDED,
     SALE_PRICE_UNKNOWN,
     UNKNOWN_CLASS,
     UNMATCHED_DISPOSAL,
@@ -82,8 +89,11 @@ from chavanni.core.ledger.quality import (
     realized_row_quality,
     reason_spec,
 )
+from chavanni.core.ledger.reported_sales import missing_reported_sales, vest_requests
 from chavanni.core.ledger.settlement import find_possible_double_counts
 from chavanni.core.log_redaction import redact_text
+from chavanni.core.pans import pan_id_for as _pan_id_for
+from chavanni.core.rsu import WHERE_SCHWAB_VESTS_ARE
 from chavanni.core.secrets import mask_pan, master_key_path
 from chavanni.core.settings import (
     effective_staleness_days,
@@ -97,7 +107,6 @@ __all__ = [
     "FEED_LABELS",
     "backup_state_stamp",
     "build_data_health",
-    "latest_good_backup",
     "second_backup_status",
     "statement_source_limit_days",
 ]
@@ -111,6 +120,11 @@ SOURCE_LABELS: dict[str, str] = {
     "zerodha_tradebook": "Zerodha tradebook",
     "cdsl_dpc9": "CDSL Easi transaction file",
     "chavanni_csv": "Chavanni CSV",
+    "schwab_awards_transactions": "Schwab Equity Awards transactions",
+    "schwab_brokerage": "Schwab brokerage history",
+    "etrade_benefit_history": "E*TRADE Benefit History",
+    "etrade_gl": "E*TRADE Gains & Losses",
+    "etrade_cash_transactions": "E*TRADE Cash Transactions",
 }
 
 FEED_LABELS: dict[str, str] = {
@@ -118,7 +132,13 @@ FEED_LABELS: dict[str, str] = {
     "sync-bhavcopy": "NSE Bhavcopy",
     "sync-corporate-actions": "Corporate actions (NSE & BSE)",
     "sync-benchmark": "Nifty 50",
+    "sync-fx-rates": "SBI Exchange Rates",
+    "sync-us-prices": "US Share Prices",
+    "sync-fund-costs": "Fund expense ratios",
 }
+
+# Downloaded weekly; its age is counted from the last good download.
+_FUND_COSTS_STALE_DAYS = 10
 
 # Look-through coverage reasons shown on Data Health. `not_equity` is deliberately omitted: a
 # gold/debt fund or REIT not being a company share is normal, not a problem to fix.
@@ -148,6 +168,8 @@ _ITEM_RANK.update(
         "isin_link_suggestion": len(REASON_ORDER) + 10,
         "folio_link_unverified": len(REASON_ORDER) + 11,
         "token_expiring_soon": len(REASON_ORDER) + 12,
+        "etrade_missing_gl": len(REASON_ORDER) + 13,
+        "etrade_missing_benefit_history": len(REASON_ORDER) + 14,
     }
 )
 
@@ -157,6 +179,9 @@ BACKUP_MAX_AGE_DAYS = 7
 _DISPOSAL_REASONS = frozenset(
     {UNMATCHED_DISPOSAL, SALE_PRICE_UNKNOWN, DISPOSAL_VALUE_UNKNOWN}
 )
+_VEST_REQUESTS_SHOWN = 5
+# No instruction: each item's requests say what to do.
+_VESTS_TO_FIX = "Schwab stock-award sales or dividends don't match the vests recorded."
 _BACKUP_CACHE_LOCK = threading.Lock()
 _BACKUP_CHECK_CACHE: dict[tuple[str, int, int], bool] = {}
 
@@ -179,13 +204,6 @@ def _source_label(source_kind: str) -> str:
     if label:
         return label
     return source_kind.replace("_", " ").strip().title() or source_kind
-
-
-def _pan_id_for(ledger: Ledger, pan: str | None) -> str | None:
-    if not pan:
-        return None
-    info = ledger.pans.get(pan)
-    return info.pan_id if info and info.pan_id else None
 
 
 def _people_key(ledger: Ledger, pans: Iterable[str | None]) -> str:
@@ -223,10 +241,6 @@ def statement_source_limit_days(
     if source_kind.startswith("cas_") or source_kind in ("zerodha_tradebook", "cdsl_dpc9"):
         return source_staleness_limit(source_kind, limits)
     return None
-
-
-def _limits_from_settings(conn: sqlite3.Connection, cfg: Config) -> dict[str, int]:
-    return effective_staleness_days(conn, cfg)
 
 
 def _link(
@@ -412,7 +426,7 @@ def _statement_sources(
                     account_label=account_label,
                     explanation=(
                         "A newer statement is due under the staleness limit in Settings. "
-                        "Import it in Inbox & Sync so recent activity is not missing."
+                        "Import it in Inbox → Import so recent activity is not missing."
                     ),
                     detail=detail,
                     link_path=_link("/inbox", pan_id=pan_id, tab="upload"),
@@ -450,10 +464,16 @@ def _statement_sources(
 def _feed_stale_limit(job_name: str, limits: Mapping[str, int]) -> int:
     if job_name in ("sync-nav", "sync-nps-nav"):
         return int(limits["amfi_nav"])
-    if job_name == "sync-bhavcopy":
+    if job_name in ("sync-bhavcopy", "sync-us-prices"):
         return int(limits["nse_bhavcopy"])
     if job_name == "sync-corporate-actions":
         return int(limits.get("corporate_actions", limits.get("nse_bhavcopy", 4)))
+    if job_name == "sync-fx-rates":
+        from chavanni.core.fx import MAX_FX_LOOKBACK_DAYS
+
+        return MAX_FX_LOOKBACK_DAYS
+    if job_name == "sync-fund-costs":
+        return _FUND_COSTS_STALE_DAYS
     return max(int(limits["amfi_nav"]), 5)
 
 
@@ -464,18 +484,37 @@ def _feed_facts(
     today: date,
     pan_id: str | None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    from chavanni.core.feeds.historical_equity import (
+        has_us_equity_holdings,
+        us_price_feed_enabled,
+    )
+    from chavanni.core.fx import has_foreign_trades
     from chavanni.core.settings import get_app_settings
 
-    ca_sync_enabled = (
-        get_app_settings(conn).get("sched_sync_corporate_actions_enabled", "true") == "true"
-    )
+    settings = get_app_settings(conn)
+    ca_sync_enabled = settings.get("sched_sync_corporate_actions_enabled", "true") == "true"
+    fx_needed = has_foreign_trades(conn)
+    fx_sync_enabled = settings.get("sched_sync_fx_rates_enabled", "true") == "true"
+    us_prices_needed = has_us_equity_holdings(conn, open_only=True, as_of=today)
+    us_prices_enabled = us_price_feed_enabled(conn)
+    fund_costs_enabled = settings.get("sched_sync_fund_costs_enabled", "true") == "true"
     feeds: list[dict[str, Any]] = []
     items: list[dict[str, Any]] = []
     for job_name, label in FEED_LABELS.items():
+        if job_name == "sync-fx-rates" and not fx_needed:
+            continue
+        if job_name == "sync-us-prices" and not us_prices_needed:
+            continue
         data_date = latest_feed_data_date(conn, job_name)
         age = (today - data_date).days if data_date else None
         limit = _feed_stale_limit(job_name, limits)
         if job_name == "sync-corporate-actions" and not ca_sync_enabled and data_date is None:
+            stale = False
+        elif job_name == "sync-fx-rates" and not fx_sync_enabled:
+            stale = False
+        elif job_name == "sync-us-prices" and not us_prices_enabled:
+            stale = False
+        elif job_name == "sync-fund-costs" and not fund_costs_enabled:
             stale = False
         else:
             stale = age is None or age > limit
@@ -507,12 +546,12 @@ def _feed_facts(
                     subject=label,
                     subject_kind="feed",
                     explanation=(
-                        "The latest sync run for this feed failed. Open Inbox & Sync to read the "
-                        "error and run it again."
+                        "The latest sync run for this feed failed. Open Settings → Sync & Backups "
+                        "to read the error and run it again."
                     ),
                     detail=run_error,
                     link_path=_link("/inbox", pan_id=pan_id, tab="jobs", job=job_name),
-                    link_label="Open sync jobs",
+                    link_label="Open Sync & Backups",
                 )
             )
         if stale:
@@ -521,22 +560,49 @@ def _feed_facts(
                 if data_date and age is not None
                 else f"No data date is recorded; the limit is {limit} days."
             )
+            if job_name == "sync-fx-rates":
+                stale_label = (
+                    "No exchange-rate data yet"
+                    if data_date is None
+                    else "Exchange-rate data is old"
+                )
+                stale_explanation = (
+                    "Exchange rates are missing or older than the 7-day carry-back window. "
+                    "Run the SBI exchange-rate sync in Settings → Sync & Backups."
+                )
+            elif job_name == "sync-fund-costs":
+                stale_label = (
+                    "No expense ratios yet" if data_date is None else "Expense ratios not refreshed"
+                )
+                stale_explanation = (
+                    "The plan audit needs a recent download of published expense ratios. Run the "
+                    "sync in Settings → Sync & Backups."
+                )
+                detail = (
+                    f"Last good download was {data_date.isoformat()} ({age} days ago); "
+                    f"the limit is {limit} days."
+                    if data_date and age is not None
+                    else f"No good download is recorded; the limit is {limit} days."
+                )
+            else:
+                stale_label = "No price data yet" if data_date is None else "Price data is old"
+                stale_explanation = (
+                    "The data is missing or older than the limit for this feed. Run the feed "
+                    "sync in Settings → Sync & Backups so prices and returns use current data."
+                )
             items.append(
                 _item(
                     key=f"feed_stale:{job_name}",
                     category="feed",
                     code="feed_stale",
-                    label="No price data yet" if data_date is None else "Price data is old",
+                    label=stale_label,
                     state="unknown",
                     subject=label,
                     subject_kind="feed",
-                    explanation=(
-                        "The data is missing or older than the limit for this feed. Run the feed "
-                        "sync in Inbox & Sync so prices and returns use current data."
-                    ),
+                    explanation=stale_explanation,
                     detail=detail,
                     link_path=_link("/inbox", pan_id=pan_id, tab="jobs", job=job_name),
-                    link_label="Run sync job",
+                    link_label="Run the sync",
                 )
             )
     return feeds, items
@@ -755,6 +821,7 @@ def second_backup_status(
         "last_attempt_at": None,
         "last_attempt_status": None,
         "same_device": None,
+        "other_installation": False,
         "encrypted": False,
         "encryption_error": None,
         "latest_encrypted": False,
@@ -776,6 +843,7 @@ def second_backup_status(
         """
     ).fetchall()
     last_run_failed = False
+    problem = marker_problem(folder, cfg)
     for run_row in run_rows:
         try:
             summary = json.loads(run_row["summary"] or "{}")
@@ -791,8 +859,11 @@ def second_backup_status(
                 else None
             )
             out["last_attempt_status"] = second.get("status")
-            # A passphrase entered since then, or encryption turned off, has settled that failure.
-            settled = bool(second.get("passphrase_needed")) and encryption.problem is None
+            # A passphrase entered since then, encryption turned off, or the folder marked for this
+            # installation has settled that failure.
+            settled = (bool(second.get("passphrase_needed")) and encryption.problem is None) or (
+                bool(second.get("folder_not_ready")) and problem is None
+            )
             last_run_failed = second.get("status") == "failed" and not settled
             if last_run_failed:
                 out["error"] = redact_text(
@@ -805,8 +876,11 @@ def second_backup_status(
             out["size_bytes"] = second.get("size_bytes")
             out["modified_at"] = second.get("modified_at")
 
-    problem = marker_problem(folder, cfg)
     if problem is not None:
+        marker = read_marker(folder)
+        out["other_installation"] = (
+            marker is not None and marker["installation_id"] != installation_id(cfg)
+        )
         out["status"] = "unavailable"
         out["error"] = problem
         return out
@@ -862,12 +936,6 @@ def _scan_backups(backups_dir: Path) -> tuple[dict[str, Any] | None, list[dict[s
             break
         damaged.append(_public_backup(candidate))
     return latest, damaged
-
-
-def latest_good_backup(backups_dir: Path) -> dict[str, Any] | None:
-    """The newest backup file that restore would accept (opens and passes its check)."""
-    latest, _damaged = _scan_backups(backups_dir)
-    return _public_backup(latest) if latest is not None else None
 
 
 def _backup_facts(
@@ -1063,19 +1131,6 @@ def _sort_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(items, key=key)
 
 
-_NAME_STOPWORDS = frozenset(
-    {"ltd", "limited", "the", "co", "company", "india", "inc", "plc", "corp", "corporation"}
-)
-
-
-def _name_tokens(value: str | None) -> set[str]:
-    return {
-        token
-        for token in re.findall(r"[a-z0-9]+", (value or "").lower())
-        if token not in _NAME_STOPWORDS
-    }
-
-
 def _similar_names(old_name: str | None, old_ticker: str | None, new_name: str | None, new_ticker: str | None) -> bool:
     """Whole-name or exact-ticker match only (never a shared word such as STEEL)."""
     def norm_ticker(value: str | None) -> str:
@@ -1104,7 +1159,6 @@ def _isin_link_suggestion_items(
     holdings,
     *,
     pan: str | None,
-    bucket: str | None,
     pan_id: str | None,
     limits: Mapping[str, int],
     today: date,
@@ -1523,6 +1577,113 @@ def _plugin_paused_items(
     return out
 
 
+def _etrade_companion_file_items(
+    ledger: Ledger,
+    *,
+    pan: str | None,
+    pan_id: str | None,
+    bucket: str,
+    unmatched_disposals: Iterable[Any],
+) -> list[dict[str, Any]]:
+    """Companion-file reminders derived from committed E*TRADE BenefitHistory & G&L files."""
+    if bucket not in ("all", "equity", "stocks"):
+        return []
+    items: list[dict[str, Any]] = []
+
+    # 1. Sales that BenefitHistory reports and the ledger doesn't have.
+    for missing in missing_reported_sales(ledger):
+        if pan and missing.owner_pan != pan:
+            continue
+        sym = missing.symbol
+        year_list = ", ".join(str(y) for y in missing.years)
+        explanation = " ".join(missing.requests())
+        if missing.listed:
+            explanation = (
+                f"BenefitHistory mentions {sym} share sales without sale proceeds, so capital gains "
+                f"and remaining shares aren't accurate until they are recorded. {explanation}"
+            )
+        person_key = _pan_id_for(ledger, missing.owner_pan) or _people_key(
+            ledger, [missing.owner_pan]
+        )
+        inst_id = next(iter(missing.instrument_ids), None)
+        items.append(
+            _item(
+                key=f"etrade_missing_gl:{person_key}:{sym}",
+                category="holding",
+                code="etrade_missing_gl",
+                label="E*TRADE sales report missing",
+                state="incomplete",
+                subject=sym,
+                subject_kind="instrument" if inst_id is not None else "source",
+                instrument_id=inst_id,
+                count=max(1, len(missing.years)),
+                explanation=explanation,
+                detail=(
+                    f"Missing G&L_Expanded.xlsx for {year_list}"
+                    if year_list and not missing.unread
+                    else "Read BenefitHistory.xlsx again"
+                    if missing.unread
+                    else "Check the ESPP shares that left the plan"
+                    if missing.unlisted
+                    else "Download BenefitHistory.xlsx again"
+                ),
+                link_path=_link(
+                    "/inbox", pan_id=pan_id, tab="history" if missing.unread else "upload"
+                ),
+                link_label=(
+                    "Open import history"
+                    if missing.unread
+                    else "Import G&L_Expanded.xlsx"
+                    if missing.years
+                    else "Open Inbox"
+                ),
+            )
+        )
+
+    # 2. E*TRADE G&L sales that have unmatched disposals -> remind to import BenefitHistory.xlsx.
+    events_by_id = {ev.id: ev for ev in ledger.events}
+    gl_unmatched: dict[tuple[str | None, int], int] = defaultdict(int)
+    for ud in unmatched_disposals:
+        ev = events_by_id.get(ud.event_id)
+        if ev is None or ev.source_kind != "etrade_gl":
+            continue
+        acc = ledger.accounts.get(ev.account_id)
+        if acc is None or not _live_account(acc):
+            continue
+        if pan and acc.owner_pan != pan:
+            continue
+        gl_unmatched[(acc.owner_pan, ud.instrument_id)] += 1
+
+    for (owner_pan, inst_id), count in sorted(gl_unmatched.items()):
+        inst = ledger.instruments.get(inst_id)
+        if inst is None:
+            continue
+        person_key = _pan_id_for(ledger, owner_pan) or _people_key(ledger, [owner_pan])
+        items.append(
+            _item(
+                key=f"etrade_missing_benefit_history:{person_key}:{inst_id}",
+                category="holding",
+                code="etrade_missing_benefit_history",
+                label="E*TRADE Benefit History missing",
+                state="incomplete",
+                subject=inst.name,
+                subject_kind="instrument",
+                instrument_id=inst_id,
+                count=count,
+                explanation=(
+                    f"{count} sale(s) from E*TRADE G&L_Expanded.xlsx have no matching RSU vest "
+                    "or ESPP purchase yet. Import BenefitHistory.xlsx so cost basis and holding "
+                    "periods can be calculated."
+                ),
+                detail="Import BenefitHistory.xlsx from E*TRADE At Work",
+                link_path=_link("/inbox", pan_id=pan_id, tab="upload"),
+                link_label="Import BenefitHistory.xlsx",
+            )
+        )
+
+    return items
+
+
 def build_data_health(
     ledger: Ledger,
     conn: sqlite3.Connection,
@@ -1538,8 +1699,11 @@ def build_data_health(
     include_token_warnings: bool = False,
 ) -> dict[str, Any]:
     """Build the complete Data Health payload shared by the Web API and MCP."""
+    from chavanni.core.ledger.models import require_rupee_ledger
+
+    require_rupee_ledger(ledger, "build_data_health")
     today = today or today_ist()
-    limits = dict(limits) if limits is not None else _limits_from_settings(conn, cfg)
+    limits = dict(limits) if limits is not None else effective_staleness_days(conn, cfg)
     if pan_id is None and pan:
         info = ledger.pans.get(pan)
         pan_id = info.pan_id if info and info.pan_id else None
@@ -1609,6 +1773,7 @@ def build_data_health(
             {
                 "code": reason.code,
                 "detail": None,
+                "complete_detail": False,
                 "link_path": None,
                 "link_label": None,
                 "subject": subject,
@@ -1628,6 +1793,14 @@ def build_data_health(
             data["link_label"] = reason.link_label
         if not data["detail"] and reason.detail:
             data["detail"] = reason.detail
+            data["complete_detail"] = reason.complete
+        elif (
+            reason.code == RESIDENCY_NOT_KNOWN
+            and reason.detail
+            and reason.detail not in data["detail"]
+        ):
+            # Each person and year has its own answer.
+            data["detail"] = f"{data['detail']} {reason.detail}"
         if source == "sale":
             data["sales"].setdefault(ref, []).append(reason.value)
         elif source == "event":
@@ -1679,7 +1852,6 @@ def build_data_health(
             reconcile_rows=reconcile_rows,
             pan=pan,
             bucket=bucket,
-            pan_id=pan_id,
             staleness_days=limits,
             left_out=left,
             event_breakdown_map=breakdowns,
@@ -1741,33 +1913,26 @@ def build_data_health(
             tax_person = _pan_id_for(ledger, target_pan) or _people_key(ledger, [target_pan])
             for fy in (current_fy, previous_fy):
                 report = realized_gains(ledger, fy, target_pan, replay=rep)
-                for row in report.rows:
+                sale_rows = itertools.chain(
+                    ((row, True) for row in report.rows),
+                    ((row, False) for row in report.incomplete_rows),
+                )
+                for row, is_realized in sale_rows:
                     inst = ledger.instruments.get(row.instrument_id)
                     if inst is None or not inst.matches_bucket(bucket):
                         continue
-                    qrow = realized_row_quality(ledger, row, pan_id=tax_person)
-                    person_key = holding_person_by_inst.get(row.instrument_id, tax_person)
-                    for reason in qrow.reasons:
-                        add_reason(
-                            reason,
-                            subject=inst.name,
-                            instrument_id=row.instrument_id,
-                            person_key=person_key,
-                            category=(
-                                "holding"
-                                if row.instrument_id in holding_ids
-                                else "tax"
-                            ),
-                            source="sale",
-                            ref=row.sell_event_id,
+                    qrow = (
+                        realized_row_quality(ledger, row)
+                        if is_realized
+                        else incomplete_row_quality(
+                            row, pan_id=_pan_id_for(ledger, target_pan), pan=target_pan
                         )
-                for row in report.incomplete_rows:
-                    inst = ledger.instruments.get(row.instrument_id)
-                    if inst is None or not inst.matches_bucket(bucket):
-                        continue
-                    qrow = incomplete_row_quality(row, pan_id=tax_person)
+                    )
                     person_key = holding_person_by_inst.get(row.instrument_id, tax_person)
                     for reason in qrow.reasons:
+                        if reason.code in (EARLIER_SALES_MISSING, SALE_NOT_RECORDED):
+                            # `etrade_missing_gl` already asks for these sales.
+                            continue
                         add_reason(
                             reason,
                             subject=inst.name,
@@ -1836,7 +2001,7 @@ def build_data_health(
             if inst is None or not inst.matches_bucket(bucket):
                 continue
             qev = event_quality(
-                ledger, ev, pan_id=_pan_id_for(ledger, acc.owner_pan), replay=rep
+                ledger, ev, replay=rep
             )
             if not qev.reasons:
                 continue
@@ -1934,6 +2099,15 @@ def build_data_health(
                     category="reconcile",
                 )
 
+        asked_vests = vest_requests(ledger, rep, pan)
+        # Codes where some item has its own whole message, so their shared heading gives none.
+        own_messages = {
+            str(b["code"])
+            for b in reason_buckets.values()
+            if b["detail"]
+            and (b["complete_detail"] or reason_spec(str(b["code"])).detail_complete)
+        }
+
         for bucket_data in reason_buckets.values():
             code = str(bucket_data["code"])
             count, value = _count_and_value(code, bucket_data)
@@ -1945,12 +2119,20 @@ def build_data_health(
             link_path = _link(
                 override_path or spec.link_path,
                 pan_id=pan_id,
-                instrument_id=inst_id,
+                # The residency question is about a person, so its link opens no holding.
+                instrument_id=None if code == RESIDENCY_NOT_KNOWN else inst_id,
             )
             link_label = (override_label or spec.link_label) if link_path else None
             category = str(bucket_data["category"])
             explanation = spec.explanation
             bucket_detail = bucket_data["detail"]
+            if spec.statement and code in own_messages:
+                # The page groups by explanation, so the heading only states the problem and each
+                # item's detail carries its instruction: its own, or the general one.
+                explanation = spec.statement
+                whole = bucket_detail and (spec.detail_complete or bucket_data["complete_detail"])
+                if not whole:
+                    bucket_detail = f"{spec.explanation} {bucket_detail or ''}".rstrip()
             if code == DEMAT_LINK_UNVERIFIED and bucket_data["sales"]:
                 sale_events = {ev.id: ev for ev in ledger.events}
                 dates = sorted(
@@ -1982,12 +2164,20 @@ def build_data_health(
                         prefix = prefix[:-1] + " may have used shares from another demat."
                         clean = clean[len(sentence) :].strip()
                     bucket_detail = f"{prefix} {clean}".strip() if clean else prefix
-            if (
-                code == SALE_PRICE_UNKNOWN
-                and bucket_detail
-                and "fraction" in str(bucket_detail).lower()
-            ):
-                explanation = str(bucket_detail)
+            if code == UNMATCHED_DISPOSAL and (requests := asked_vests.get(inst_id)):
+                explanation = _VESTS_TO_FIX
+                more = len(requests) - _VEST_REQUESTS_SHOWN
+                bucket_detail = " ".join(requests[:_VEST_REQUESTS_SHOWN]) + (
+                    f" {more} more sale{'s' if more > 1 else ''} of this share also "
+                    f"need{'' if more > 1 else 's'} vests; see its transactions."
+                    if more > 0
+                    else ""
+                )
+                if bucket_detail.count(WHERE_SCHWAB_VESTS_ARE) > 1:
+                    bucket_detail = (
+                        f"{bucket_detail.replace(f' {WHERE_SCHWAB_VESTS_ARE}', '')} "
+                        f"{WHERE_SCHWAB_VESTS_ARE}"
+                    )
             items.append(
                 _item(
                     key=f"{category}:{code}:{person_part}:{inst_id}",
@@ -2209,13 +2399,82 @@ def build_data_health(
                 )
             )
 
+        # Shares/ETFs with no Indian ISIN and no user answer to "Is this listed in India?" (#327).
+        from chavanni.core.ledger.listing import indian_ticker_matches
+        from chavanni.core.tax.foreign import foreign_company_share_status
+        from chavanni.core.tax.fund_class import (
+            LISTING_STATUS_UNKNOWN,
+            instrument_listing_status,
+        )
+
+        scope_inst_ids: set[int] = set(holding_ids)
+        for ev in ledger.events:
+            acc = ledger.accounts.get(ev.account_id)
+            if acc is None or (pan and acc.owner_pan != pan):
+                continue
+            scope_inst_ids.add(ev.instrument_id)
+        for inst_id in sorted(scope_inst_ids):
+            inst = ledger.instruments.get(inst_id)
+            if inst is None or not inst.matches_bucket(bucket):
+                continue
+            if foreign_company_share_status(ledger, inst) == "unknown":
+                add_reason(
+                    make_reason(
+                        FOREIGN_KIND_NOT_KNOWN,
+                        detail=(
+                            "Company shares can be worked out for Indian tax; sales of foreign "
+                            "ETFs and funds stay by hand."
+                        ),
+                    ),
+                    subject=inst.name,
+                    instrument_id=inst_id,
+                    person_key=holding_person_by_inst.get(
+                        inst_id, _instrument_people_key(ledger, inst_id, pan, pan_id)
+                    ),
+                    category="holding" if inst_id in holding_ids else "tax",
+                    source="fact",
+                )
+            if instrument_listing_status(inst) != LISTING_STATUS_UNKNOWN:
+                continue
+            hints = indian_ticker_matches(conn, inst.ticker, kind=inst.effective_kind)
+            if hints:
+                first = hints[0]
+                detail_text = (
+                    f"Ticker {inst.ticker} matches {first['name']} ({first['isin']}) on "
+                    f"{first['exchange']} — hint only, because tickers can exist in both countries."
+                )
+            else:
+                detail_text = (
+                    "No Indian ISIN on record. Answer whether this share or ETF is listed in India "
+                    "so Chavanni knows whether Indian tax rates and price feeds apply."
+                )
+            person_key = holding_person_by_inst.get(
+                inst_id, _instrument_people_key(ledger, inst_id, pan, pan_id)
+            )
+            add_reason(
+                make_reason(LISTING_NOT_KNOWN, count=1, value=None, detail=detail_text),
+                subject=inst.name,
+                instrument_id=inst_id,
+                person_key=person_key,
+                category="holding" if inst_id in holding_ids else "tax",
+                source="fact",
+            )
+
+        items.extend(
+            _etrade_companion_file_items(
+                ledger,
+                pan=pan,
+                pan_id=pan_id,
+                bucket=bucket,
+                unmatched_disposals=rep.unmatched_disposals,
+            )
+        )
         items.extend(
             _isin_link_suggestion_items(
                 ledger,
                 conn,
                 holdings,
                 pan=pan,
-                bucket=bucket,
                 pan_id=pan_id,
                 limits=limits,
                 today=today,
@@ -2268,6 +2527,9 @@ def build_data_health(
         "priced_holdings_count": len(priced_holdings),
         "complete_holdings_count": complete_holdings_count,
         "unpriced_count": len(holdings) - len(priced_holdings),
+        "rate_missing_count": sum(
+            h.market_value is None and h.fx_missing_date is not None for h in holdings
+        ),
         "priced_value": _s(priced_value) if priced_holdings else None,
         "complete_value": _s(complete_value) if priced_holdings else None,
         "complete_pct": complete_pct,

@@ -7,11 +7,15 @@ import { Money, ReturnBadge } from "../money/Money";
 import React, { useMemo } from "react";
 import type { ColumnDef } from "@tanstack/react-table";
 import type { components } from "../../api/schema";
+import { missingFigureNeed } from "../../lib/holdingsPanel";
 import { holdingTotals } from "../../lib/holdingsTotals";
 import { isBalanceAsset } from "../../lib/manualAccounts";
 import { unmatchedBadgeLabel, unmatchedSectionTitle, unmatchedUnitVerb } from "../../lib/unmatched";
 import { accountNameWithOwner } from "../../lib/pan";
+import { formatUnits } from "../../lib/units";
 import { Badge, Button, Card, SegmentedControl, Select } from "../ui";
+import { eventTypeLabel, instrumentKindLabel } from "../../lib/labels";
+import { maskInrText } from "../../lib/privacy";
 
 type HoldingDto = components["schemas"]["HoldingDto"];
 type UnmatchedSaleDto = components["schemas"]["UnmatchedSaleDto"];
@@ -80,9 +84,9 @@ export const HoldingsPositionsTab: React.FC<{
           const h = row.original;
           const unmatchedSales = h.unmatched_sales ?? [];
           return (
-            <div className="min-w-[165px]">
+            <div className="min-w-[165px] max-w-[190px] sm:max-w-[280px]">
               <div className="font-semibold text-ink flex flex-wrap items-center gap-x-1.5">
-                <span className="truncate max-w-[215px]">{h.name}</span>
+                <span>{h.name}</span>
                 {h.nps_details?.locked && (
                   <Badge className="shrink-0">Locked</Badge>
                 )}
@@ -108,7 +112,7 @@ export const HoldingsPositionsTab: React.FC<{
                 <QualityBadge quality={h.quality} subject={h.name} compact />
               </div>
               <div className="text-xs text-ink-muted font-mono-figure">
-                <span className="font-mono-code">{h.isin || h.ticker || (h.kind === "fixed_deposit" ? ["Fixed Deposit", !privacy && h.fd_reference_masked].filter(Boolean).join(" · ") : h.kind.toUpperCase())}</span>
+                <span className="font-mono-code">{h.isin || h.ticker || (h.kind === "fixed_deposit" ? ["Fixed Deposit", !privacy && h.fd_reference_masked].filter(Boolean).join(" · ") : instrumentKindLabel(h.kind))}</span>
                 {h.sub_category ? ` · ${h.sub_category}` : ""}
               </div>
               {h.pending_bonus_note && (
@@ -130,7 +134,7 @@ export const HoldingsPositionsTab: React.FC<{
         cell: ({ row }) => {
           if (totalValue === null || totalValue <= 0 || row.original.market_value === null) {
             return (
-              <span className="text-ink-muted" title={row.original.market_value === null ? "Needs a price: share unavailable" : "The total value is ₹0"}>
+              <span className="text-ink-muted" title={row.original.market_value === null ? `Needs ${missingFigureNeed(row.original)}: share unavailable` : "The total value is ₹0"}>
                 —
               </span>
             );
@@ -138,7 +142,7 @@ export const HoldingsPositionsTab: React.FC<{
           const wt = (Number(row.original.market_value) / totalValue) * 100;
           return (
             <div className="inline-flex items-center justify-end gap-1.5">
-              <div className="w-6 h-1.5 rounded-full bg-surface-track overflow-hidden hidden min-[1400px]:block">
+              <div className="w-6 h-1.5 rounded-full bg-surface-track overflow-hidden hidden min-[1536px]:block">
                 <div
                   className="h-full rounded-full bg-indicator"
                   style={{ width: `${Math.min(100, wt * 4)}%` }}
@@ -156,10 +160,7 @@ export const HoldingsPositionsTab: React.FC<{
         cell: ({ row }) =>
           isBalanceAsset(row.original.kind)
             ? "—"
-            : Number(row.original.units).toLocaleString("en-IN", {
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 3,
-              }),
+            : formatUnits(row.original.units, 3),
       },
       {
         id: "avg_cost",
@@ -187,6 +188,11 @@ export const HoldingsPositionsTab: React.FC<{
                   {row.original.price_date}
                 </div>
               )}
+              {row.original.fx_rate_date && (
+                <div className="text-2xs text-ink-muted whitespace-nowrap">
+                  FX {row.original.fx_rate_date}
+                </div>
+              )}
             </div>
           ),
       },
@@ -202,7 +208,11 @@ export const HoldingsPositionsTab: React.FC<{
               {Number(h.bonus_stripping_adjustment ?? "0") > 0 && (
                 <span
                   className="text-2xs text-ink-muted"
-                  title={h.bonus_stripping_note ?? "Bonus-stripping adjustment added to tax cost"}
+                  title={
+                    (privacy && h.bonus_stripping_note
+                      ? maskInrText(h.bonus_stripping_note)
+                      : h.bonus_stripping_note) ?? "Bonus-stripping adjustment added to tax cost"
+                  }
                 >
                   +<Money value={h.bonus_stripping_adjustment} privacy={privacy} decimals={2} /> tax
                   adjustment
@@ -230,11 +240,7 @@ export const HoldingsPositionsTab: React.FC<{
           row.original.cost_basis === null || row.original.market_value === null ? (
             <span
               className="text-ink-muted"
-              title={
-                row.original.market_value === null
-                  ? "Needs a price: not guessed"
-                  : "Needs the cost: not guessed"
-              }
+              title={`Needs ${missingFigureNeed(row.original)}: not guessed`}
             >
               —
             </span>
@@ -245,6 +251,7 @@ export const HoldingsPositionsTab: React.FC<{
             signed
             showArrow
             pct={row.original.unrealized_gain_pct}
+            inColumn
           />
           ),
       },
@@ -265,6 +272,7 @@ export const HoldingsPositionsTab: React.FC<{
               annualised={row.original.xirr_annualised}
               leftOutNote={row.original.xirr_note}
               compact
+              inColumn
             />
             <ChevronRight className="w-3.5 h-3.5 text-ink-muted" />
           </div>
@@ -286,6 +294,7 @@ export const HoldingsPositionsTab: React.FC<{
 
   return (
     <>
+      <h2 className="sr-only">Positions</h2>
       {holdings.length > 0 && (
         <Card className="px-4 py-3 space-y-2 text-base">
           <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
@@ -395,12 +404,14 @@ export const HoldingsPositionsTab: React.FC<{
           footerRow={(rows) => {
             if (rows.length === 0) return undefined;
             const totals = holdingTotals(rows);
+            const totalWeight =
+              totals.netWorth !== null && totalValue !== null && totalValue > 0
+                ? `${((totals.netWorth / totalValue) * 100).toFixed(1)}%`
+                : "—";
             return (
               <tr>
                 <td>Total ({rows.length})</td>
-                <td className="num">
-                  {posFilter === "all" && (totals.netWorth ?? 0) > 0 ? "100.0%" : "—"}
-                </td>
+                <td className="num">{totalWeight}</td>
                 <td className="num">—</td>
                 <td className="num">—</td>
                 <td className="num">—</td>
@@ -417,6 +428,7 @@ export const HoldingsPositionsTab: React.FC<{
                     signed
                     showArrow
                     pct={totals.gainPct}
+                    inColumn
                   />
                 </td>
                 <td className="num">—</td>
@@ -542,7 +554,7 @@ export const HoldingsPositionsTab: React.FC<{
                               {h.name}
                             </div>
                             <div className="text-xs text-ink-muted font-mono-figure break-all">
-                              <span className="font-mono-code">{h.isin || h.ticker || (h.kind === "fixed_deposit" ? ["Fixed Deposit", !privacy && h.fd_reference_masked].filter(Boolean).join(" · ") : h.kind.toUpperCase())}</span>
+                              <span className="font-mono-code">{h.isin || h.ticker || (h.kind === "fixed_deposit" ? ["Fixed Deposit", !privacy && h.fd_reference_masked].filter(Boolean).join(" · ") : instrumentKindLabel(h.kind))}</span>
                               {h.sub_category ? ` · ${h.sub_category}` : ""}
                             </div>
                           </div>
@@ -589,11 +601,7 @@ export const HoldingsPositionsTab: React.FC<{
                               {unknownGain ? (
                                 <span
                                   className="text-ink-muted"
-                                  title={
-                                    h.market_value === null
-                                      ? "Needs a price: not guessed"
-                                      : "Needs the cost: not guessed"
-                                  }
+                                  title={`Needs ${missingFigureNeed(h)}: not guessed`}
                                 >
                                   —
                                 </span>
@@ -673,7 +681,7 @@ export const HoldingsPositionsTab: React.FC<{
                     <td>
                       <div className="font-semibold">{sale.instrument_name}</div>
                       <div className="text-xs text-ink-muted font-mono-code">
-                        {sale.isin || sale.kind?.toUpperCase() || ""}
+                        {sale.isin || (sale.kind ? instrumentKindLabel(sale.kind) : "")}
                       </div>
                     </td>
                     <td>
@@ -681,13 +689,11 @@ export const HoldingsPositionsTab: React.FC<{
                         {sale.sell_date}
                       </div>
                       <div className="text-2xs text-ink-muted">
-                        {sale.event_type}
+                        {eventTypeLabel(sale.event_type)}
                       </div>
                     </td>
                     <td className="num">
-                      {Number(sale.units).toLocaleString("en-IN", {
-                        maximumFractionDigits: 4,
-                      })}
+                      {formatUnits(sale.units, 4)}
                     </td>
                     <td className="text-sm">{accountName(sale)}</td>
                     <td className="text-xs text-ink-muted">{sale.cause}</td>

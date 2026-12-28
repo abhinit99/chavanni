@@ -102,7 +102,7 @@ def _resolve_nps_account(
     return str(row["external_id"]), tier
 
 
-def _account_dto(conn, row) -> NpsAccountDto:
+def _account_dto(row) -> NpsAccountDto:
     tier = "I" if str(row["institution"]).strip().lower().endswith("tier i") else "II"
     from chavanni.core.account_labels import account_label
 
@@ -169,7 +169,7 @@ def get_nps_summary(
             "SELECT * FROM accounts WHERE kind = 'nps' AND status = 'active' ORDER BY institution, id"
         ).fetchall()
         accounts = [
-            _account_dto(conn, r)
+            _account_dto(r)
             for r in account_rows
             if pan is None or r["owner_pan"] == pan
         ]
@@ -217,7 +217,7 @@ def add_nps_account(body: NpsAccountCreateRequest, request: Request, conn: DbDep
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     row = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
     assert row is not None
-    return _account_dto(conn, row)
+    return _account_dto(row)
 
 
 def _save_key_and_fp(body, request: Request, conn) -> tuple[str | None, str | None]:
@@ -261,6 +261,33 @@ def _replay_event_save(conn, save_key: str | None, save_fp: str | None):
     return reply
 
 
+def _commit_nps_write(
+    conn,
+    pan: str,
+    save_key: str | None,
+    save_fp: str | None,
+    write_fn,
+    *,
+    refresh_cfg=None,
+):
+    now = datetime.now(UTC).isoformat()
+    save_meta = with_save_meta({}, save_key, save_fp) if save_key else None
+    try:
+        with write_tx(conn):
+            replay = _replay_event_save(conn, save_key, save_fp)
+            if replay is not None:
+                return replay
+            _ensure_pan(conn, pan, now)
+            result = write_fn(now, save_meta)
+    except ShortfallRequiredError as exc:
+        raise HTTPException(status_code=409, detail=exc.detail()) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if refresh_cfg is not None:
+        schedule_price_refresh_if_needed(refresh_cfg, conn)
+    return result
+
+
 @router.post("/api/nps/contributions", tags=["portfolio"])
 def add_nps_contribution(body: NpsContributionRequest, request: Request, conn: DbDep) -> dict:
     cfg = get_config(request)
@@ -287,39 +314,33 @@ def add_nps_contribution(body: NpsContributionRequest, request: Request, conn: D
         amount = check_event_decimal_bounds("amount", amount)
     except (ValueError, DecimalException) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    now = datetime.now(UTC).isoformat()
-    try:
-        with write_tx(conn):
-            replay = _replay_event_save(conn, save_key, save_fp)
-            if replay is not None:
-                return replay
-            _ensure_pan(conn, pan, now)
-            result = record_nps_contribution(
-                conn,
-                pan=pan,
-                pran=pran_value,
-                tier=tier_value,
-                scheme_code=body.scheme_code,
-                pension_fund_manager=body.pension_fund_manager,
-                asset_class=body.asset_class,
-                name=body.name,
-                trade_date=trade_d,
-                quantity=qty,
-                price=price,
-                amount=amount,
-                fees=fees,
-                employee_amount=body.employee_amount,
-                employer_amount=body.employer_amount,
-                voluntary_amount=body.voluntary_amount,
-                now=now,
-                save_meta=with_save_meta({}, save_key, save_fp) if save_key else None,
-            )
-    except ShortfallRequiredError as exc:
-        raise HTTPException(status_code=409, detail=exc.detail()) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    schedule_price_refresh_if_needed(cfg, conn)
-    return result
+    return _commit_nps_write(
+        conn,
+        pan,
+        save_key,
+        save_fp,
+        lambda now, save_meta: record_nps_contribution(
+            conn,
+            pan=pan,
+            pran=pran_value,
+            tier=tier_value,
+            scheme_code=body.scheme_code,
+            pension_fund_manager=body.pension_fund_manager,
+            asset_class=body.asset_class,
+            name=body.name,
+            trade_date=trade_d,
+            quantity=qty,
+            price=price,
+            amount=amount,
+            fees=fees,
+            employee_amount=body.employee_amount,
+            employer_amount=body.employer_amount,
+            voluntary_amount=body.voluntary_amount,
+            now=now,
+            save_meta=save_meta,
+        ),
+        refresh_cfg=cfg,
+    )
 
 
 @router.post("/api/nps/scheme-changes", tags=["portfolio"])
@@ -343,36 +364,30 @@ def add_nps_scheme_change(body: NpsSchemeChangeRequest, request: Request, conn: 
         units_in = parse_event_decimal("units_in", in_text)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    now = datetime.now(UTC).isoformat()
-    try:
-        with write_tx(conn):
-            replay = _replay_event_save(conn, save_key, save_fp)
-            if replay is not None:
-                return replay
-            _ensure_pan(conn, pan, now)
-            result = record_nps_scheme_change(
-                conn,
-                pan=pan,
-                pran=pran_value,
-                from_instrument_id=int(body.from_instrument_id),
-                trade_date=trade_d,
-                units_out=units_out,
-                units_in=units_in,
-                to_scheme_code=body.to_scheme_code,
-                to_pension_fund_manager=body.to_pension_fund_manager,
-                to_asset_class=body.to_asset_class,
-                to_tier=body.to_tier,
-                to_name=body.to_name,
-                now=now,
-                confirm_shortfall=bool(body.confirm_shortfall),
-                save_meta=with_save_meta({}, save_key, save_fp) if save_key else None,
-            )
-    except ShortfallRequiredError as exc:
-        raise HTTPException(status_code=409, detail=exc.detail()) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    schedule_price_refresh_if_needed(cfg, conn)
-    return result
+    return _commit_nps_write(
+        conn,
+        pan,
+        save_key,
+        save_fp,
+        lambda now, save_meta: record_nps_scheme_change(
+            conn,
+            pan=pan,
+            pran=pran_value,
+            from_instrument_id=int(body.from_instrument_id),
+            trade_date=trade_d,
+            units_out=units_out,
+            units_in=units_in,
+            to_scheme_code=body.to_scheme_code,
+            to_pension_fund_manager=body.to_pension_fund_manager,
+            to_asset_class=body.to_asset_class,
+            to_tier=body.to_tier,
+            to_name=body.to_name,
+            now=now,
+            confirm_shortfall=bool(body.confirm_shortfall),
+            save_meta=save_meta,
+        ),
+        refresh_cfg=cfg,
+    )
 
 
 @router.post("/api/nps/charges", tags=["portfolio"])
@@ -387,29 +402,23 @@ def add_nps_charge(body: NpsChargeRequest, request: Request, conn: DbDep) -> dic
         units = parse_event_decimal("quantity", body.quantity)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    now = datetime.now(UTC).isoformat()
-    try:
-        with write_tx(conn):
-            replay = _replay_event_save(conn, save_key, save_fp)
-            if replay is not None:
-                return replay
-            _ensure_pan(conn, pan, now)
-            result = record_nps_charge(
-                conn,
-                pan=pan,
-                pran=pran_value,
-                instrument_id=int(body.instrument_id),
-                trade_date=trade_d,
-                units=units,
-                now=now,
-                confirm_shortfall=bool(body.confirm_shortfall),
-                save_meta=with_save_meta({}, save_key, save_fp) if save_key else None,
-            )
-    except ShortfallRequiredError as exc:
-        raise HTTPException(status_code=409, detail=exc.detail()) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return result
+    return _commit_nps_write(
+        conn,
+        pan,
+        save_key,
+        save_fp,
+        lambda now, save_meta: record_nps_charge(
+            conn,
+            pan=pan,
+            pran=pran_value,
+            instrument_id=int(body.instrument_id),
+            trade_date=trade_d,
+            units=units,
+            now=now,
+            confirm_shortfall=bool(body.confirm_shortfall),
+            save_meta=save_meta,
+        ),
+    )
 
 
 @router.post("/api/nps/nav-feed", response_model=NpsNavFeedResponse, tags=["portfolio"])
@@ -419,7 +428,7 @@ def set_nps_nav_feed(
     cfg = get_config(request)
     require_full_session(request, conn, cfg)
     updated = set_app_settings(
-        conn, {"nps_nav_feed_enabled": "true" if body.enabled else "false"}, config=cfg
+        conn, {"nps_nav_feed_enabled": "true" if body.enabled else "false"}
     )
     return NpsNavFeedResponse(enabled=updated.get("nps_nav_feed_enabled") == "true")
 

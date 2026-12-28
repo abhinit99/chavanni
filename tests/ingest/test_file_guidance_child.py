@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
+import sys
 import zipfile
 
 import openpyxl
@@ -189,3 +191,25 @@ def test_a_rejected_order_before_many_blank_rows_is_refused(heading):
                "columns": heads, "kind": "shares_etf", "account_name": "Made up"}
     with pytest.raises(IngestionError, match="not closed|quoted cell spans lines"):
         analyze_mapping(None, "\n".join(lines).encode(), "a.csv", mapping=mapping)
+
+
+def test_an_unexpected_reader_error_is_logged_by_type_only(caplog):
+    # Options of the wrong type make the reader itself fail, not the file.
+    with pytest.raises(IngestionError, match="made-up refusal"):
+        limited_child.run_limited_job(
+            "xlsx_mapped",
+            _book([["Date", "Private Name"]]),
+            options=["Private Name"],
+            refusal_message="made-up refusal",
+        )
+    assert "xlsx_mapped: " in caplog.text and "Error" in caplog.text
+    assert "Private Name" not in caplog.text
+
+
+@pytest.mark.parametrize("module", ["file_guidance", "limited_child", "child_jobs", "parsers.csv_guard", "models"])
+def test_each_module_the_child_uses_can_be_imported_first(module):
+    """The child process starts with one of these, so an import circle would break every inspection."""
+    done = subprocess.run(
+        [sys.executable, "-c", f"import chavanni.core.ingest.{module}"], capture_output=True, text=True, check=False
+    )
+    assert done.returncode == 0, done.stderr

@@ -2,7 +2,15 @@
 
 ### Is Chavanni fully offline?
 
-Your ledger, statements, and PANs stay local, and there are no paid APIs. Chavanni downloads public market data from AMFI, NSE, BSE (only for shares that only BSE lists), mfapi.in, Yahoo Finance, and GitHub. Two history backfills can request your individual fund codes or stock tickers unless per-holding lookups are turned off. The NPS bulk NAV download is off by default. A phone webhook or a connected app sends out what you allow, once you set it up. Sample mode makes no network requests. See [What leaves your machine](operations.md#what-leaves-your-machine).
+Your ledger, statements, and PANs stay local, and there are no paid APIs. Chavanni downloads public market data from AMFI, NSE, BSE (only for shares that only BSE lists), mfapi.in, Yahoo Finance, GitHub, and TigZig (fund expense ratios and exit-load terms). Some requests name what you hold: fund codes go to mfapi.in, and Indian and US tickers to Yahoo Finance. Importing a statement, and **Get missing prices** in **Tax → Foreign assets**, can also send tickers of US shares you've since sold. To stop all of these, turn off **Per-holding price lookups** in **Settings → Sync & Backups**; US share prices can then be typed by hand in Holdings. The NPS bulk NAV download is off by default. A phone webhook or a connected app sends out what you allow, once you set it up. Sample mode makes no network requests. See [What leaves your machine](operations.md#what-leaves-your-machine).
+
+### Where do the expense ratios in the plan audit come from?
+
+From [TigZig](https://www.tigzig.com/apis/mf-nav)'s copy of the filings fund houses send AMFI, downloaded weekly. The same file is fetched for everyone, so it says nothing about your holdings. The extra cost of a Regular plan is its value × (Regular ratio − Direct ratio). Where a ratio is missing, unclear or over 45 days old, you see `—` with the reason.
+
+### Does a harvesting suggestion include exit load?
+
+No. **Tax harvesting** shows the fund's published exit-load terms next to each mutual fund suggestion, from the same TigZig file, so you can check them yourself. Nothing is worked out from them: a load can depend on when each unit was bought, and many funds let you sell some units free of it. The terms are today's, so units bought earlier may have different ones. Where the terms are missing, unclear or from a scheme document over a year old, you see `—` with the reason.
 
 ### Why can't I create a passkey on `127.0.0.1` or `http://192.168.x.x`?
 
@@ -10,15 +18,15 @@ WebAuthn allows only `localhost` or a domain name as the relying party, never an
 
 ### The bootstrap token expired, or I'm locked out of recovery login.
 
-Run `uv run chavanni auth bootstrap` (Docker: `docker compose exec web chavanni auth bootstrap`) for a new 15-minute token. If sign-in is rate-limited, create a full session from a host shell with `uv run chavanni auth create-session` (or restart the web server).
+Run `uv run chavanni auth bootstrap` (Docker: `docker compose exec web chavanni auth bootstrap`) for a new 15-minute token. To get in without a passkey, run `uv run chavanni auth create-session` (Docker: `docker compose exec web chavanni auth create-session`) and open the link it prints. It works once, for 15 minutes.
 
 ### Passkeys stopped working after a hostname change or restore.
 
-Passkeys are tied to the WebAuthn relying party (`localhost` or the configured hostname). Sign in with the recovery key under **Settings → Security & Secrets** to register a new passkey, or create a full session with `uv run chavanni auth create-session` and register one there. Restoring at the same address keeps passkeys working.
+Passkeys are tied to the WebAuthn relying party (`localhost` or the configured hostname). Sign in with the recovery key under **Settings → Security & Secrets** to register a new passkey, or open the link that `uv run chavanni auth create-session` prints and register one there. Restoring at the same address keeps passkeys working.
 
 ### Which statement files can I import? My summary CAS has no dates or prices.
 
-Supported: detailed CAMS/KFintech/MFCentral CAS PDFs (MFCentral Detailed CAS from 1 Jan 2023 onwards), NSDL/CDSL demat CAS PDFs, Zerodha Console Tradebook CSV/XLSX, Groww Stocks Order History, Kuvera Mutual Fund Trades and Upstox Equity Tradebook CSV, CDSL Easi DPC9/UDiFF CSV, Chavanni CSV, and any other CSV or Excel file whose columns you match. Use the **detailed** CAS with transactions and folio dates; a summary CAS lacks dates and prices.
+Supported: detailed CAMS/KFintech/MFCentral CAS PDFs (MFCentral Detailed CAS from 1 Jan 2023 onwards), NSDL/CDSL demat CAS PDFs, Zerodha Console Tradebook CSV/XLSX, Groww Stocks Order History, INDmoney US Stocks Transaction Report, Kotak Neo Transaction Statement, Kuvera Mutual Fund Trades and Upstox Equity Tradebook CSV, Charles Schwab brokerage and Equity Awards transactions CSV, E\*TRADE At Work Benefit History, Gains & Losses and Cash Transactions XLSX, CDSL Easi DPC9/UDiFF CSV, Chavanni CSV, and any other CSV or Excel file whose columns you match. Use the **detailed** CAS with transactions and folio dates; a summary CAS lacks dates and prices.
 
 ### A figure says "Incomplete", "Cost unknown", "Purchase date unknown", or "can't compare". What do I do?
 
@@ -58,11 +66,11 @@ No. Sample data lives in its own folder with its own database, master key, and b
 
 ### Why does a command say "run `chavanni migrate`"?
 
-Only `chavanni migrate` and long-running services (`start`, `web`, `scheduler`, `mcp`) may upgrade the database schema. Other commands refuse an out-of-date database and leave it untouched. Run `uv run chavanni migrate` (or restart the services) as described in [Upgrading](getting-started.md#upgrading).
+Only `chavanni migrate` and long-running services (`start`, `web`, `scheduler`, `mcp`) may upgrade the database schema. Other commands refuse an out-of-date database and leave it untouched. Run `uv run chavanni migrate` (or restart the services) as described in [Update or switch](updating.md#how-database-upgrades-work).
 
 ### The server fails to start because port 8765 is in use.
 
-Choose another port with `--port <number>` and open that URL. Ensure only one web server runs against a data folder; a second refuses to start so in-memory rate limits cannot be split across workers.
+`chavanni start` and the desktop apps take the next free port by themselves. With `chavanni web`, choose another port with `--port <number>` and open that URL. Ensure only one web server runs against a data folder; a second refuses to start so in-memory rate limits cannot be split across workers.
 
 ### Can an AI client see every PAN?
 

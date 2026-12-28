@@ -5,12 +5,13 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal
 from typing import Any
 
 from chavanni.core.log_redaction import redact_text_keep_example
+from chavanni.core.number_format import normalized_decimal
 
 # The longest name, symbol, number or code an import accepts. Previews, warnings and entries repeat
 # these texts for every row, so one long cell would otherwise use up the server's memory (#168).
@@ -90,15 +91,6 @@ class CommitBlockedError(IngestionError):
         ValueError.__init__(self, message)
 
 
-def _norm_dec(val: Decimal) -> str:
-    # Normalize decimal representation so trailing zeros never alter dedup keys
-    q = val.normalize()
-    s = format(q, "f")
-    if "." in s:
-        s = s.rstrip("0").rstrip(".")
-    return s or "0"
-
-
 def compute_dedup_key(
     *,
     event_type: str,
@@ -107,17 +99,25 @@ def compute_dedup_key(
     quantity: Decimal,
     amount: Decimal,
     external_ref: str | None = None,
+    currency: str = "INR",
 ) -> str:
-    """Hash only stable transaction facts (excludes descriptions, scheme names, balances)."""
+    """Hash only stable transaction facts (excludes descriptions, scheme names, balances).
+
+    Non-INR rows include their currency so a USD trade never collides with an INR row of the same
+    nominal amount; INR keys stay byte-identical to historical imports.
+    """
     parts = [
         event_type.upper(),
         instrument_key.strip().upper(),
         trade_date.isoformat(),
-        _norm_dec(abs(quantity)),
-        _norm_dec(abs(amount)),
+        normalized_decimal(abs(quantity)),
+        normalized_decimal(abs(amount)),
     ]
     if external_ref and external_ref.strip():
         parts.append(external_ref.strip().upper())
+    clean_ccy = str(currency or "INR").strip().upper() or "INR"
+    if clean_ccy != "INR":
+        parts.append(f"CCY:{clean_ccy}")
     payload = "|".join(parts)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
 
@@ -158,6 +158,18 @@ class ParsedInstrument:
     fd_account_key: str | None = None
     # Internal pin used when replaying or re-reading a saved import after FD edits.
     fd_instrument_id: int | None = None
+    # Set by column mapping when the user explicitly chose "Save as a different share (no ISIN)" (#327).
+    different_share: bool = False
+    # Set by column mapping when the user picked a saved share that has no ISIN.
+    chosen_existing: bool = False
+    # A file's rows for one instrument can differ in symbol, as after a rename.
+    other_tickers: tuple[str, ...] = ()
+
+    def also_listed_as(self, *tickers: str | None) -> ParsedInstrument:
+        """This instrument, remembering the other symbols its file's rows give it."""
+        others = (t for t in tickers if t and t != self.ticker)
+        known = tuple(dict.fromkeys((*self.other_tickers, *others)))
+        return self if known == self.other_tickers else replace(self, other_tickers=known)
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,6 +228,11 @@ class ParsedStatement:
     recipe: AppliedRecipe | None = None
     transcribed_by_agent: bool = False
     password_protected: bool = False
+    # Routine informational notes produced by the parser (propagated into ImportPreview.info_notes).
+    info_notes: list[str] = field(default_factory=list)
+    # Durable structured facts from the source file (e.g. reported sales in BenefitHistory) persisted
+    # with import_commits.content for companion-file Data Health checks.
+    source_facts: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,6 +275,13 @@ class DiffEvent:
     occurrence_index: int
     event: ParsedEvent
     row_index: int = 0
+    currency: str = "INR"
+    fx_rate: Decimal | None = None
+    fx_date: date | None = None
+    fx_source: str | None = None
+    inr_amount: Decimal | None = None
+    fx_missing_date: date | None = None
+    fx_not_fetched: bool = False
     conflicting_event_id: int | None = None
     # Every row it clashes with, `conflicting_event_id` first. An undo looks here for the row an
     # answer was about.
@@ -278,6 +302,9 @@ class DiffEvent:
     statement_explained: Decimal | None = None
     # A conflict remembered from an earlier skip with unchanged fingerprints.
     skipped_before: bool = False
+    # The kind of the saved instrument this row belongs to, or else the file's. It decides whether
+    # the quantity is a number of units or a placeholder that may hold the amount.
+    instrument_kind: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,6 +365,38 @@ class SettledDepositoryRow:
     reason: str
 
 
+@dataclass(frozen=True, slots=True)
+class InstrumentMatchCandidate:
+    """One existing ledger instrument offered as a choice for an incoming symbol or company name."""
+
+    instrument_id: int
+    name: str
+    ticker: str | None = None
+    isin: str | None = None
+    exchange: str | None = None
+    currency: str = "INR"
+
+
+@dataclass(slots=True)
+class InstrumentMatchQuestion:
+    """Preview question when an incoming ticker/ISIN/company name matches existing shares."""
+
+    instrument_key: str
+    ticker: str | None
+    incoming_name: str
+    incoming_isin: str | None
+    kind: str
+    question_kind: str  # ticker_matches_indian_share | isin_matches_unlisted_ticker | company_name_matches_foreign_share | company_name_needs_holding
+    prompt: str
+    candidate_instrument_id: int | None
+    candidate_name: str | None
+    candidate_isin: str | None
+    candidate_exchange: str | None
+    row_count: int
+    candidates: tuple[InstrumentMatchCandidate, ...] = ()
+    blocking: bool = True
+
+
 @dataclass(slots=True)
 class ImportPreview:
     file_sha256: str
@@ -364,6 +423,11 @@ class ImportPreview:
     recipe: AppliedRecipe | None = None
     # Re-read: the account ids saved with the commit, pinned while no new choice is made.
     account_pins: dict[str, int] = field(default_factory=dict)
+    # Undo/re-read or user-confirmed instrument ids, keyed by ParsedInstrument.instrument_key.
+    instrument_pins: dict[str, int] = field(default_factory=dict)
+    instrument_questions: list[InstrumentMatchQuestion] = field(default_factory=list)
+    foreign_isin_rupee_confirmation_needed: bool = False
+    foreign_isin_instruments: list[str] = field(default_factory=list)
     # The newest ledger event this preview has seen. A commit refuses when a later one may be the
     # same trade as a row the preview called new (None: not checked).
     last_event_id: int | None = None
@@ -378,6 +442,8 @@ class ImportPreview:
     # See `ParsedStatement.cancelled`, and the saved transactions a commit takes out for them.
     cancelled: list[ParsedEvent] = field(default_factory=list)
     cancelled_event_ids: tuple[int, ...] = ()
+    # Durable structured facts from the parsed statement, persisted in import_commits.content.
+    source_facts: dict[str, Any] = field(default_factory=dict)
 
     @property
     def blocking_warnings(self) -> list[str]:
@@ -503,6 +569,7 @@ def statement_to_json(
     *,
     transcribed_by_agent: bool = False,
     cancelled: Iterable[ParsedEvent] = (),
+    source_facts: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """A parsed statement as JSON with exact Decimal and date text, for replaying an import."""
     return {
@@ -529,6 +596,7 @@ def statement_to_json(
             for s in snapshots
         ],
         "transcribed_by_agent": bool(transcribed_by_agent),
+        **({"source_facts": dict(source_facts)} if source_facts else {}),
     }
 
 
@@ -557,6 +625,7 @@ def statement_from_json(
                 **{
                     **i,
                     "metadata": dict(i.get("metadata") or {}),
+                    "other_tickers": tuple(i.get("other_tickers") or ()),
                 }
             )
             for k, i in data["instruments"].items()
@@ -577,4 +646,5 @@ def statement_from_json(
             for s in data["snapshots"]
         ],
         transcribed_by_agent=bool(data.get("transcribed_by_agent", False)),
+        source_facts=dict(data.get("source_facts") or {}),
     )

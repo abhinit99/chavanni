@@ -41,6 +41,9 @@ describe("HoldingEventEditForm retry after a refresh", () => {
       employee_amount: "",
       employer_amount: "",
       taxable_corpus: "",
+      foreign_tax_withheld: "",
+      dividend_tax_date: "",
+      dividend_tax_country: "",
     };
     const props = {
       detail: detailWithPrice("100"),
@@ -87,6 +90,9 @@ function makeProps(
     employee_amount: "",
     employer_amount: "",
     taxable_corpus: "",
+    foreign_tax_withheld: "",
+    dividend_tax_date: "",
+    dividend_tax_country: "",
     ...draftOverrides,
   };
   return {
@@ -205,7 +211,7 @@ describe("HoldingEventEditForm field plan and event types (#233)", () => {
     render(<HoldingEventEditForm {...fd.props} />);
     await userEvent.click(screen.getByLabelText("Event type"));
     const options = (await screen.findAllByRole("option")).map((o) => o.textContent);
-    expect(options).toEqual(["CONTRIBUTION", "INTEREST", "WITHDRAWAL", "VALUATION"]);
+    expect(options).toEqual(["Contribution", "Interest", "Withdrawal", "Valuation"]);
   });
 
   it("ignores and strips stale hidden fields when switching event types", async () => {

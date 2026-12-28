@@ -32,13 +32,14 @@ class AmfiRow:
     amc: str | None
     category: str | None
     sub_category: str | None
-    plan_type: str
+    plan_type: str | None  # None when neither the Plan column nor the name says
     option_type: str
+    listed_plan: str | None  # from the Plan column only, never read from the name
 
 
-def _infer_plan_option(name: str) -> tuple[str, str]:
+def _infer_plan_option(name: str) -> tuple[str | None, str]:
     low = name.lower()
-    plan = "regular" if "regular" in low and "direct" not in low else "direct"
+    plan = "direct" if "direct" in low else ("regular" if "regular" in low else None)
     option = "idcw" if ("idcw" in low or "dividend" in low) else "growth"
     return plan, option
 
@@ -150,12 +151,14 @@ def parse_nav_all(
             date_str = parts[7]
             plan_low = plan_col.lower()
             opt_low = option_col.lower()
-            if "regular" in plan_low:
+            if "regular" in plan_low and opt_low == "direct":
+                plan_type = None  # the row contradicts itself: AMFI lists HSBC Liquid Fund Direct so
+            elif "regular" in plan_low:
                 plan_type = "regular"
             elif "direct" in plan_low:
                 plan_type = "direct"
             else:
-                plan_type, _ = _infer_plan_option(scheme_name)
+                plan_type = None  # not guessed: "Regular Saving Fund" is a name, not a plan
             if "idcw" in opt_low or "dividend" in opt_low:
                 option_type = "idcw"
             elif "growth" in opt_low:
@@ -204,6 +207,7 @@ def parse_nav_all(
                 sub_category=cur_sub_category,
                 plan_type=plan_type,
                 option_type=option_type,
+                listed_plan=plan_type if len(parts) >= 8 else None,
             )
         )
     return rows
@@ -257,12 +261,15 @@ def sync_amfi_nav(
         existing_by_isin[code].append(int(r["id"]))
         existing_meta[int(r["id"])] = r["metadata"]
     existing_by_amfi: dict[str, list[int]] = defaultdict(list)
+    without_isin: set[int] = set()
     for r in conn.execute(
-        "SELECT id, amfi_code FROM instruments "
+        "SELECT id, amfi_code, isin FROM instruments "
         "WHERE amfi_code IS NOT NULL"
     ):
         if r["amfi_code"]:
             existing_by_amfi[r["amfi_code"]].append(int(r["id"]))
+            if not r["isin"]:
+                without_isin.add(int(r["id"]))
 
     prices_upserted = 0
     schemes_upserted = 0
@@ -291,6 +298,7 @@ def sync_amfi_nav(
                 for iid in existing_by_isin.get(code, ()):
                     if iid not in matched_ids:
                         matched_ids.append(iid)
+            matched_by_isin = bool(matched_ids)
             if not matched_ids:
                 for iid in existing_by_amfi.get(r.amfi_code, ()):
                     if iid not in matched_ids:
@@ -342,31 +350,77 @@ def sync_amfi_nav(
                 for iid in matched_ids:
                     existing_meta[iid] = _with_amfi_name(None, r.scheme_name)
                 schemes_upserted += 1
+                matched_by_isin = True  # the fund just added has this row's ISIN
 
             for iid in matched_ids:
-                meta_json = _with_amfi_name(existing_meta.get(iid), r.scheme_name)
-                conn.execute(
-                    """
-                    UPDATE instruments SET
-                        amfi_code = COALESCE(?, amfi_code),
-                        amc = COALESCE(amc, ?),
-                        category = ?,
-                        sub_category = ?,
-                        plan_type = COALESCE(plan_type, ?),
-                        metadata = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        r.amfi_code,
-                        r.amc,
-                        r.category,
-                        r.sub_category,
-                        r.plan_type,
-                        meta_json,
-                        iid,
-                    ),
-                )
-                existing_meta[iid] = meta_json
+                scheme_clean = (r.scheme_name or "").strip()
+                if scheme_clean:
+                    conn.execute(
+                        """
+                        UPDATE instruments SET
+                            amfi_code = COALESCE(?, amfi_code),
+                            amc = COALESCE(amc, ?),
+                            category = ?,
+                            sub_category = ?,
+                            plan_type = COALESCE(plan_type, ?),
+                            metadata = json_set(
+                                COALESCE(NULLIF(trim(metadata), ''), '{}'),
+                                '$.amfi_name',
+                                ?
+                            )
+                        WHERE id = ?
+                        """,
+                        (
+                            r.amfi_code,
+                            r.amc,
+                            r.category,
+                            r.sub_category,
+                            r.plan_type,
+                            scheme_clean,
+                            iid,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE instruments SET
+                            amfi_code = COALESCE(?, amfi_code),
+                            amc = COALESCE(amc, ?),
+                            category = ?,
+                            sub_category = ?,
+                            plan_type = COALESCE(plan_type, ?)
+                        WHERE id = ?
+                        """,
+                        (
+                            r.amfi_code,
+                            r.amc,
+                            r.category,
+                            r.sub_category,
+                            r.plan_type,
+                            iid,
+                        ),
+                    )
+                # The saved plan is a guess when the statement's name gave none, so use AMFI's. Not on
+                # a code match: a saved AMFI code can be another plan's.
+                if matched_by_isin and r.plan_type:
+                    conn.execute(
+                        "UPDATE instruments SET plan_type = ? "
+                        "WHERE id = ? AND kind = 'mutual_fund' AND name NOT LIKE '%direct%'",
+                        (r.plan_type, iid),
+                    )
+                # What AMFI itself says, kept apart from the saved plan, which may be a guess, and with
+                # the ISIN it was read for, because a later statement can give the fund another one.
+                if matched_by_isin or iid in without_isin:
+                    conn.execute(
+                        "UPDATE instruments SET metadata = json_patch("
+                        "json_remove(COALESCE(NULLIF(trim(metadata), ''), '{}'), '$.amfi_plan'), "
+                        "CASE WHEN ?1 IS NULL THEN '{}' "
+                        "ELSE json_object('amfi_plan', json_object('isin', isin, 'plan', ?1)) END) "
+                        "WHERE id = ?2",
+                        (r.listed_plan, iid),
+                    )
+                if scheme_clean:
+                    existing_meta[iid] = _with_amfi_name(existing_meta.get(iid), scheme_clean)
                 _put_price(iid, r, matter)
 
             for code in isins:

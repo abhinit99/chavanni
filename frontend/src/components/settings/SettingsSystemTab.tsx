@@ -7,12 +7,13 @@ import { BrokerRecipesCard } from "./BrokerRecipesCard";
 import { DatabaseBackupCard } from "./DatabaseBackupCard";
 import { DiagnosticsCard } from "./DiagnosticsCard";
 import { SavedColumnMappingsCard } from "./SavedColumnMappingsCard";
+import { ExchangeRatesCard } from "./ExchangeRatesCard";
 import { FullBackupCard } from "./FullBackupCard";
 import { SecondBackupCard } from "./SecondBackupCard";
 import { StatementFilesCard } from "./StatementFilesCard";
-import { SettingsThemeCard } from "./SettingsThemeCard";
 import { CRON_PRESETS } from "../../lib/cron";
 import { formatDayMonth, formatIst, formatIstDate } from "../../lib/istDate";
+import { instrumentKindLabel } from "../../lib/labels";
 
 type SettingsSummaryResponse = components["schemas"]["SettingsSummaryResponse"];
 type PreferencesUpdateResponse = components["schemas"]["PreferencesUpdateResponse"];
@@ -23,12 +24,14 @@ const STALENESS_DEFAULTS: Record<string, string> = {
   staleness_broker_days: "35",
   staleness_nav_days: "3",
   staleness_bhavcopy_days: "4",
+  staleness_corporate_actions_days: "4",
   staleness_chavanni_csv_days: "90",
   staleness_mf_portfolios_days: "40",
 };
 
 export const SettingsSystemTab: React.FC<{
   summary: SettingsSummaryResponse | null;
+  fxDate?: string | null;
   sampleMode?: boolean;
   launchMode?: "start" | "web";
   prefDraft: Record<string, string>;
@@ -43,12 +46,12 @@ export const SettingsSystemTab: React.FC<{
   onRestoreIgnoredInstrument: (instrumentId: number) => Promise<void>;
   onRunBackup: () => Promise<void>;
   onRefresh?: () => Promise<void>;
-  onResetNotes: () => Promise<void>;
   onRestored?: (res: RestoreResponse) => Promise<void> | void;
   setErrMsg: React.Dispatch<React.SetStateAction<string | null>>;
   setStatusMsg: React.Dispatch<React.SetStateAction<string | null>>;
 }> = ({
   summary,
+  fxDate = null,
   sampleMode = false,
   launchMode = "web",
   prefDraft,
@@ -63,7 +66,6 @@ export const SettingsSystemTab: React.FC<{
   onRestoreIgnoredInstrument,
   onRunBackup,
   onRefresh = async () => {},
-  onResetNotes,
   onRestored,
   setErrMsg,
   setStatusMsg,
@@ -75,8 +77,6 @@ export const SettingsSystemTab: React.FC<{
     (summary?.preferences?.sched_sync_corporate_actions_enabled ?? "true") === "true";
   return (
         <div className="space-y-4">
-          <SettingsThemeCard />
-
           <Card className="p-5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -86,9 +86,8 @@ export const SettingsSystemTab: React.FC<{
                 </h2>
                 <p className="text-sm text-ink-muted mt-0.5">
                   Toggle automated jobs or customize their 5-field cron schedules (Asia/Kolkata).
-                  Changes apply live to <span className="font-mono-code">chavanni scheduler</span>{" "}
-                  (Docker or systemd) with no restart. A run missed while it was stopped is made up
-                  once when it starts again.
+                  Changes apply at once. A job missed while Chavanni wasn't running runs once when it
+                  starts again.
                   {sampleMode && (
                     <span className="block mt-1 text-ink">
                       Feeds and scheduled jobs do not run with sample data; only the backup job is
@@ -233,7 +232,8 @@ export const SettingsSystemTab: React.FC<{
                               )}
                               {job.last_data_date && (
                                 <div className="text-2xs text-ink-muted">
-                                  Data as of {formatDayMonth(job.last_data_date)}
+                                  {job.job_name === "sync-fund-costs" ? "Downloaded" : "Data as of"}{" "}
+                                  {formatDayMonth(job.last_data_date)}
                                 </div>
                               )}
                               {job.last_error && (
@@ -302,7 +302,7 @@ export const SettingsSystemTab: React.FC<{
                   setErrMsg(null);
                   setStatusMsg(null);
                   try {
-                    const res = await apiJson<{ summary?: { days_fetched?: number; rows_upserted?: number } }>(
+                    const res = await apiJson<{ summary?: { days_fetched?: number; rows_upserted?: number; errors?: string[] } }>(
                       "/api/jobs/sync-corporate-actions/backfill",
                       {
                         method: "POST",
@@ -318,6 +318,12 @@ export const SettingsSystemTab: React.FC<{
                     setStatusMsg(
                       `Backfilled corporate-action history (${days} trading days fetched, ${rows} rows stored).`
                     );
+                    const errors = res.summary?.errors ?? [];
+                    if (errors.length > 0) {
+                      setErrMsg(
+                        `Some NSE files couldn't be read, so a split or ISIN change may be missing. Try again later. ${errors.slice(0, 3).join("; ")}${errors.length > 3 ? `; and ${errors.length - 3} more` : ""}`
+                      );
+                    }
                   } catch (err) {
                     setErrMsg(
                       err instanceof Error ? err.message : "Corporate-action backfill failed"
@@ -365,11 +371,15 @@ export const SettingsSystemTab: React.FC<{
                 <p className="text-base text-ink-muted leading-relaxed">
                   Most feeds download files that are the same for everyone (AMFI NAVs, NSE
                   bhavcopy, index lists, mutual-fund archives), so those servers learn nothing
-                  about what you hold. Two history backfills ask about one holding at a time:{" "}
-                  <strong>mfapi.in</strong> receives each held fund&apos;s scheme code and{" "}
-                  <strong>Yahoo Finance</strong> receives each held stock, ETF or SGB ticker. Turn
-                  this off and neither is asked; fund history then comes from the bulk archive
-                  only, and stock history fills from daily bhavcopies from now on.
+                  about what you hold. Per-holding lookups ask about one holding at a time:{" "}
+                  <strong>mfapi.in</strong> receives each held fund&apos;s scheme code, and{" "}
+                  <strong>Yahoo Finance</strong> receives each held Indian stock, ETF or SGB ticker
+                  (for history backfill) and each open US share ticker (daily after US market
+                  close). Note that sending a US ticker reveals which companies you hold — if your
+                  only foreign share is an employer RSU, that names your employer. Turn this off
+                  and neither server is asked; fund history then comes from the bulk archive only,
+                  Indian stock prices still come from daily bhavcopies, and US prices can be
+                  entered by hand in Holdings.
                 </p>
               </div>
               <Switch
@@ -434,6 +444,7 @@ export const SettingsSystemTab: React.FC<{
                     ],
                     ["staleness_nav_days", "AMFI NAV feed (days)"],
                     ["staleness_bhavcopy_days", "NSE Bhavcopy (days)"],
+                    ["staleness_corporate_actions_days", "Corporate action announcements (days)"],
                     ["staleness_chavanni_csv_days", "Chavanni CSV (days)"],
                     ["staleness_mf_portfolios_days", "MF portfolio disclosures (days)"],
                   ] as const
@@ -449,20 +460,6 @@ export const SettingsSystemTab: React.FC<{
                 ))}
                 <div className="col-span-2 flex flex-wrap items-center gap-2">
                   <Button type="submit">Save thresholds</Button>
-                  <Button
-                    icon={<RotateCcw />}
-                    onClick={async () => {
-                      setErrMsg(null);
-                      try {
-                        await onResetNotes();
-                        setStatusMsg("Dismissed/snoozed margin notes restored.");
-                      } catch (err) {
-                        setErrMsg(err instanceof Error ? err.message : "Failed to restore notes");
-                      }
-                    }}
-                  >
-                    Restore margin notes ({summary?.dismissed_notes_count || 0})
-                  </Button>
                 </div>
               </form>
             </Card>
@@ -503,6 +500,10 @@ export const SettingsSystemTab: React.FC<{
           <DiagnosticsCard />
           <BrokerRecipesCard onMessage={(m) => { setErrMsg(null); setStatusMsg(m); }} />
           <SavedColumnMappingsCard onMessage={(m) => { setErrMsg(null); setStatusMsg(m); }} />
+          <ExchangeRatesCard
+            askedDate={fxDate}
+            onMessage={(m) => { setErrMsg(null); setStatusMsg(m); }}
+          />
 
           <Card className="p-5 space-y-3">
             <div>
@@ -541,7 +542,7 @@ export const SettingsSystemTab: React.FC<{
                         <td className="font-mono-code text-sm">
                           {inst.isin || inst.ticker || inst.amfi_code || "—"}
                         </td>
-                        <td>{inst.kind}</td>
+                        <td>{instrumentKindLabel(inst.kind)}</td>
                         <td className="font-mono-figure text-sm">
                           {inst.ignored_at ? formatIstDate(inst.ignored_at) : "—"}
                         </td>

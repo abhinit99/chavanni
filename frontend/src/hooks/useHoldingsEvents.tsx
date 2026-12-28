@@ -13,10 +13,21 @@ import {
 import { QualityBadge } from "../components/common/QualityBadge";
 import { Money } from "../components/money/Money";
 import { accountNameWithOwner } from "../lib/pan";
+import { formatUnits } from "../lib/units";
+import { eventTypeLabel } from "../lib/labels";
 
 type RecentEventDto = components["schemas"]["RecentEventDto"];
 
+/** A statement balance that adds nothing, because its units were already in the ledger. */
+function alreadyCounted(ev: RecentEventDto): boolean {
+  return ev.event_type === "OPENING_LOT" && ev.statement_units != null && Number(ev.quantity) === 0;
+}
+
 type EvFilter = "all" | "buys" | "sells" | "income" | "other";
+
+const BUY_EVENT_TYPES = new Set(["BUY", "SWITCH_IN", "OPENING_LOT", "SGB_ISSUE", "RSU_VEST"]);
+const SELL_EVENT_TYPES = new Set(["SELL", "SWITCH_OUT", "REDEMPTION"]);
+const INCOME_EVENT_TYPES = new Set(["DIVIDEND", "DIVIDEND_REINVEST", "INTEREST"]);
 
 export function useHoldingsEvents({
   events,
@@ -44,6 +55,9 @@ export function useHoldingsEvents({
     employee_amount: "",
     employer_amount: "",
     taxable_corpus: "",
+    foreign_tax_withheld: "",
+    dividend_tax_date: "",
+    dividend_tax_country: "",
   });
   const [confirmDeleteEvId, setConfirmDeleteEvId] = useState<number | null>(null);
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
@@ -96,14 +110,44 @@ export function useHoldingsEvents({
     [events, selectedEventIds]
   );
 
+  const selectedLinkedCoverCount = useMemo(() => {
+    const coverIds = new Set<number>();
+    for (const e of events) {
+      if (!selectedEventIds.has(e.id) || e.event_type !== "RSU_VEST" || !e.rsu_vest_key) continue;
+      const key = e.rsu_vest_key;
+      const pan = e.owner_pan ?? "";
+      const hasSurvivingVest = events.some(
+        (other) =>
+          !selectedEventIds.has(other.id) &&
+          other.event_type === "RSU_VEST" &&
+          other.instrument_id === e.instrument_id &&
+          (other.owner_pan ?? "") === pan &&
+          other.rsu_vest_key === key
+      );
+      if (hasSurvivingVest) continue;
+      for (const other of events) {
+        if (
+          !selectedEventIds.has(other.id) &&
+          other.event_type === "SELL" &&
+          other.instrument_id === e.instrument_id &&
+          (other.owner_pan ?? "") === pan &&
+          other.linked_vest_key === key
+        ) {
+          coverIds.add(other.id);
+        }
+      }
+    }
+    return coverIds.size;
+  }, [events, selectedEventIds]);
+
   const filteredEvents = useMemo(() => {
     if (evFilter === "all") return events;
     return events.filter((e) => {
       const t = e.event_type.toUpperCase();
-      if (evFilter === "buys") return t === "BUY" || t === "SWITCH_IN" || t === "OPENING_LOT" || t === "SGB_ISSUE" || t === "RSU_VEST";
-      if (evFilter === "sells") return t === "SELL" || t === "SWITCH_OUT" || t === "REDEMPTION";
-      if (evFilter === "income") return t === "DIVIDEND" || t === "DIVIDEND_REINVEST" || t === "INTEREST";
-      return !["BUY", "SWITCH_IN", "OPENING_LOT", "SGB_ISSUE", "RSU_VEST", "SELL", "SWITCH_OUT", "REDEMPTION", "DIVIDEND", "DIVIDEND_REINVEST", "INTEREST"].includes(t);
+      if (evFilter === "buys") return BUY_EVENT_TYPES.has(t);
+      if (evFilter === "sells") return SELL_EVENT_TYPES.has(t);
+      if (evFilter === "income") return INCOME_EVENT_TYPES.has(t);
+      return !BUY_EVENT_TYPES.has(t) && !SELL_EVENT_TYPES.has(t) && !INCOME_EVENT_TYPES.has(t);
     });
   }, [events, evFilter]);
 
@@ -144,15 +188,13 @@ export function useHoldingsEvents({
         ),
       },
       {
-        accessorKey: "event_type",
+        id: "event_type",
+        // The filter finds the words on screen and the code in an export.
+        accessorFn: (r) => `${alreadyCounted(r) ? "Already counted" : eventTypeLabel(r.event_type)} ${r.event_type}`,
         header: "Event",
         cell: ({ row }) => {
           const ev = row.original;
-          const alreadyCounted =
-            ev.event_type === "OPENING_LOT" &&
-            ev.statement_units != null &&
-            Number(ev.quantity) === 0;
-          if (alreadyCounted) {
+          if (alreadyCounted(ev)) {
             return (
               <span className="px-1.5 py-0.5 text-2xs font-semibold rounded-badge border whitespace-nowrap border-rule-strong bg-surface-sunken text-ink-muted">
                 Already counted
@@ -166,7 +208,7 @@ export function useHoldingsEvents({
                   ev.event_type
                 )}`}
               >
-                {ev.event_type}
+                {eventTypeLabel(ev.event_type)}
               </span>
               {ev.nps_scheme_change && (
                 <span
@@ -174,6 +216,22 @@ export function useHoldingsEvents({
                   className="px-1.5 py-0.5 text-2xs font-semibold rounded-badge border whitespace-nowrap border-rule-strong bg-surface-sunken text-ink-muted"
                 >
                   NPS scheme change
+                </span>
+              )}
+              {ev.linked_vest_key && (
+                <span
+                  title="Sold to cover tax for linked RSU vest"
+                  className="px-1.5 py-0.5 text-2xs font-semibold rounded-badge border whitespace-nowrap border-rule-strong bg-surface-sunken text-ink-muted"
+                >
+                  Cover sale
+                </span>
+              )}
+              {ev.event_type === "RSU_VEST" && ev.withheld_shares && (
+                <span
+                  title={`${ev.withheld_shares} shares withheld for tax`}
+                  className="px-1.5 py-0.5 text-2xs font-semibold rounded-badge border whitespace-nowrap border-rule-strong bg-surface-sunken text-ink-muted"
+                >
+                  {ev.withheld_shares} withheld
                 </span>
               )}
             </span>
@@ -198,7 +256,7 @@ export function useHoldingsEvents({
         header: "Units",
         cell: ({ row }) => hidesEventUnitsAndPrice(row.original) ? "—" : (
           <span className="inline-flex flex-col items-end">
-            <span>{Number(row.original.quantity).toFixed(4)}</span>
+            <span>{formatUnits(row.original.quantity, 4)}</span>
             {row.original.statement_note && (
               <span className="text-2xs text-ink-muted text-right max-w-[180px] whitespace-normal leading-tight">
                 {row.original.statement_note}
@@ -212,7 +270,12 @@ export function useHoldingsEvents({
         accessorFn: (r) => Number(r.price),
         header: "Price",
         cell: ({ row }) => hidesEventUnitsAndPrice(row.original) ? "—" : (
-          <Money value={row.original.price} privacy={privacy} decimals={2} />
+          <Money
+            value={row.original.price}
+            privacy={privacy}
+            decimals={2}
+            currency={row.original.currency}
+          />
         ),
       },
       {
@@ -233,13 +296,18 @@ export function useHoldingsEvents({
             {alreadyCounted ? (
               <span className="text-ink-muted">—</span>
             ) : partlyAdded || showsEventAmount(ev) ? (
-              <Money value={ev.amount} privacy={privacy} decimals={2} />
+              <Money
+                value={ev.amount}
+                privacy={privacy}
+                decimals={2}
+                currency={ev.currency}
+              />
             ) : (
               <span className="text-ink-muted">—</span>
             )}
             <QualityBadge
               quality={row.original.quality}
-              subject={`${ev.event_type} ${ev.instrument_name} on ${ev.trade_date}`}
+              subject={`${eventTypeLabel(ev.event_type)} ${ev.instrument_name} on ${ev.trade_date}`}
               compact
             />
           </span>
@@ -297,11 +365,16 @@ export function useHoldingsEvents({
         },
       },
     ],
-    [privacy, selectedEventIds, confirmDeleteEvId, actionBusy, onDeleteEvent]
+    [privacy, selectedEventIds]
   );
 
   const editHint = editingEv
-    ? eventEditHint(eventFormValues(editingEv), editDraft, editingEv.instrument_kind)
+    ? eventEditHint(
+        eventFormValues(editingEv),
+        editDraft,
+        editingEv.instrument_kind,
+        editingEv.currency || "INR"
+      )
     : null;
 
   return {
@@ -327,10 +400,12 @@ export function useHoldingsEvents({
     setEditShortfall,
     deleteShortfall,
     setDeleteShortfall,
+    allEvents: events,
     filteredEvents,
     eventColumns,
     editHint,
     selectedHasSchemeChange,
+    selectedLinkedCoverCount,
     onDeleteEvent,
   };
 }

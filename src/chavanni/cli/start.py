@@ -12,7 +12,6 @@ import json
 import logging
 import os
 import re
-import secrets
 import shutil
 import signal
 import socket
@@ -22,7 +21,7 @@ import sys
 import threading
 import time
 import webbrowser
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,8 +36,14 @@ from chavanni.core.db.backup import BackupError, write_checked_backup
 from chavanni.core.db.connect import SCHEMA_VERSION, connect_rw, write_tx
 from chavanni.core.db.migrate import inspect_database, migrate
 from chavanni.core.db.restore import DatabaseAccessLock
+from chavanni.core.install_kind import build_version
 from chavanni.core.log_redaction import redact_text, uvicorn_log_config
-from chavanni.core.permissions import PRIVATE_FILE_MODE, ensure_private_dir, secure_open_file
+from chavanni.core.permissions import (
+    PRIVATE_FILE_MODE,
+    ensure_private_dir,
+    plain_error,
+    secure_open_file,
+)
 from chavanni.web.app import create_app
 from chavanni.web.auth import (
     LOCAL_START_HOST,
@@ -49,21 +54,24 @@ from chavanni.web.auth import (
 from chavanni.web.routes import spa
 from chavanni.web.runtime_state import (
     WEB_LOCK_FILENAME,
+    CrossHostOwnerError,
+    RuntimeClaimError,
     RuntimeHeartbeat,
     RuntimeRecord,
     WebProcessLock,
-    detect_live_cross_host_owner,
+    claim_runtime_session,
+    clear_stale_runtime_record,
     instance_id_hash,
     read_runtime_record,
     remove_runtime_record,
-    remove_stale_runtime_record,
-    runtime_record_path,
-    write_runtime_record,
 )
 
 log = logging.getLogger(__name__)
 
 DEFAULT_START_PORT = 8765
+# When that is busy, the next ones are tried in order, so that the address which connected apps saved
+# is the same at the next start.
+_FALLBACK_START_PORTS = 9
 LAST_STARTED_VERSION_KEY = "_last_started_version"
 PRE_UPGRADE_DIRNAME = "pre-upgrade"
 _IPV6_UNAVAILABLE_ERRNOS = frozenset(
@@ -234,11 +242,42 @@ def check_frontend_built() -> Path:
     return index_path
 
 
+_LOOPBACK_ADDRESSES = ("127.0.0.1", "::1")
+# With these, the address to open is `localhost`.
+_LOCALHOST_BINDS = frozenset({"", "localhost", "0.0.0.0", "::", *_LOOPBACK_ADDRESSES})
+
+
+def port_answers(port: int, host: str = "localhost") -> bool:
+    """Whether a program already takes connections to this port at the address `host` binds.
+
+    macOS lets us bind 127.0.0.1 next to a program that listens on all addresses, and we would then
+    get the connections meant for it.
+    """
+    addresses: set[str] = set(_LOOPBACK_ADDRESSES)
+    if host.strip().lower() not in _LOCALHOST_BINDS:
+        try:
+            found = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except (OSError, UnicodeError):
+            return False  # the server says what is wrong with the address
+        addresses = {str(info[4][0]) for info in found}
+    for address in addresses:
+        # Connecting from the address itself fails if it isn't this computer's, so that a mistyped
+        # host is never contacted.
+        with (
+            contextlib.suppress(OSError),
+            socket.create_connection((address, port), timeout=0.2, source_address=(address, 0)),
+        ):
+            return True
+    return False
+
+
 def _try_bind_port(port: int) -> list[socket.socket] | None:
     """Bind `127.0.0.1:port` and `::1:port` (when IPv6 loopback is available).
 
     Returns bound+listening sockets, or None if the port is already occupied on either IPv4 or IPv6.
     """
+    if port != 0 and port_answers(port):
+        return None
     v4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         if os.name == "posix":
@@ -300,8 +339,9 @@ def bind_loopback_sockets(
     if sockets is not None:
         return DEFAULT_START_PORT, sockets, False
 
-    for _ in range(_EPHEMERAL_BIND_ATTEMPTS):
-        sockets = _try_bind_port(0)
+    next_ports = range(DEFAULT_START_PORT + 1, min(DEFAULT_START_PORT + _FALLBACK_START_PORTS, 65535) + 1)
+    for port in (*next_ports, *([0] * _EPHEMERAL_BIND_ATTEMPTS)):
+        sockets = _try_bind_port(port)
         if sockets is not None:
             actual_port = int(sockets[0].getsockname()[1])
             return actual_port, sockets, True
@@ -432,11 +472,110 @@ def _launch_browser_cmd(cmd: list[str], *, wait_timeout: float = 0.5) -> bool:
     return rc == 0
 
 
+# A desktop file name such as `google-chrome.desktop`. No slash, and it can't start with `-`,
+# so it can't point outside the applications folders or pass as an option to the launcher.
+_DESKTOP_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*\.desktop")
+_BROWSER_LOOKUPS = (
+    ("xdg-settings", "get", "default-web-browser"),
+    ("xdg-mime", "query", "default", "x-scheme-handler/https"),
+    ("xdg-mime", "query", "default", "x-scheme-handler/http"),
+)
+# Searched after $XDG_DATA_HOME and $XDG_DATA_DIRS, which may leave these out.
+_EXTRA_APPLICATION_ROOTS = (
+    "/var/lib/snapd/desktop",
+    "~/.local/share/flatpak/exports/share",
+    "/var/lib/flatpak/exports/share",
+)
+
+
+def _find_desktop_file(desktop_id: str) -> Path | None:
+    """Locate an installed desktop file the way the desktop does: the user's folder, then the rest.
+
+    Relative folders are skipped, as the XDG spec says, and so are folders that can't be read.
+    `~` is expanded only in our own defaults, not in the XDG variables.
+    """
+    home_share = os.environ.get("XDG_DATA_HOME")
+    data_dirs = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+    roots = (
+        Path(home_share) if home_share else Path.home() / ".local/share",
+        *(Path(root) for root in data_dirs.split(":")),
+        *(
+            Path.home() / root.removeprefix("~/") if root.startswith("~/") else Path(root)
+            for root in _EXTRA_APPLICATION_ROOTS
+        ),
+    )
+    for folder in roots:
+        if not folder.is_absolute():
+            continue
+        candidate = folder / "applications" / desktop_id
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _default_browser_desktop_file() -> tuple[str, Path] | None:
+    """The desktop file name and path of the user's default web browser, or None.
+
+    Each lookup is tried in turn and the first answer that names an installed browser wins, so
+    a stale or unusable answer doesn't hide a good one.
+    """
+    for cmd in _BROWSER_LOOKUPS:
+        try:
+            done = subprocess.run(
+                list(cmd),
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=2.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if done.returncode != 0:
+            continue
+        desktop_id = (done.stdout.strip().splitlines() or [""])[0].strip()
+        if not _DESKTOP_ID.fullmatch(desktop_id):
+            continue
+        if (desktop_file := _find_desktop_file(desktop_id)) is not None:
+            return desktop_id, desktop_file
+    return None
+
+
+def _open_in_default_web_browser(target_uri: str) -> bool:
+    """Open `target_uri` with the default web browser, whatever app is set for `text/html`.
+
+    `xdg-open` picks the app for a local `.html` file by its file type, and that can be a
+    different app from the default web browser (issue #350). Tries `gio launch`, then
+    `gtk-launch`. Returns False, so the caller can fall back to `xdg-open`, when the browser or
+    a launcher can't be found or every launch fails.
+    """
+    browser = _default_browser_desktop_file()
+    if browser is None:
+        return False
+    desktop_id, desktop_file = browser
+    for cmd in (
+        ["gio", "launch", str(desktop_file), target_uri],
+        ["gtk-launch", desktop_id, target_uri],
+    ):
+        if not shutil.which(cmd[0]):
+            continue
+        try:
+            if _launch_browser_cmd(cmd):
+                return True
+        except OSError as exc:
+            log.warning("Could not launch %s with %s: %s", desktop_id, cmd[0], exc)
+    return False
+
+
 def open_in_browser(path_or_url: Path | str) -> bool:
     """Open a local handoff HTML file or URL in the user's default desktop browser.
 
     When passed a `Path` to a 0600 handoff file, argv only contains `file:///.../signin-<id>.html`
-    (never the one-time sign-in code).
+    (never the one-time sign-in code). On Linux a `file:` target goes to the default web browser
+    directly; the generic openers choose by file type and may pick another app.
     """
     target_uri = (
         path_or_url.resolve().as_uri() if isinstance(path_or_url, Path) else str(path_or_url)
@@ -446,6 +585,8 @@ def open_in_browser(path_or_url: Path | str) -> bool:
             return _launch_browser_cmd(["open", target_uri])
         if sys.platform == "win32":
             return bool(webbrowser.open(target_uri))
+        if target_uri.startswith("file:") and _open_in_default_web_browser(target_uri):
+            return True
         if shutil.which("xdg-open"):
             return _launch_browser_cmd(["xdg-open", target_uri])
         if shutil.which("gio"):
@@ -463,6 +604,7 @@ def start_mode_config(cfg: Config, port: int) -> Config:
         hostname=LOCAL_START_HOST,
         rp_id=LOCAL_START_HOST,
         allowed_origins=(f"http://{LOCAL_START_HOST}:{port}",),
+        public_origin=None,  # this app answers on this computer only
         cookie_secure=False,
     )
 
@@ -507,21 +649,6 @@ class RuntimeServer(uvicorn.Server):
         return await super().on_tick(counter)
 
 
-def stop_after_ownership_loss(lost: threading.Event, runtime_record: Path) -> None:
-    """Shut down after another instance claimed the runtime record.
-
-    Unix keeps the SIGTERM shutdown it always had. Windows cannot signal itself, so the server
-    polls `lost` and stops cooperatively.
-    """
-    log.critical(
-        "Runtime record %s was claimed by another Chavanni instance; shutting down.",
-        runtime_record,
-    )
-    lost.set()
-    if os.name != "nt":
-        os.kill(os.getpid(), signal.SIGTERM)
-
-
 class _StartUvicornServer(RuntimeServer):
     """Uvicorn server subclass that runs a readiness hook once sockets are accepting traffic."""
 
@@ -531,7 +658,8 @@ class _StartUvicornServer(RuntimeServer):
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
         await super().startup(sockets=sockets)
-        if self.started:
+        # They may have quit in the meantime: don't open a page that is about to stop working.
+        if self.started and not self.should_exit:
             self._on_ready()
 
 
@@ -555,6 +683,24 @@ def _mint_and_open_browser(cfg: Config, *, instance_id: str, url: str) -> bool:
     return True
 
 
+@contextlib.contextmanager
+def _exit_cleanly_on_sigterm() -> Iterator[None]:
+    """Let `finally` blocks run when the desktop app stops us before the server handles signals."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def stop(_signum: int, _frame: object) -> None:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # a second one must not cut the clean-up short
+        raise SystemExit(0)
+
+    previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def run_start_command(
     cfg: Config,
     *,
@@ -569,22 +715,23 @@ def run_start_command(
     """Run `chavanni start` (or reopen an already-running local start instance)."""
     emitter = _StatusEmitter(status_fd)
     try:
-        return _run_start_command_inner(
-            cfg,
-            port=port,
-            log_file=log_file,
-            no_browser=no_browser,
-            desktop_pipe=desktop_pipe,
-            reopen_only=reopen_only,
-            emitter=emitter,
-            held_db_lock=held_db_lock,
-        )
+        with _exit_cleanly_on_sigterm():
+            return _run_start_command_inner(
+                cfg,
+                port=port,
+                log_file=log_file,
+                no_browser=no_browser,
+                desktop_pipe=desktop_pipe,
+                reopen_only=reopen_only,
+                emitter=emitter,
+                held_db_lock=held_db_lock,
+            )
     except SystemExit as exc:
         if exc.code and desktop_pipe:
             emitter.emit({"event": "error", "message": "Server startup failed. Check the server log."})
         raise
     except Exception as exc:
-        emitter.emit({"event": "error", "message": str(exc)})
+        emitter.emit({"event": "error", "message": plain_error(exc)})
         raise
     finally:
         emitter.close()
@@ -625,9 +772,12 @@ def _run_start_command_inner(
             if record.status == "starting":
                 record = _wait_for_ready_record(cfg, record)
             if verify_running_start_instance(record, cfg=cfg):
-                if inspect_database(cfg.db_path).version < SCHEMA_VERSION:
+                if (
+                    record.version != build_version()
+                    or inspect_database(cfg.db_path).version < SCHEMA_VERSION
+                ):
                     raise StartError(
-                        "An older version of Chavanni is still running. Choose Quit Chavanni from "
+                        "Another version of Chavanni is still running. Choose Quit Chavanni from "
                         "its icon (or press Ctrl+C in its terminal), then open Chavanni again. "
                         "If you can't find it, restart your computer."
                     )
@@ -679,58 +829,29 @@ def _run_start_command_inner(
     try:
         if desktop_pipe:
             control = _DesktopControl()
-        rt_path = runtime_record_path(cfg)
         try:
-            snap_stat: os.stat_result | None = os.lstat(rt_path)
-        except FileNotFoundError:
-            snap_stat = None
-        existing = read_runtime_record(cfg)
-        if existing is not None and detect_live_cross_host_owner(cfg, existing):
+            clear_stale_runtime_record(cfg)
+            initial_record, heartbeat = claim_runtime_session(
+                cfg,
+                mode="start",
+                host=LOCAL_START_HOST,
+                port=port or DEFAULT_START_PORT,
+                version=build_version(),
+                on_tick=lambda: sweep_handoff_files(cfg.locks_dir, max_age_seconds=90.0),
+                owner_log=log,
+                ownership_lost=ownership_lost,
+            )
+        except CrossHostOwnerError as exc:
             raise StartError(
                 "Chavanni appears to be running on this data folder from another host/container "
-                f"({existing.hostname}, mode={existing.mode}). Stop it before running "
+                f"({exc.record.hostname}, mode={exc.record.mode}). Stop it before running "
                 "`chavanni start`."
-            )
-        if existing is not None or snap_stat is not None:
-            if not remove_stale_runtime_record(
-                cfg,
-                snap_stat,
-                existing.instance_id if existing is not None else None,
-            ):
-                raise StartError(
-                    "Another Chavanni process just claimed this data folder. Try again in a moment."
-                )
-
-        instance_id = secrets.token_hex(16)
-        now_iso = datetime.now(UTC).isoformat()
-        initial_record = RuntimeRecord(
-            mode="start",
-            status="starting",
-            pid=os.getpid(),
-            host=LOCAL_START_HOST,
-            port=port or DEFAULT_START_PORT,
-            hostname=socket.gethostname(),
-            started_at=now_iso,
-            updated_at=now_iso,
-            instance_id=instance_id,
-        )
-        try:
-            write_runtime_record(cfg, initial_record, exclusive=True)
-        except FileExistsError as exc:
+            ) from None
+        except RuntimeClaimError as exc:
             raise StartError(
                 "Another Chavanni process just claimed this data folder. Try again in a moment."
             ) from exc
-
-        def _on_ownership_lost() -> None:
-            stop_after_ownership_loss(ownership_lost, rt_path)
-
-        heartbeat = RuntimeHeartbeat(
-            cfg,
-            initial_record,
-            on_tick=lambda: sweep_handoff_files(cfg.locks_dir, max_age_seconds=90.0),
-            on_ownership_lost=_on_ownership_lost,
-        )
-        heartbeat.start()
+        instance_id = initial_record.instance_id
 
         emitter.emit(
             {

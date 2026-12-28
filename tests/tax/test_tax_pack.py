@@ -33,6 +33,7 @@ from chavanni.core.tax.pack import (
 from chavanni.core.tax.rules import RULES_DISCLAIMER
 from chavanni.web.app import create_app
 from chavanni.web.auth import create_session, session_cookie_name
+from tests.support.statement_import_helpers import HDFC, demat_cas_model, import_file, setup
 from tests.tax.test_tax_cases import (
     _case_fys,
     _plain_unit,
@@ -164,7 +165,7 @@ def test_pack_totals_match_tax_api_for_all_demo_pans_and_all_years_with_data(tmp
             assert "2026-12-18 11:30:00 IST" in summary
             assert gains["tax_pack_missing_count"] > 0 if incomplete else gains["tax_pack_missing_count"] == 0
             # Every printed page/section carries the status line.
-            for chunk in summary.split('<section class="sheet">')[1:]:
+            for chunk in summary.split('<section class="sheet')[1:]:
                 assert ("Incomplete" in chunk) if incomplete else ("Complete" in chunk)
 
             totals = _totals(zf.read("tax_totals.csv").decode("utf-8"))
@@ -579,6 +580,22 @@ def test_pack_for_a_person_with_nothing_at_all_is_complete(tmp_path: Path) -> No
     assert accounts == []
 
 
+def test_each_statement_in_the_pack_keeps_its_own_date(tmp_path: Path) -> None:
+    cfg, conn = setup(tmp_path)
+    statement_dates = ["2025-06-30", "2025-09-30", "2025-12-31"]
+    for day in statement_dates:
+        cas = demat_cas_model(day, [{"equities": [(HDFC, "HDFC BANK LTD", 10, 1000)]}])
+        import_file(conn, cfg, {"name": f"{day}.pdf", "raw": f"%PDF {day}".encode(), "cas": cas})
+    ledger = load_ledger(conn)
+    conn.close()
+    gains = realized_gains(ledger, "2025-26", PAN_A)
+    income = compute_income(ledger, "2025-26", pan=PAN_A)
+    zf = _open_zip(build_tax_pack(ledger=ledger, gains=gains, income=income).zip_bytes)
+    _h, accounts = _csv_parts(zf.read("accounts_and_statements.csv").decode("utf-8"))
+    assert [row["Coverage End"] for row in accounts] == statement_dates
+    assert [row["Statement Date"] for row in accounts] == statement_dates
+
+
 def test_pack_for_a_ledger_with_a_merger(tmp_path: Path) -> None:
     case, loaded = _pack_for_case(
         Path(__file__).resolve().parents[1] / "fixtures" / "tax_cases" / "merger-cost-and-holding.json",
@@ -839,6 +856,7 @@ def test_summary_keeps_names_periods_and_rule_dates(tmp_path: Path) -> None:
             inst = world.instrument(kind="equity", name=name, isin=f"INE000A0107{n}")
             world.buy(world.acc_a, inst, "2024-05-01", "10", "1000")
             world.sell(world.acc_a, inst, "2025-06-01", "10", "1500")
+        world.event(world.acc_a, inst, "DIVIDEND", "2025-12-20", "0", "50")
         ledger = load_ledger(world.conn, as_of=date(2026, 12, 18))
         rep = replay_lots(ledger)
         gains = realized_gains(ledger, "2025-26", WORLD_PAN, replay=rep)
@@ -933,8 +951,8 @@ def _assert_pack_unknown_matches_api(result, gains_api: dict, *, fd) -> None:
                 assert "LTCG 112A" in summary
     # No unknown tax printed as a paisa zero on the cover's totals table.
     if "estimated_total_tax" in unknown:
-        assert "Estimated total capital-gains tax</td><td class=\"num\">0.00" not in summary
-        assert "LTCG 112A</td><td class=\"num\">0.00" not in summary
+        assert "Estimated total capital-gains tax</td><td class=\"num\">unknown" in summary
+        assert "LTCG 112A</td><td class=\"num\">₹0.00" not in summary
 
 
 def test_pack_unknown_figures_match_api_for_every_tax_example(tmp_path: Path) -> None:
@@ -1017,6 +1035,7 @@ def test_pack_unknown_figures_for_extra_people(tmp_path: Path) -> None:
         inst = world.instrument(kind="nps", name="NPS Scheme E", isin=None)
         world.event(world.acc_a, inst, "BUY", "2025-04-10", "100", "2000")
         world.event(world.acc_a, inst, "WITHDRAWAL", "2026-05-10", "10", "250")
+        world.event(world.acc_a, inst, "WITHDRAWAL", "2026-06-10", "10", "250", fees="2")
         ledger = load_ledger(world.conn, as_of=date(2026, 12, 18))
         rep = replay_lots(ledger)
         gains = realized_gains(ledger, "2026-27", WORLD_PAN, replay=rep)
@@ -1029,6 +1048,13 @@ def test_pack_unknown_figures_for_extra_people(tmp_path: Path) -> None:
         assert gains_api["tax_quality"]["state"] == "unknown"
         assert any(r["status"] == "nps_tax_unsupported" for r in gains_api["incomplete_rows"])
         _assert_pack_unknown_matches_api(result, gains_api, fd="nps")
+        _header, left = _csv_parts(
+            _open_zip(result.zip_bytes).read("sales_left_out.csv").decode("utf-8")
+        )
+        assert {r["Sale Date"]: r["Transfer Expenses"] for r in left} == {
+            "2026-05-10": "unknown",
+            "2026-06-10": "2.00",
+        }
     finally:
         world.conn.close()
 

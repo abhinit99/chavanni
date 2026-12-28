@@ -1,9 +1,9 @@
 import React, { useRef, useState } from "react";
 import importCsvTemplate from "../assets/chavanni_import_template.csv?raw";
 import { ApiError } from "../lib/api";
-import { maskPanText } from "../lib/pan";
+import { downloadBlob } from "../lib/download";
+import { maskPanText, PAN_PATTERN } from "../lib/pan";
 import {
-  PAN_PATTERN,
   batchMissingPoints,
   cardKey,
   choicesForFile,
@@ -19,57 +19,27 @@ import {
   type UnknownFileDetail,
 } from "../lib/inbox";
 
-function recipeAmbiguousFromError(err: unknown): RecipeAmbiguousDetail | null {
+function apiErrorDetail<T>(err: unknown, code: string): T | null {
   if (!(err instanceof ApiError)) return null;
   const detail = err.detail;
-  if (
-    detail &&
-    typeof detail === "object" &&
-    (detail as { code?: string }).code === "recipe_ambiguous"
-  ) {
-    return detail as RecipeAmbiguousDetail;
+  if (detail && typeof detail === "object" && (detail as { code?: unknown }).code === code) {
+    return detail as T;
   }
   return null;
 }
 
-function unknownFileFromError(err: unknown): UnknownFileDetail | null {
-  if (!(err instanceof ApiError)) return null;
-  const detail = err.detail;
-  if (
-    detail &&
-    typeof detail === "object" &&
-    (detail as { code?: string }).code === "unknown_file"
-  ) {
-    return detail as UnknownFileDetail;
-  }
-  return null;
-}
-
-function mappingOfferFromError(err: unknown): ColumnMappingSuggestedDetail | null {
-  if (!(err instanceof ApiError)) return null;
-  const detail = err.detail;
-  if (
-    detail &&
-    typeof detail === "object" &&
-    (detail as { code?: string }).code === "column_mapping_suggested"
-  ) {
-    return detail as ColumnMappingSuggestedDetail;
-  }
-  return null;
-}
-
-function previewOutdatedFromError(err: unknown): boolean {
-  if (!(err instanceof ApiError)) return false;
-  const detail = err.detail;
-  return !!detail && typeof detail === "object" && (detail as { code?: string }).code === "preview_outdated";
-}
+const recipeAmbiguousFromError = (err: unknown) =>
+  apiErrorDetail<RecipeAmbiguousDetail>(err, "recipe_ambiguous");
+const unknownFileFromError = (err: unknown) =>
+  apiErrorDetail<UnknownFileDetail>(err, "unknown_file");
+const mappingOfferFromError = (err: unknown) =>
+  apiErrorDetail<ColumnMappingSuggestedDetail>(err, "column_mapping_suggested");
+const previewOutdatedFromError = (err: unknown) =>
+  apiErrorDetail<unknown>(err, "preview_outdated") !== null;
 
 function ownerConflictFromError(err: unknown): { accountKey: string | null; message: string } | null {
-  if (!(err instanceof ApiError)) return null;
-  const detail = err.detail;
-  if (!detail || typeof detail !== "object") return null;
-  const d = detail as { code?: unknown; account_key?: unknown; message?: unknown };
-  if (d.code !== "owner_conflict" || typeof d.message !== "string") return null;
+  const d = apiErrorDetail<{ account_key?: unknown; message?: unknown }>(err, "owner_conflict");
+  if (!d || typeof d.message !== "string") return null;
   return {
     accountKey: typeof d.account_key === "string" ? d.account_key : null,
     message: d.message,
@@ -117,6 +87,7 @@ function samePreviewRow(oldRow: PreviewDiff, newRow: PreviewDiff): boolean {
     oldRow.quantity === newRow.quantity &&
     oldRow.price === newRow.price &&
     oldRow.amount === newRow.amount &&
+    (oldRow.currency ?? "INR") === (newRow.currency ?? "INR") &&
     oldRow.fees === newRow.fees
   );
 }
@@ -241,6 +212,7 @@ export function useInboxImport({
   const [accountOverrides, setAccountOverrides] = useState<Record<string, number>>({});
   const [panBeforeLink, setPanBeforeLink] = useState<Record<string, string>>({});
   const [commitResult, setCommitResult] = useState<string | null>(null);
+  const [commitWarnings, setCommitWarnings] = useState<string[]>([]);
   const [manualCommits, setManualCommits] = useState<ContributedFormatContext[]>([]);
   const dismissManualCommit = (importFileId: number) =>
     setManualCommits((prev) => prev.filter((c) => c.importFileId !== importFileId));
@@ -252,11 +224,11 @@ export function useInboxImport({
   const [error, setError] = useState<string | null>(null);
   const [runningJob, setRunningJob] = useState<string | null>(null);
   const [guideOpen, setGuideOpen] = useState(false);
-  const [confirmReverseId, setConfirmReverseId] = useState<number | null>(null);
   // What the last undo did: counts, what it decided where nobody was asked, and the note that
   // people/accounts/instruments it created stay.
   const [undoResult, setUndoResult] = useState<UndoResult | null>(null);
   const [confirmLostEdits, setConfirmLostEdits] = useState(false);
+  const [confirmForeignRupees, setConfirmForeignRupees] = useState(false);
   // One number for all files and choices (PAN, links, matching). Every change raises it, and a
   // preview answer is applied only when it was made for the current number.
   const [previewStateVersion, setPreviewStateVersion] = useState(0);
@@ -337,7 +309,8 @@ export function useInboxImport({
     job: Pick<RefreshJob, "panMap" | "accountOverrides" | "password" | "sourceKind">
   ): FormData => {
     const fd = new FormData();
-    if (item.rereadImportId == null) {
+    // A reread sends the file only when the person gave it; otherwise the saved copy is read.
+    if (item.rereadImportId == null || item.file.size > 0) {
       fd.append("file", item.file);
     }
     const pw = item.rereadImportId != null ? item.rereadPassword ?? job.password : job.password;
@@ -376,6 +349,9 @@ export function useInboxImport({
         fd.append("account_overrides", JSON.stringify(links));
       }
     }
+    if (item.instrumentAnswers && Object.keys(item.instrumentAnswers).length > 0) {
+      fd.append("instrument_answers", JSON.stringify(item.instrumentAnswers));
+    }
     if (item.rereadImportId != null) {
       fd.append("use_saved_choices", "false");
       fd.append("conflict_resolutions", JSON.stringify(item.conflictResolutions));
@@ -405,6 +381,7 @@ export function useInboxImport({
     );
     // The list of hand edits that would be lost can change, so an earlier tick doesn't count.
     setConfirmLostEdits(false);
+    setConfirmForeignRupees(false);
     const patched: Record<string, ImportPreviewResponse> = {};
     const failed: Record<
       string,
@@ -444,14 +421,11 @@ export function useInboxImport({
             for (const acc of res.unconfirmed_accounts) {
               const key = cardKey(acc);
               if (key in workingPanMap) continue;
-              // Another person's account: the owner must be picked, never filled in (#150).
+              // Another person's account, or a file with no PAN: the owner must be picked, never filled in.
               const candidate =
                 acc.owner_conflict || acc.owner_choice_required
                   ? ""
-                  : acc.existing_pan ||
-                    acc.detected_pan ||
-                    acc.confirmed_pan ||
-                    (latestRef.current.pans.length === 1 ? latestRef.current.pans[0].pan : "");
+                  : acc.existing_pan || acc.detected_pan || acc.confirmed_pan || "";
               workingPanMap[key] = candidate;
               const knownPan = latestRef.current.pans.some((p) => p.pan === candidate);
               if (
@@ -860,7 +834,7 @@ export function useInboxImport({
   // A re-read shows the units before and after, which depend on every answer: work them out again.
   const setAnswers = (
     itemId: string,
-    answers: Partial<Pick<BatchItem, "conflictResolutions" | "depositoryAnswers">>
+    answers: Partial<Pick<BatchItem, "conflictResolutions" | "depositoryAnswers" | "instrumentAnswers">>
   ) => {
     if (latestRef.current.committing) return;
     const next = latestRef.current.batchItems.map((it) =>
@@ -869,15 +843,19 @@ export function useInboxImport({
             ...it,
             conflictResolutions: { ...it.conflictResolutions, ...answers.conflictResolutions },
             depositoryAnswers: { ...it.depositoryAnswers, ...answers.depositoryAnswers },
+            instrumentAnswers: { ...(it.instrumentAnswers ?? {}), ...answers.instrumentAnswers },
             answerNotice: null,
           }
         : it
     );
     latestRef.current.batchItems = next;
+    const instrumentChanged = Boolean(
+      answers.instrumentAnswers && Object.keys(answers.instrumentAnswers).length > 0
+    );
     const rereadChanged = next.some((it) => it.id === itemId && it.rereadImportId != null);
-    if (rereadChanged) bumpPreviewState();
+    if (rereadChanged || instrumentChanged) bumpPreviewState();
     setBatchItems(next);
-    if (rereadChanged) {
+    if (rereadChanged || instrumentChanged) {
       void repreviewWithPanMap(latestRef.current.panMap, latestRef.current.accountOverrides, next);
     }
   };
@@ -906,10 +884,12 @@ export function useInboxImport({
     setDiffFilter({});
     setError(null);
     setCommitResult(null);
+    setCommitWarnings([]);
     setAccountOverrides({});
     setPanBeforeLink({});
     setAccountErrors({});
     setConfirmLostEdits(false);
+    setConfirmForeignRupees(false);
     setStepText(null);
   };
 
@@ -924,6 +904,7 @@ export function useInboxImport({
     setExpandedIds({});
     setError(null);
     setCommitResult(null);
+    setCommitWarnings([]);
     setStepText(null);
   };
 
@@ -947,8 +928,10 @@ export function useInboxImport({
     setPanBeforeLink({});
     setAccountErrors({});
     setConfirmLostEdits(false);
+    setConfirmForeignRupees(false);
     setError(null);
     setCommitResult(null);
+    setCommitWarnings([]);
     setStepText(null);
   };
 
@@ -971,12 +954,11 @@ export function useInboxImport({
     const filled = { panMap: {} as Record<string, string>, customPan: {} as Record<string, boolean> };
     for (const acc of res.unconfirmed_accounts) {
       const key = cardKey(acc);
-      // Another person's account: the owner must be picked, never filled in (#150).
+      // Another person's account, or a file with no PAN: the owner must be picked, never filled in.
       const pan =
         acc.owner_conflict || acc.owner_choice_required
           ? ""
-          : panMap[key] ??
-            (acc.existing_pan || acc.detected_pan || (pans.length === 1 ? pans[0].pan : ""));
+          : panMap[key] ?? (acc.existing_pan || acc.detected_pan || "");
       filled.panMap[key] = pan;
       if (pan && pans.length > 0 && !(key in panMap) && !pans.some((p) => p.pan === pan)) {
         filled.customPan[key] = true;
@@ -1134,9 +1116,7 @@ export function useInboxImport({
           const candidate =
             acc.owner_conflict || acc.owner_choice_required
               ? ""
-              : acc.existing_pan ||
-                acc.detected_pan ||
-                (pans.length === 1 ? pans[0].pan : "");
+              : acc.existing_pan || acc.detected_pan || "";
           nextPan[cardKey(acc)] = candidate;
           if (candidate && pans.length > 0 && !pans.some((p) => p.pan === candidate)) {
             nextCustom[cardKey(acc)] = true;
@@ -1176,6 +1156,7 @@ export function useInboxImport({
         setCustomPanAccounts((prev) => ({ ...nextCustom, ...prev }));
       }
       setConfirmLostEdits(false);
+      setConfirmForeignRupees(false);
       await repreviewOtherBatchItems(itemId, version, mergedPanMap);
       setStepText(`Ready to review (${maskPanText(target.fileName ?? target.file.name)})`);
       completed = true;
@@ -1289,6 +1270,7 @@ export function useInboxImport({
       setPanMap((prev) => ({ ...prev, ...filled.panMap }));
       setCustomPanAccounts((prev) => ({ ...filled.customPan, ...prev }));
       setConfirmLostEdits(false);
+      setConfirmForeignRupees(false);
       // Other previews may have been made before this matching change raised the state number;
       // ask again with the same choices so the whole batch carries the current number.
       await repreviewOtherBatchItems(itemId, version, mergedPanMap);
@@ -1410,13 +1392,11 @@ export function useInboxImport({
 
           for (const acc of res.unconfirmed_accounts) {
             if (!(cardKey(acc) in nextPanMap)) {
-              // Another person's account: the owner must be picked, never filled in (#150).
+              // Another person's account, or a file with no PAN: the owner must be picked, never filled in.
               const candidate =
                 acc.owner_conflict || acc.owner_choice_required
                   ? ""
-                  : acc.existing_pan ||
-                    acc.detected_pan ||
-                    (previewPans.length === 1 ? previewPans[0].pan : "");
+                  : acc.existing_pan || acc.detected_pan || "";
               nextPanMap[cardKey(acc)] = candidate;
               if (candidate && previewPans.length > 0 && !previewPans.some((p) => p.pan === candidate)) {
                 nextCustomPan[cardKey(acc)] = true;
@@ -1490,6 +1470,7 @@ export function useInboxImport({
       setAccountOverrides({});
       setPanBeforeLink({});
       setConfirmLostEdits(false);
+      setConfirmForeignRupees(false);
       const ready = results.filter((r) => r.preview !== null).length;
       const failed = results.length - ready;
       setStepText(
@@ -1505,7 +1486,8 @@ export function useInboxImport({
     }
   };
 
-  const startReread = async (importId: number, rereadPassword?: string) => {
+  /** `file` is the imported file itself, for when the app keeps no saved copy to read. */
+  const startReread = async (importId: number, rereadPassword?: string, file?: File) => {
     bumpPreviewState();
     const version = previewStateVersionRef.current;
     beginPreview();
@@ -1514,6 +1496,7 @@ export function useInboxImport({
     setAccountErrors({});
     try {
       const fd = new FormData();
+      if (file) fd.append("file", file);
       if (rereadPassword) fd.append("password", rereadPassword);
       const res = await onRereadImport(importId, fd);
       if (version !== previewStateVersionRef.current) return res;
@@ -1554,7 +1537,7 @@ export function useInboxImport({
       const rereadUsedRecipe = !!(res.recipe || rereadMapping?.used_recipe);
       const item: BatchItem = {
         id,
-        file: new File([], res.filename),
+        file: file ?? new File([], res.filename),
         fileName: res.filename,
         preview: res,
         previewVersion: version,
@@ -1595,6 +1578,7 @@ export function useInboxImport({
       setAccountOverrides(rereadOverrides);
       setPanBeforeLink({});
       setConfirmLostEdits(false);
+      setConfirmForeignRupees(false);
       setDiffFilter({});
       setStepText("Ready to review (1 file)");
       setPreviewFocusTick((n) => n + 1);
@@ -1634,9 +1618,11 @@ export function useInboxImport({
     }
     if (batchMissingPoints(batchItems, panMap, accountOverrides, accountErrors).length > 0) return;
     if (lostEditMessages.length > 0 && !confirmLostEdits) return;
+    if (needsForeignRupeeConfirmation) return;
 
     setError(null);
     setCommitResult(null);
+    setCommitWarnings([]);
     latestRef.current.committing = true;
     setCommitting(true);
     let totalInserted = 0;
@@ -1649,10 +1635,31 @@ export function useInboxImport({
     let waitingFiles = 0;
     const waitingIds = new Set<string>();
     const outdated: number[] = [];
+    const collectedWarnings: string[] = [];
+    const seenWarnings = new Set<string>();
     const updated = [...batchItems];
 
+    // Commit non-cash files before E*TRADE Cash files that are waiting on a USD holding so
+    // BenefitHistory creates the holding first and Cash auto-re-previews cleanly in any drop order.
+    const deferredCashIndices: number[] = [];
+    const primaryIndices: number[] = [];
+    for (let i = 0; i < updated.length; i++) {
+      const it = updated[i];
+      const hasDeferredHolding =
+        it.preview?.source_kind === "etrade_cash_transactions" &&
+        (it.preview.instrument_questions ?? []).some(
+          (q) => q.blocking === false && !it.instrumentAnswers?.[q.instrument_key]
+        );
+      if (hasDeferredHolding) {
+        deferredCashIndices.push(i);
+      } else {
+        primaryIndices.push(i);
+      }
+    }
+    const commitOrder = [...primaryIndices, ...deferredCashIndices];
+
     try {
-      for (let i = 0; i < updated.length; i++) {
+      for (const i of commitOrder) {
         const item = updated[i];
         if (
           !item.preview ||
@@ -1676,7 +1683,9 @@ export function useInboxImport({
             item.depositoryAnswers,
             choicesForFile(item.preview, accountOverrides),
             confirmLostEdits,
-            true
+            true,
+            item.instrumentAnswers,
+            confirmForeignRupees
           );
           updated[i] = { ...item, commitResult: res, commitError: null, previewNotice: null };
           totalInserted += res.inserted_events;
@@ -1684,6 +1693,13 @@ export function useInboxImport({
           totalSnapshots += res.inserted_snapshots;
           totalSettled += (res.settled_events ?? 0) + (res.settled_stored_rows ?? 0);
           succeededFiles += 1;
+          for (const rawWarn of res.warnings ?? []) {
+            const clean = maskPanText(rawWarn).trim();
+            if (clean && !seenWarnings.has(clean)) {
+              seenWarnings.add(clean);
+              collectedWarnings.push(clean);
+            }
+          }
           if (res.already_imported) {
             alreadyImportedFiles += 1;
           } else if (
@@ -1734,7 +1750,7 @@ export function useInboxImport({
           const current = updated[i].preview;
           if (!current) continue;
           const fd = new FormData();
-          if (updated[i].rereadImportId == null) {
+          if (updated[i].rereadImportId == null || updated[i].file.size > 0) {
             fd.append("file", updated[i].file);
           }
           const pw =
@@ -1764,6 +1780,12 @@ export function useInboxImport({
           if (Object.keys(links).length > 0) {
             fd.append("account_overrides", JSON.stringify(links));
           }
+          if (
+            updated[i].instrumentAnswers &&
+            Object.keys(updated[i].instrumentAnswers!).length > 0
+          ) {
+            fd.append("instrument_answers", JSON.stringify(updated[i].instrumentAnswers));
+          }
           if (updated[i].rereadImportId != null) {
             fd.append("use_saved_choices", "false");
             fd.append("conflict_resolutions", JSON.stringify(updated[i].conflictResolutions));
@@ -1787,7 +1809,7 @@ export function useInboxImport({
             previewNotice:
               succeededFiles > 0
                 ? "A file you just imported changed what this one adds. Check it and press Commit again."
-                : "Your records changed after this preview. Check the new one and press Commit again.",
+                : "The first preview was too old or your records changed, so the file was read again. Check it and press Commit again.",
           };
           waitingIds.add(updated[i].id);
           waitingFiles += 1;
@@ -1808,6 +1830,7 @@ export function useInboxImport({
         if (onBatchComplete) {
           await onBatchComplete();
         }
+        setCommitWarnings(collectedWarnings);
         const unreadable = batchItems
           .filter((it) => !it.preview && it.error !== null)
           .map((it) => it.fileName ?? it.file.name);
@@ -1857,6 +1880,7 @@ export function useInboxImport({
         );
         setAccountErrors({});
         setConfirmLostEdits(false);
+        setConfirmForeignRupees(false);
       } else {
         setFiles([]);
         if (fileInputRef.current) {
@@ -1868,6 +1892,7 @@ export function useInboxImport({
         setPanBeforeLink({});
         setAccountErrors({});
         setConfirmLostEdits(false);
+        setConfirmForeignRupees(false);
       }
       setStepText(null);
     } finally {
@@ -1878,12 +1903,7 @@ export function useInboxImport({
 
   const downloadCsvTemplate = () => {
     const blob = new Blob([importCsvTemplate], { type: "text/csv;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "chavanni_import_template.csv";
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadBlob(blob, "chavanni_import_template.csv");
   };
 
   const mergedAccounts = (() => {
@@ -1913,6 +1933,14 @@ export function useInboxImport({
     (it) => it.preview?.reread?.lost_edits.map((edit) => edit.message) ?? []
   );
   const needsLostEditConfirmation = lostEditMessages.length > 0 && !confirmLostEdits;
+  const foreignRupeeInstruments = Array.from(
+    new Set(
+      committableItems.flatMap((it) => it.preview?.foreign_isin_instruments ?? [])
+    )
+  );
+  const needsForeignRupeeConfirmation =
+    committableItems.some((it) => it.preview?.foreign_isin_rupee_confirmation_needed) &&
+    !confirmForeignRupees;
   const rereadNothingChanges =
     committableItems.length > 0 &&
     committableItems.every((it) => it.preview?.reread?.nothing_changes === true);
@@ -1984,7 +2012,6 @@ export function useInboxImport({
 
   return {
     files,
-    setFiles,
     dragActive,
     setDragActive,
     fileInputRef,
@@ -1994,21 +2021,19 @@ export function useInboxImport({
     setSourceKind: updateSourceKind,
     stepText,
     batchItems,
-    setBatchItems,
     expandedIds,
     setExpandedIds,
     diffFilter,
     setDiffFilter,
     panMap,
-    setPanMap,
     accountErrors,
     customPanAccounts,
     setCustomPanAccounts,
     revealedPanInputs,
     setRevealedPanInputs,
     accountOverrides,
-    setAccountOverrides,
     commitResult,
+    commitWarnings,
     manualCommits,
     dismissManualCommit,
     dismissAllManualCommits,
@@ -2018,7 +2043,6 @@ export function useInboxImport({
     committing,
     previewReady,
     refreshPending,
-    previewStateVersion,
     hasOutdatedPreview,
     commitBlockedReason,
     error,
@@ -2027,14 +2051,16 @@ export function useInboxImport({
     setRunningJob,
     guideOpen,
     setGuideOpen,
-    confirmReverseId,
-    setConfirmReverseId,
     undoResult,
     setUndoResult,
     confirmLostEdits,
     setConfirmLostEdits,
     lostEditMessages,
     needsLostEditConfirmation,
+    confirmForeignRupees,
+    setConfirmForeignRupees,
+    foreignRupeeInstruments,
+    needsForeignRupeeConfirmation,
     rereadNothingChanges,
     rereadHasChanges,
     repreviewWithPanMap,

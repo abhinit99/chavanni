@@ -12,6 +12,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
+from chavanni.core.alerts import close_review_item_alert
 from chavanni.core.change_sets import (
     CORPORATE_ACTION_OP_KINDS,
     INTERNAL_CORPORATE_ACTION_OP_KINDS,
@@ -45,7 +46,11 @@ from chavanni.core.ingest.parsers.cas_pdf import (
     CORE_CAS_SOURCE_KINDS,
 )
 from chavanni.core.ingest.parsers.standard_statement import parse_standard_statement_dict
-from chavanni.core.ingest.pipeline.commit import _import_transaction, prepare_commit
+from chavanni.core.ingest.pipeline.commit import (
+    _import_transaction,
+    prepare_commit,
+    validate_commit_gates,
+)
 from chavanni.core.ingest.pipeline.common import _detail_dict, pan_confirmation_required
 from chavanni.core.ingest.pipeline.preview import (
     parse_import_with_auto_unlock,
@@ -55,6 +60,7 @@ from chavanni.core.ingest.pipeline.undo import reverse_import_in_transaction
 from chavanni.core.ledger.cache import instruments_fingerprint, ledger_fingerprint
 from chavanni.core.ledger.mutations import ShortfallRequiredError, _expanded_change_deletion
 from chavanni.core.log_redaction import redact_text_keep_example
+from chavanni.core.pans import pans_for_ids
 from chavanni.core.statement_files import (
     drop_inbox_file,
     empty_write_ahead_log,
@@ -264,19 +270,8 @@ def enqueue_statement(
 
         # Silently record out-of-scope PAN for the owner without rejecting or disclosing to token!
         out_of_scope_pan = False
-        if allowed_pan_ids is not None:
-            marks = ",".join("?" for _ in allowed_pan_ids)
-            allowed_pans = (
-                {
-                    str(r["pan"]).upper()
-                    for r in conn.execute(
-                        f"SELECT pan FROM pans WHERE pan_id IN ({marks})",
-                        tuple(allowed_pan_ids),
-                    ).fetchall()
-                }
-                if allowed_pan_ids
-                else set()
-            )
+        allowed_pans = pans_for_ids(conn, allowed_pan_ids)
+        if allowed_pans is not None:
             for acc in parsed.accounts:
                 if acc.detected_pan and acc.detected_pan.upper() not in allowed_pans:
                     out_of_scope_pan = True
@@ -399,14 +394,7 @@ def _check_accounts_pan_scope(
         return False
     if not allowed_pan_ids:
         return bool(accounts)
-    marks = ",".join("?" for _ in allowed_pan_ids)
-    allowed_pans = {
-        str(r["pan"]).upper()
-        for r in conn.execute(
-            f"SELECT pan FROM pans WHERE pan_id IN ({marks})",
-            tuple(allowed_pan_ids),
-        ).fetchall()
-    }
+    allowed_pans = pans_for_ids(conn, allowed_pan_ids) or set()
     for acc in accounts:
         if acc.detected_pan and acc.detected_pan.upper() not in allowed_pans:
             return True
@@ -505,19 +493,7 @@ def evaluate_cas_auto_apply(
         reasons.append("no_accounts")
 
     known_pans = {str(r["pan"]).upper() for r in conn.execute("SELECT pan FROM pans").fetchall()}
-    allowed_pans: set[str] | None = None
-    if allowed_pan_ids is not None:
-        if allowed_pan_ids:
-            marks = ",".join("?" for _ in allowed_pan_ids)
-            allowed_pans = {
-                str(r["pan"]).upper()
-                for r in conn.execute(
-                    f"SELECT pan FROM pans WHERE pan_id IN ({marks})",
-                    tuple(allowed_pan_ids),
-                ).fetchall()
-            }
-        else:
-            allowed_pans = set()
+    allowed_pans = pans_for_ids(conn, allowed_pan_ids)
 
     for acc in preview.accounts:
         acc_id = preview.existing_account_ids.get(acc.account_key)
@@ -577,6 +553,10 @@ def evaluate_cas_auto_apply(
         reasons.append("non_new_transactions")
     if preview.depository_groups or preview.settled_depository:
         reasons.append("depository_questions")
+    if preview.instrument_questions:
+        reasons.append("instrument_confirmation_needed")
+    if preview.foreign_isin_rupee_confirmation_needed:
+        reasons.append("foreign_isin_rupee_confirmation_needed")
     if preview.blocking_warnings:
         reasons.append("blocking_warnings")
 
@@ -706,7 +686,11 @@ def submit_external_file(
         previously_undone = undone_row is not None
 
         auto_apply_attempted = bool(fresh.auto_apply_cas)
-        auto_apply_reason_codes: list[str] = [] if fresh.auto_apply_cas else ["auto_apply_disabled"]
+        # Only an emailed PDF could have been applied without the owner, so only there is it news
+        # that the switch is off.
+        auto_apply_reason_codes: list[str] = []
+        if not fresh.auto_apply_cas and eff_channel == "email" and ext == ".pdf":
+            auto_apply_reason_codes = ["auto_apply_disabled"]
 
         if fresh.auto_apply_cas:
             tx_preview: ImportPreview | None = None
@@ -1111,6 +1095,7 @@ def resolve_pending_notices_for_action(
             """,
             (f"Resolved: {kind_upper.lower()} recorded in ledger", now, now, rid),
         )
+        close_review_item_alert(conn, rid)
         resolved += 1
     return resolved
 
@@ -1514,6 +1499,7 @@ def enqueue_transaction_change_set(
 
     validated = validate_change_set_payload(
         operations=changes,
+        path="changes",
         evidence=evidence,
         choices=None,
         default_op="",
@@ -1558,19 +1544,7 @@ def enqueue_transaction_change_set(
         if existing is not None:
             return existing
 
-        allowed_pans: set[str] | None = None
-        if allowed_pan_ids is not None:
-            if allowed_pan_ids:
-                marks = ",".join("?" for _ in allowed_pan_ids)
-                allowed_pans = {
-                    str(r["pan"]).upper()
-                    for r in conn.execute(
-                        f"SELECT pan FROM pans WHERE pan_id IN ({marks})",
-                        tuple(allowed_pan_ids),
-                    ).fetchall()
-                }
-            else:
-                allowed_pans = set()
+        allowed_pans = pans_for_ids(conn, allowed_pan_ids)
 
         # Zero-oracle PAN authorization: verify EVERY requested event_id BEFORE NPS expansion.
         active_rows_by_id: dict[int, sqlite3.Row] = {}
@@ -1598,7 +1572,12 @@ def enqueue_transaction_change_set(
                     raise ReviewQueueError(f"Transaction #{eid} not found.")
             active_rows_by_id[eid] = row
 
-        # Freeze authorized NPS scheme-change sibling expansion metadata.
+        # Freeze authorized NPS scheme-change and RSU vest linked-deletion expansion metadata.
+        from chavanni.core.ledger.mutations import expanded_rsu_cover_sales_for_event
+
+        all_delete_ids = {
+            int(op["event_id"]) for op in norm_ops if op.get("op") == "transaction_delete"
+        }
         frozen_nps_expansions: dict[str, dict[str, Any]] = {}
         for op in norm_ops:
             if op.get("op") != "transaction_delete":
@@ -1622,6 +1601,29 @@ def enqueue_transaction_change_set(
                     "change_id": cid,
                     "sibling_ids": sib_ids,
                 }
+            elif str(row["event_type"]) == "RSU_VEST":
+                vkey, covers = expanded_rsu_cover_sales_for_event(
+                    conn, eid, exclude_event_ids=all_delete_ids
+                )
+                if vkey and covers:
+                    cover_ids = sorted(int(c["id"]) for c in covers)
+                    if allowed_pans is not None:
+                        for c in covers:
+                            c_acc = conn.execute(
+                                "SELECT owner_pan FROM accounts WHERE id = ?",
+                                (int(c["account_id"]),),
+                            ).fetchone()
+                            c_owner = (
+                                str(c_acc["owner_pan"]).upper()
+                                if c_acc and c_acc["owner_pan"]
+                                else None
+                            )
+                            if c_owner is None or c_owner not in allowed_pans:
+                                raise ReviewQueueError(f"Transaction #{eid} not found.")
+                    frozen_nps_expansions[str(eid)] = {
+                        "change_id": f"rsu:{vkey}",
+                        "sibling_ids": cover_ids,
+                    }
 
         ops_fp = canonical_ops_fingerprint(norm_ops)
         for opt in options:
@@ -1926,6 +1928,12 @@ def _normalize_owner_choices(
         out["account_overrides"] = {
             str(k): int(v) for k, v in merged["account_overrides"].items()
         }
+    if isinstance(merged.get("instrument_answers"), Mapping):
+        out["instrument_answers"] = {
+            str(k): str(v) for k, v in merged["instrument_answers"].items() if str(v).strip()
+        }
+    if "confirm_foreign_isin_rupees" in merged:
+        out["confirm_foreign_isin_rupees"] = bool(merged["confirm_foreign_isin_rupees"])
     if "include_conflicts" in merged:
         out["include_conflicts"] = bool(merged["include_conflicts"])
     if isinstance(merged.get("mapping"), Mapping):
@@ -1967,35 +1975,23 @@ def _build_statement_preview(
     *,
     preparsed: tuple[ParsedStatement, bytes, str, bool, str | None] | None = None,
 ) -> tuple[ImportPreview, bytes]:
+    unlocked_by_saved = False
+    secret_name: str | None = None
     if preparsed is not None:
         parsed, raw_bytes, filename, unlocked_by_saved, secret_name = preparsed
-        pan_conf = owner_choices.get("pan_confirmations") or None
-        acc_over = owner_choices.get("account_overrides") or None
-        preview = preview_statement(
-            conn,
-            parsed,
-            hashlib.sha256(raw_bytes).hexdigest(),
-            filename,
-            pan_confirmations=pan_conf,
-            account_overrides=acc_over,
-        )
-        if unlocked_by_saved and secret_name:
-            preview.unlocked_by_saved_secret = True
-            note = f"Unlocked using saved secret '{secret_name}'."
-            preview.warnings.append(note)
-            preview.info_notes.append(note)
-        return preview, raw_bytes
+    else:
+        transcribed = bool(payload.get("transcribed_by_agent", True))
+        statement = dict(payload["statement"])
+        if transcribed:
+            # Embed provenance into the stored statement bytes so Re-read preserves it natively.
+            statement["transcribed_by_agent"] = True
+        raw_bytes = _canonical_json(statement).encode("utf-8")
+        filename = str(payload.get("filename") or "agent-statement.statement-v1.json")
+        parsed = parse_standard_statement_dict(statement, transcribed_by_agent=transcribed)
 
-    transcribed = bool(payload.get("transcribed_by_agent", True))
-    statement = dict(payload["statement"])
-    if transcribed:
-        # Embed provenance into the stored statement bytes so Re-read preserves it natively.
-        statement["transcribed_by_agent"] = True
-    raw_bytes = _canonical_json(statement).encode("utf-8")
-    filename = str(payload.get("filename") or "agent-statement.statement-v1.json")
-    parsed = parse_standard_statement_dict(statement, transcribed_by_agent=transcribed)
     pan_conf = owner_choices.get("pan_confirmations") or None
     acc_over = owner_choices.get("account_overrides") or None
+    inst_ans = owner_choices.get("instrument_answers") or None
     preview = preview_statement(
         conn,
         parsed,
@@ -2003,7 +1999,13 @@ def _build_statement_preview(
         filename,
         pan_confirmations=pan_conf,
         account_overrides=acc_over,
+        instrument_answers=inst_ans,
     )
+    if unlocked_by_saved and secret_name:
+        preview.unlocked_by_saved_secret = True
+        note = f"Unlocked using saved secret '{secret_name}'."
+        preview.warnings.append(note)
+        preview.info_notes.append(note)
     return preview, raw_bytes
 
 
@@ -2325,10 +2327,19 @@ def approve_review_item(
                     conn,
                     imp_preview,
                     pan_confirmations=stable_choices.get("pan_confirmations") or None,
-                    include_conflicts=bool(stable_choices.get("include_conflicts", False)),
                     conflict_resolutions=conflict_res or None,
                     depository_answers=stable_choices.get("depository_answers") or None,
                     account_overrides=stable_choices.get("account_overrides") or None,
+                )
+                inst_pins = validate_commit_gates(
+                    conn,
+                    imp_preview,
+                    instrument_answers=stable_choices.get("instrument_answers") or None,
+                    confirm_foreign_isin_rupees=bool(
+                        stable_choices.get("confirm_foreign_isin_rupees", False)
+                    ),
+                    pan_confirmations=confirmations,
+                    account_overrides=overrides,
                 )
                 outcome = _import_transaction(
                     conn,
@@ -2339,6 +2350,7 @@ def approve_review_item(
                     resolutions=resolutions,
                     group_answers=group_answers,
                     account_overrides=overrides,
+                    instrument_pins=inst_pins or None,
                     force_reparse=False,
                     extra_summary={
                         "transcribed_by_agent": bool(
@@ -2427,6 +2439,7 @@ def approve_review_item(
                 item_id,
             ),
         )
+        close_review_item_alert(conn, item_id)
         dropped = drop_inbox_file(conn, item_id)
 
     if dropped:
@@ -2458,6 +2471,7 @@ def reject_review_item(
             """,
             (safe_reason, now, now, item_id),
         )
+        close_review_item_alert(conn, item_id)
         dropped = drop_inbox_file(conn, item_id)
 
     if dropped:

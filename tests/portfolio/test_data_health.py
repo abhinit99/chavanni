@@ -5,7 +5,6 @@ All PANs, accounts, instruments, statements and backups here are made up.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import sqlite3
 from datetime import UTC, date, datetime, timedelta
@@ -21,8 +20,7 @@ from chavanni.core.analytics import data_health as data_health_mod
 from chavanni.core.config import Config
 from chavanni.core.db import restore as restore_mod
 from chavanni.core.db.backup import write_checked_backup
-from chavanni.core.db.connect import connect_rw, write_tx
-from chavanni.core.db.migrate import migrate
+from chavanni.core.db.connect import write_tx
 from chavanni.core.ledger import quality as quality_mod
 from chavanni.core.ledger.quality import (
     ReasonSpec,
@@ -31,9 +29,9 @@ from chavanni.core.ledger.quality import (
 )
 from chavanni.core.pans import pan_ids
 from chavanni.core.settings import create_mcp_token, set_app_settings
-from chavanni.mcp.server import create_mcp_server
-from chavanni.web.app import create_app
-from chavanni.web.auth import create_session, session_cookie_name
+from tests.support.app import client_for as _client
+from tests.support.app import fresh_db as _setup
+from tests.support.app import mcp_call as _mcp
 
 PAN_A = "QQQQQ1111Q"
 PAN_B = "WWWWW1234W"
@@ -48,25 +46,9 @@ def _pinned_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(clock, "now_utc", lambda: fixed)
 
 
-def _setup(tmp_path: Path) -> tuple[Config, sqlite3.Connection]:
-    cfg = Config.load(data_dir=tmp_path / "data", config_dir=tmp_path / "cfg")
-    cfg.ensure_dirs()
-    migrate(cfg.db_path)
-    return cfg, connect_rw(cfg.db_path)
-
-
-def _client(cfg: Config, conn: sqlite3.Connection) -> TestClient:
-    sess = create_session(conn, scope="full")
-    client = TestClient(create_app(cfg), base_url="https://localhost")
-    client.cookies.set(session_cookie_name(cfg), sess.session_id)
-    return client
-
-
-def _mcp(cfg: Config, tool: str, args: dict[str, Any]) -> Any:
-    res = asyncio.run(create_mcp_server(cfg).call_tool(tool, args))
-    sc = getattr(res, "structured_content", None)
-    assert isinstance(sc, dict)
-    return sc.get("result", sc)
+def _shared(web: dict[str, Any]) -> dict[str, Any]:
+    """What MCP gives too. How old the whole family's imports are stays in the web app."""
+    return {k: v for k, v in web.items() if k != "freshness_chips"}
 
 
 def _rpc(client: TestClient, token: str, method: str, params: dict | None = None):
@@ -292,7 +274,7 @@ def test_empty_portfolio_says_nothing_to_check_not_all_clear(tmp_path: Path) -> 
         assert d["items"] == []
         assert d["summary"]["unpriced_count"] == 0
         mcp = _mcp(cfg, "get_data_health", {})
-        assert mcp == d
+        assert mcp == _shared(d)
     conn.close()
 
 
@@ -525,6 +507,7 @@ def test_every_reason_code_appears_with_the_right_link_or_no_dead_link(tmp_path:
     for code in expected:
         assert codes[code], code
     assert codes["cost_unknown"][0]["link_path"].startswith("/holdings?") and f"pan_id={pid}" in codes["cost_unknown"][0]["link_path"]
+    assert "fix=cost" in codes["cost_unknown"][0]["link_path"]
     assert codes["cost_unknown"][0]["link_label"]
     assert codes["purchase_date_unknown"][0]["link_path"].startswith("/holdings?")
     sale_link = codes["sale_price_unknown"][0]["link_path"]
@@ -587,7 +570,7 @@ def test_a_made_up_new_reason_appears_without_a_page_change(tmp_path: Path, monk
             make_reason("future_reason", value=Decimal("123.45"), detail="New fact."),
             make_reason("future_no_fix", value=None),
         ]
-        return build_quality(reasons, pan_id=kwargs.get("pan_id"))
+        return build_quality(reasons)
 
     monkeypatch.setattr(data_health_mod, "holding_quality", with_future)
     with _client(cfg, conn) as client:
@@ -691,6 +674,35 @@ def test_sources_have_last_import_coverage_gaps_and_settings_limit(tmp_path: Pat
     conn.close()
 
 
+@pytest.mark.parametrize(("days_ago", "stale"), [(10, False), (11, True), (None, True)])
+def test_expense_ratios_are_stale_ten_days_after_the_last_good_download(
+    tmp_path: Path, days_ago: int | None, stale: bool
+) -> None:
+    cfg, conn = _setup(tmp_path)
+    _pan(conn, PAN_A, "Person A", primary=True)
+    acc = _account(conn, PAN_A)
+    inst = _inst(conn, isin="INE000A01001", ticker="SMPL", name="Sample Share")
+    _event(conn, acc, inst, "BUY", "2025-01-10", "10", "100", "1000.00")
+    if days_ago is not None:
+        day = (TODAY - timedelta(days=days_ago)).isoformat()
+        with write_tx(conn):
+            conn.execute(
+                "INSERT INTO job_runs (job_name, status, started_at, finished_at, summary) "
+                "VALUES ('sync-fund-costs', 'ok', ?, ?, ?)",
+                (day, day, json.dumps({"data_date": day})),
+            )
+    with _client(cfg, conn) as client:
+        d = client.get("/api/data-health").json()
+    feed = next(f for f in d["feeds"] if f["job_name"] == "sync-fund-costs")
+    assert (feed["limit_days"], feed["stale"]) == (10, stale)
+    items = [i for i in d["items"] if i["key"] == "feed_stale:sync-fund-costs"]
+    assert len(items) == int(stale)
+    if stale:
+        assert "job=sync-fund-costs" in items[0]["link_path"]
+        assert "Price" not in items[0]["label"]
+    conn.close()
+
+
 def test_feeds_show_data_date_last_run_and_error(tmp_path: Path) -> None:
     cfg, conn = _setup(tmp_path)
     _pan(conn, PAN_A, "Person A", primary=True)
@@ -757,7 +769,7 @@ def test_feeds_show_data_date_last_run_and_error(tmp_path: Path) -> None:
         assert "job=sync-nav" in codes["feed_stale"][0]["link_path"]
         # MCP returns the same content.
         mcp = _mcp(cfg, "get_data_health", {"pan": PAN_A})
-        assert mcp == d
+        assert mcp == _shared(d)
     conn.close()
 
 
@@ -861,7 +873,10 @@ def test_pan_bucket_and_as_of_scopes_and_mcp_parity(tmp_path: Path) -> None:
         # Web and MCP return the same content for the same scope.
         mcp_a = _mcp(cfg, "get_data_health", {"pan": PAN_A, "bucket": "stocks"})
         web_a_stocks = client.get(f"/api/data-health?pan_id={_pid(conn, PAN_A)}&bucket=stocks").json()
-        assert mcp_a == web_a_stocks
+        assert mcp_a == _shared(web_a_stocks)
+        # How old the imports are belongs to the whole family, so it is what Summary shows.
+        assert web_a_stocks["freshness_chips"]
+        assert web_a_stocks["freshness_chips"] == client.get("/api/overview").json()["freshness_chips"]
         mcp_as_of = _mcp(cfg, "get_data_health", {"pan": PAN_A, "as_of": "2026-12-10"})
         assert mcp_as_of["as_of"] == "2026-12-10"
         assert mcp_as_of["summary"]["complete_pct"] is None  # prices after as_of are not loaded
@@ -1028,7 +1043,7 @@ def test_sold_out_tax_rows_reasons_values_and_no_duplicate_for_held(tmp_path: Pa
                 assert pid in item["key"]
         assert PAN_A not in json.dumps(d)
         # MCP returns the same content.
-        assert _mcp(cfg, "get_data_health", {"pan": PAN_A}) == d
+        assert _mcp(cfg, "get_data_health", {"pan": PAN_A}) == _shared(d)
     conn.close()
 
 
@@ -1166,7 +1181,7 @@ def test_nothing_to_check_for_person_bucket_and_after_removal_even_with_sources(
         assert after["summary"]["all_clear"] is False
         assert after["items"] == []
         assert len(after["sources"]) == 1
-        assert after["backup"] is not None and len(after["feeds"]) == 4
+        assert after["backup"] is not None and len(after["feeds"]) == 5
     conn.close()
 
 
@@ -1293,7 +1308,7 @@ def test_new_epf_and_sgb_reasons_appear_with_working_links(tmp_path: Path) -> No
         assert sgb_item["value"] == "10200.00"
         assert sgb_item["link_path"].startswith("/holdings?")
         assert f"instrument={sgb}" in sgb_item["link_path"]
-        assert _mcp(cfg, "get_data_health", {"pan": PAN_A}) == d
+        assert _mcp(cfg, "get_data_health", {"pan": PAN_A}) == _shared(d)
     conn.close()
 
 
@@ -1390,7 +1405,7 @@ def test_lookthrough_disclosure_and_unknown_class_reasons_but_not_not_equity(tmp
         # The gold ETF is not listed as a problem at all.
         gold_items = [i for i in d["items"] if i["instrument_id"] == gold]
         assert gold_items == []
-        assert _mcp(cfg, "get_data_health", {"pan": PAN_A}) == d
+        assert _mcp(cfg, "get_data_health", {"pan": PAN_A}) == _shared(d)
     conn.close()
 
 
@@ -1431,7 +1446,7 @@ def test_affected_value_adds_every_sale_once_and_the_part_still_held(tmp_path: P
         assert got[("unmatched_disposal", "Sold Without Purchase")] == (2, "3000.00")
         values = [Decimal(i["value"]) for i in d["items"] if i["value"] is not None]
         assert values == sorted(values, reverse=True)
-        assert _mcp(cfg, "get_data_health", {"pan": PAN_A}) == d
+        assert _mcp(cfg, "get_data_health", {"pan": PAN_A}) == _shared(d)
     conn.close()
 
 

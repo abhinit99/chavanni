@@ -204,6 +204,7 @@ def test_web_startup_prints_the_localhost_url(
 
     monkeypatch.setattr(cli_main.uvicorn.Config, "configure_logging", lambda self: None)
     monkeypatch.setattr(cli_main.uvicorn.Server, "run", fake_run)
+    monkeypatch.setattr("chavanni.cli.start.port_answers", lambda *_a: False)
 
     cli_main.main(["web", "--host", "127.0.0.1", "--port", "8799"])
 

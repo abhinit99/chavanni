@@ -37,6 +37,7 @@ from chavanni.core.db.migrate import migrate
 from chavanni.core.db.restore import database_access_lock
 from chavanni.core.ingest.models import IngestionError
 from chavanni.core.ingest.pipeline import commit_import, preview_import
+from chavanni.core.install_kind import build_version
 from chavanni.core.ledger_export import (
     export_ledger_archive,
     parse_ledger_export,
@@ -67,8 +68,6 @@ from tests.support.permissions import assert_private
 
 verify_running_start_instance = start_cli.verify_running_start_instance
 
-ORIGIN_FORM = {"content-type": "application/x-www-form-urlencoded"}
-ORIGIN_JSON = {"content-type": "application/json"}
 
 
 @pytest.fixture(autouse=True)
@@ -193,7 +192,8 @@ def _disable_scheduled_jobs(cfg: Config) -> None:
 
 _HOST_PATHS = [
     ("GET", "/api/health", b"", []),
-    ("GET", "/mcp", b"", []),
+    ("GET", "/mcpx", b"", []),
+    ("GET", "/api/extx", b"", []),
     ("GET", "/api/auth/status", b"", []),
     (
         "POST",
@@ -203,6 +203,13 @@ _HOST_PATHS = [
     ),
     ("GET", "/", b"", []),
 ]
+
+
+@pytest.fixture(scope="module")
+def ro_start_app(tmp_path_factory: pytest.TempPathFactory):
+    cfg = _cfg(tmp_path_factory.mktemp("start-host-ro"))
+    app, _ = _start_app(cfg, port=8765)
+    return cfg, app
 
 
 @pytest.mark.parametrize(("method", "path", "body", "extra"), _HOST_PATHS)
@@ -228,15 +235,14 @@ _HOST_PATHS = [
     ],
 )
 def test_outermost_allowed_host_refuses_every_wrong_host_with_security_headers(
-    tmp_path: Path,
+    ro_start_app,
     method: str,
     path: str,
     body: bytes,
     extra: list[tuple[str, str]],
     host_headers: list[tuple[str, str]],
 ) -> None:
-    cfg = _cfg(tmp_path)
-    app, _ = _start_app(cfg, port=8765)
+    cfg, app = ro_start_app
     status, headers, payload = _asgi_call(
         app, method, path, headers=[*host_headers, *extra], body=body
     )
@@ -261,10 +267,9 @@ def test_outermost_allowed_host_refuses_every_wrong_host_with_security_headers(
     ],
 )
 def test_exact_allowed_host_is_not_refused(
-    tmp_path: Path, method: str, path: str, body: bytes, extra: list[tuple[str, str]]
+    ro_start_app, method: str, path: str, body: bytes, extra: list[tuple[str, str]]
 ) -> None:
-    cfg = _cfg(tmp_path)
-    app, _ = _start_app(cfg, port=8765)
+    _cfg_ro, app = ro_start_app
     status, headers, _payload = _asgi_call(
         app,
         method,
@@ -274,6 +279,37 @@ def test_exact_allowed_host_is_not_refused(
     )
     assert status != 403, (path, status)
     assert "default-src 'self'" in headers["content-security-policy"]
+
+
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/", "/api/ext/holdings"])
+@pytest.mark.parametrize(
+    ("host", "allowed"),
+    [
+        ("127.0.0.1:8765", True),
+        ("localhost:8765", True),
+        ("chavanni.localhost:8765", True),
+        ("127.0.0.1:8766", False),
+        ("evil.com:8765", False),
+    ],
+)
+def test_connected_apps_may_use_the_ip_address(ro_start_app, path: str, host: str, allowed: bool) -> None:
+    """Some Linux desktops can't find chavanni.localhost outside the browser."""
+    _cfg_ro, app = ro_start_app
+    status, _headers, payload = _asgi_call(app, "GET", path, headers=[("host", host)], body=b"")
+    assert (payload != b"Host not allowed.") is allowed
+    assert status == (401 if allowed else 403)
+
+
+def test_settings_show_connected_apps_an_address_that_works_in_every_program(tmp_path: Path) -> None:
+    app, start_cfg = _start_app(_cfg(tmp_path), port=8770)
+    conn = connect_rw(start_cfg.db_path)
+    try:
+        session = create_session(conn, scope="full")
+    finally:
+        conn.close()
+    client = TestClient(app, base_url=f"http://{LOCAL_START_HOST}:8770")
+    client.cookies.set(session_cookie_name(start_cfg), session.session_id)
+    assert client.get("/api/settings/summary").json()["mcp_http_url"] == "http://127.0.0.1:8770/mcp"
 
 
 # --- Automatic start sign-in code lifecycle ----------------------------------------------------
@@ -959,6 +995,73 @@ def test_start_is_an_allowed_upgrade_command_with_checked_pre_migration_backup(
     assert "ready at http://chavanni.localhost:9999" in capsys.readouterr().out
 
 
+def test_quitting_while_starting_stops_at_once_and_leaves_no_record(
+    tmp_path: Path, _fake_spa_static_dir: Path
+) -> None:
+    """The Mac app sends SIGTERM when you quit, maybe before the server handles signals itself."""
+    cfg = Config.load(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
+    cfg.ensure_dirs()
+    migrate(cfg.db_path)
+    with socket.create_server(("127.0.0.1", 0)) as free:
+        port = free.getsockname()[1]
+    child_code = (
+        "import pathlib, time; "
+        "from chavanni.web.routes import spa; "
+        f"spa.STATIC_DIR = pathlib.Path({str(_fake_spa_static_dir)!r}); "
+        "from chavanni.cli import start; "
+        "start.create_app = lambda *a, **k: time.sleep(60); "
+        "from chavanni.cli.main import main; "
+        f"main(['start', '--no-browser', '--status-fd', '1', '--port', '{port}'])"
+    )
+    env = {
+        **os.environ,
+        "CHAVANNI_DATA_DIR": str(cfg.data_dir),
+        "CHAVANNI_CONFIG_DIR": str(cfg.config_dir),
+    }
+    proc = subprocess.Popen([sys.executable, "-c", child_code], env=env, stdout=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 15.0
+        while (record := read_runtime_record(cfg)) is None or record.status != "starting":
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(0.02)
+        proc.terminate()
+        out, _ = proc.communicate(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert proc.returncode == 0
+    assert '"ready"' not in out and '"error"' not in out
+    assert read_runtime_record(cfg) is None
+
+
+def test_quitting_as_the_heartbeat_starts_is_not_an_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    class Interrupted(threading.Thread):
+        def start(self) -> None:
+            raise SystemExit(0)  # what the SIGTERM handler does
+
+    monkeypatch.setattr(threading, "Thread", Interrupted)
+    heartbeat = RuntimeHeartbeat(_cfg(tmp_path), None)  # type: ignore[arg-type]
+    with pytest.raises(SystemExit):
+        heartbeat.start()
+    heartbeat.stop()
+
+
+def test_a_server_told_to_stop_while_starting_opens_no_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def started(self: Any, sockets: Any = None) -> None:
+        self.started = True
+
+    monkeypatch.setattr(start_cli.uvicorn.Server, "startup", started)
+    for should_exit in (False, True):
+        ready: list[bool] = []
+        server = start_cli._StartUvicornServer(
+            start_cli.uvicorn.Config(lambda: None), on_ready=lambda ready=ready: ready.append(True)
+        )
+        server.should_exit = should_exit
+        asyncio.run(server.startup())
+        assert ready == ([] if should_exit else [True])
+
+
 def test_start_reopen_against_live_start_instance_mints_handoff_without_migrating_or_second_server(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1100,8 +1203,7 @@ def test_runtime_replacement_drains_server_and_preserves_new_owner(
     monkeypatch.setattr("chavanni.core.scheduler.start_startup_sync", lambda cfg: None)
     monkeypatch.setattr(cli_main.uvicorn.Config, "configure_logging", lambda self: None)
     monkeypatch.setattr(
-        start_cli if command == "start" else cli_main,
-        "RuntimeHeartbeat",
+        "chavanni.web.runtime_state.RuntimeHeartbeat",
         partial(RuntimeHeartbeat, interval_seconds=0.1),
     )
     handoff = cfg.locks_dir / "signin-replacement.html"
@@ -1241,6 +1343,90 @@ def test_start_refuses_a_fresh_cross_host_runtime_record_without_migrating(
 def _close_sockets(sockets: list[socket.socket]) -> None:
     for sock in sockets:
         sock.close()
+
+
+def test_a_program_listening_on_all_addresses_keeps_its_port() -> None:
+    """macOS lets us bind 127.0.0.1 beside it, and we would then get its connections."""
+    listeners = [(socket.AF_INET, "0.0.0.0")]
+    if socket.has_dualstack_ipv6():
+        listeners.append((socket.AF_INET6, "::"))
+    for family, host in listeners:
+        with socket.create_server((host, 0), family=family, dualstack_ipv6=host == "::") as other:
+            port = int(other.getsockname()[1])
+            assert start_cli.port_answers(port)  # Linux refuses the bind also without this
+            with pytest.raises(start_cli.StartError, match="already in use"):
+                start_cli.bind_loopback_sockets(port)
+        assert not start_cli.port_answers(port)
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "0.0.0.0"])
+def test_web_refuses_a_port_that_a_program_on_all_addresses_uses(
+    host: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg = Config.load(data_dir=tmp_path / "data", config_dir=tmp_path / "config")
+    monkeypatch.setenv("CHAVANNI_DATA_DIR", str(cfg.data_dir))
+    monkeypatch.setenv("CHAVANNI_CONFIG_DIR", str(cfg.config_dir))
+    monkeypatch.setattr(
+        cli_main.uvicorn, "run", lambda *_a, **_k: pytest.fail("the server must not start")
+    )
+    dual = socket.has_dualstack_ipv6()
+    with socket.create_server(
+        ("::" if dual else "0.0.0.0", 0),
+        family=socket.AF_INET6 if dual else socket.AF_INET,
+        dualstack_ipv6=dual,
+    ) as other:
+        port = int(other.getsockname()[1])
+        with pytest.raises(SystemExit) as exc:
+            cli_main.main(["web", "--host", host, "--port", str(port)])
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert f"Error: Port {port} is already in use." in captured.err
+    assert "in your browser" not in captured.out
+    assert not cfg.db_path.exists()
+    assert not runtime_record_path(cfg).exists()
+    lock = WebProcessLock.acquire(cfg)
+    assert lock is not None
+    lock.release()
+
+
+def test_only_the_address_to_bind_is_checked_and_no_other_computer_is_contacted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tried: list[tuple[str, str]] = []
+
+    def connect(address: tuple[str, int], timeout: float, source_address: tuple[str, int]) -> None:
+        tried.append((address[0], source_address[0]))
+        raise OSError
+
+    monkeypatch.setattr(socket, "create_connection", connect)
+    assert not start_cli.port_answers(8765, "192.0.2.7")
+    assert tried == [("192.0.2.7", "192.0.2.7")]
+    tried.clear()
+    assert not start_cli.port_answers(8765, "::")
+    assert sorted(tried) == [("127.0.0.1", "127.0.0.1"), ("::1", "::1")]
+
+
+@pytest.mark.parametrize(
+    ("busy", "expected"),
+    [({20000}, 20001), ({20000, 20001, 20002}, 20003), (set(range(20000, 20010)), 54321)],
+)
+def test_a_busy_default_port_moves_to_the_next_free_one(
+    busy: set[int], expected: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Connected apps save the address, so it must not be another random one at each start."""
+
+    def bind(port: int) -> list[Any] | None:
+        if port in busy:
+            return None
+        return [SimpleNamespace(getsockname=lambda: ("127.0.0.1", port or 54321))]
+
+    monkeypatch.setattr(start_cli, "DEFAULT_START_PORT", 20000)
+    monkeypatch.setattr(start_cli, "_try_bind_port", bind)
+    chosen, _sockets, fell_back = start_cli.bind_loopback_sockets()
+    assert (chosen, fell_back) == (expected, True)
 
 
 def test_bind_loopback_falls_back_when_default_port_is_occupied_on_ipv4_or_ipv6(
@@ -1947,12 +2133,20 @@ def test_sign_in_file_is_outside_hidden_folders_when_snap_browsers_may_open_it(
     assert list(home.iterdir()) == [own_file]
 
 
+@pytest.mark.parametrize(
+    ("running_version", "schema"),
+    [(build_version(), 2), (None, SCHEMA_VERSION), ("0.0.1", SCHEMA_VERSION)],
+    ids=["older-database", "0.5.0-or-older", "same-database"],
+)
 def test_opening_a_new_version_while_the_old_one_runs_says_to_quit_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    running_version: str | None,
+    schema: int,
 ) -> None:
     cfg = _cfg(tmp_path)
     conn = sqlite3.connect(str(cfg.db_path))
-    conn.execute("PRAGMA user_version = 2")
+    conn.execute(f"PRAGMA user_version = {schema}")
     conn.close()
     now = datetime.now(UTC).isoformat()
     write_runtime_record(
@@ -1967,6 +2161,7 @@ def test_opening_a_new_version_while_the_old_one_runs_says_to_quit_it(
             started_at=now,
             updated_at=now,
             instance_id="old-version",
+            version=running_version,
         ),
     )
     lock = WebProcessLock.acquire(cfg)
@@ -1976,7 +2171,7 @@ def test_opening_a_new_version_while_the_old_one_runs_says_to_quit_it(
     monkeypatch.setattr(start_cli, "open_in_browser", lambda _path: True)
     try:
         for reopen_only in (True, False):
-            with pytest.raises(start_cli.StartError, match="older version .* still running.*Quit"):
+            with pytest.raises(start_cli.StartError, match="Another version .* still running.*Quit"):
                 start_cli.run_start_command(cfg, reopen_only=reopen_only)
     finally:
         lock.release()
@@ -2001,6 +2196,7 @@ def test_start_reopen_waits_briefly_for_runtime_record_after_lock_acquired(
         started_at=now,
         updated_at=now,
         instance_id="delayed-start-instance",
+        version=build_version(),
     )
 
     def _delayed_write() -> None:

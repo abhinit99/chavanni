@@ -45,6 +45,8 @@ from decimal import ROUND_FLOOR, Decimal
 from fractions import Fraction
 
 from chavanni.core.account_labels import account_label as format_account_label
+from chavanni.core.clock import indian_fy
+from chavanni.core.labels import join_unique_notes as _join_notes
 from chavanni.core.ledger.models import (
     ONE,
     ZERO,
@@ -59,6 +61,7 @@ from chavanni.core.ledger.quality import (
     effective_fmv_2018_per_unit,
     is_bonus_credit,
 )
+from chavanni.core.number_format import format_inr, format_units
 from chavanni.core.rounding import PAISE, to_paisa, without_noise
 from chavanni.core.tax.rules import (
     TaxRuleDecision,
@@ -70,7 +73,6 @@ from chavanni.core.tax.rules import (
 )
 
 BONUS_STRIPPING_RULE_REF = "docs/tax-rules.md#bonus-stripping"
-BONUS_STRIPPING_RULE_STATUS = "not_verified"
 
 # Up to FY 2021-22 only units (mutual fund and UTI units) were covered; from FY 2022-23 shares
 # and other securities too. See docs/tax-rules.md#bonus-stripping.
@@ -92,24 +94,7 @@ BONUS_PREFILL_MAX_RATIO_PART = 10
 
 
 def _money(value: Decimal) -> str:
-    return f"{value:,.2f}"
-
-
-def _plain(value: Decimal) -> str:
-    text = format(value, "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    return text or "0"
-
-
-def _join_notes(*notes: str | None) -> str | None:
-    kept = list(dict.fromkeys(n for n in notes if n))
-    return " ".join(kept) if kept else None
-
-
-def indian_fy(d: date) -> str:
-    start = d.year if d.month >= 4 else d.year - 1
-    return f"{start}-{(start + 1) % 100:02d}"
+    return format_inr(value, 2)
 
 
 def bonus_stripping_applies(instrument_kind: str, sale_date: date) -> bool:
@@ -170,11 +155,13 @@ def is_statement_bonus_credit_event(ev) -> bool:
     A CDSL bonus row changed to BUY at zero and a CAS BONUS row (also stored as BUY) are the same
     thing: the narration/marker makes it a bonus credit, never a zero-cost purchase nobody priced.
     """
+    raw_amount = getattr(ev, "raw_amount", ev.amount)
+    raw_fees = getattr(ev, "raw_fees", ev.fees)
     return (
         ev.event_type in BONUS_EVENT_TYPES
         and abs(ev.quantity) > ZERO
-        and ev.amount == ZERO
-        and ev.fees == ZERO
+        and raw_amount == ZERO
+        and raw_fees == ZERO
         and is_bonus_credit(ev.detail)
     )
 
@@ -477,25 +464,25 @@ def ignored_loss_note(
 ) -> str:
     total_units = tracked_units + moved_units
     text = (
-        f"Not verified: the bonus-stripping loss of ₹{_money(loss)} on the sale of "
+        f"Not verified: the bonus-stripping loss of {_money(loss)} on the sale of "
         f"{sale_date.isoformat()} is ignored under s.94(8) / s.175(9)-(10) and belongs to the cost "
-        f"of {_plain(total_units)} bonus units still held at the end of that day, in proportion "
+        f"of {format_units(total_units)} bonus units still held at the end of that day, in proportion "
         f"to their number ({_date_text(record_date, used_ex_date)}; spreading over several bonus "
         f"lots is not verified — {BONUS_STRIPPING_RULE_REF})."
     )
     if moved_units > ZERO:
         if tracked_units > ZERO:
             text += (
-                f" {_plain(tracked_units)} tracked bonus units carry ₹{_money(loss - moved_loss)}."
+                f" {format_units(tracked_units)} tracked bonus units carry {_money(loss - moved_loss)}."
             )
         text += (
-            f" ₹{_money(moved_loss)} for {_plain(moved_units)} moved bonus units is NOT added to "
+            f" {_money(moved_loss)} for {format_units(moved_units)} moved bonus units is NOT added to "
             "any lot yet because those units left by transfer and the lot cannot be identified; "
             "the cost must be checked by hand."
         )
     if moved_adjustment > ZERO:
         text += (
-            f" ₹{_money(moved_adjustment)} of bonus-stripping adjustment already on the moved "
+            f" {_money(moved_adjustment)} of bonus-stripping adjustment already on the moved "
             "bonus units was not carried across the transfer; check that cost by hand too."
         )
     if split_between:
@@ -530,7 +517,7 @@ def gone_transfer_note(
     )
     if moved_adjustment > ZERO:
         text += (
-            f" ₹{_money(moved_adjustment)} of bonus-stripping adjustment already on the moved "
+            f" {_money(moved_adjustment)} of bonus-stripping adjustment already on the moved "
             "bonus units was not carried across the transfer; check that cost by hand."
         )
     return text
@@ -549,25 +536,25 @@ def unknown_loss_note(
     if tracked_units > ZERO:
         text = (
             f"Not verified: {reason}, so whether a bonus-stripping loss arose on "
-            f"{sale_date.isoformat()} and the cost to add to the {_plain(tracked_units)} bonus "
+            f"{sale_date.isoformat()} and the cost to add to the {format_units(tracked_units)} bonus "
             "units still held are unknown. Those bonus units' cost is marked unknown, never "
             f"zero ({_date_text(record_date, used_ex_date)}; {BONUS_STRIPPING_RULE_REF})."
         )
     else:
         text = (
             f"Not verified: {reason}, so whether a bonus-stripping loss arose on "
-            f"{sale_date.isoformat()} is unknown; the {_plain(moved_units)} bonus units left by "
+            f"{sale_date.isoformat()} is unknown; the {format_units(moved_units)} bonus units left by "
             "a transfer are not added to any lot, so the cost must be checked by hand "
             f"({_date_text(record_date, used_ex_date)}; {BONUS_STRIPPING_RULE_REF})."
         )
     if moved_units > ZERO and tracked_units > ZERO:
         text += (
-            f" {_plain(moved_units)} bonus units also left by transfer; their cost part is not "
+            f" {format_units(moved_units)} bonus units also left by transfer; their cost part is not "
             "added to any lot and must be checked by hand."
         )
     if moved_adjustment > ZERO:
         text += (
-            f" ₹{_money(moved_adjustment)} of bonus-stripping adjustment already on the moved "
+            f" {_money(moved_adjustment)} of bonus-stripping adjustment already on the moved "
             "bonus units was not carried across the transfer; check that cost by hand too."
         )
     return text
@@ -586,7 +573,7 @@ def unknown_bonus_cost_note(
 
 def bonus_cost_adjustment_note(adjustment: Decimal) -> str:
     return (
-        f"Not verified: cost includes ₹{_money(adjustment)} added by the bonus-stripping rule "
+        f"Not verified: cost includes {_money(adjustment)} added by the bonus-stripping rule "
         f"from an earlier ignored loss ({BONUS_STRIPPING_RULE_REF})."
     )
 
@@ -602,41 +589,6 @@ def updated_bonus_cost_adjustment_note(note: str, adjustment: Decimal) -> str:
     if _ADJUSTMENT_NOTE_RE.search(note):
         return _ADJUSTMENT_NOTE_RE.sub(lambda _m: new_note, note, count=1)
     return _join_notes(note, new_note) or new_note
-
-
-MIN_RATIO_PART = Decimal("0.01")
-MAX_RATIO_PART = Decimal("1000")
-MAX_RATIO_DECIMALS = 4
-
-
-def clean_bonus_ratio(credited: Decimal, held: Decimal) -> tuple[str, str]:
-    """The bonus ratio as (new units, units held), or empty strings when it is not clean.
-
-    A clean ratio is an exact reduced fraction whose parts fit the bonus form (0.01 to 1000), or
-    an exact terminating decimal with at most four places, sent as `ratio/1` (issue #125).
-    """
-    if credited <= ZERO or held <= ZERO:
-        return "", ""
-    ratio = Fraction(credited) / Fraction(held)
-    n, d = ratio.numerator, ratio.denominator
-    if n >= 1 and d >= 1 and Decimal(n) <= MAX_RATIO_PART and Decimal(d) <= MAX_RATIO_PART:
-        return _plain(Decimal(n)), _plain(Decimal(d))
-    rest = d
-    twos = fives = 0
-    while rest % 2 == 0:
-        rest //= 2
-        twos += 1
-    while rest % 5 == 0:
-        rest //= 5
-        fives += 1
-    if rest == 1:
-        places = max(twos, fives)
-        if places <= MAX_RATIO_DECIMALS:
-            scaled = n * (10 ** places) // d
-            value = Decimal(scaled).scaleb(-places)
-            if MIN_RATIO_PART <= value <= MAX_RATIO_PART:
-                return _plain(value), "1"
-    return "", ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -826,25 +778,25 @@ def pending_statement_bonus_note(
     total_units = tracked_units + moved_units
     text = (
         f"Not verified: the bonus-stripping rule may apply. A bonus credit of "
-        f"{_plain(credit_units)} units on {credit_date.isoformat()} came from a statement and is "
-        f"not covered by a saved bonus action, so the loss of ₹{_money(loss)} shown on the sale of "
+        f"{format_units(credit_units)} units on {credit_date.isoformat()} came from a statement and is "
+        f"not covered by a saved bonus action, so the loss of {_money(loss)} shown on the sale of "
         f"{sale_date.isoformat()} is not settled. Save the bonus with its record date on the "
         f"holding so the rule can be applied; the credit date is used only to decide whether this "
         f"warning applies ({BONUS_STRIPPING_RULE_REF})."
     )
     if credited_later:
         text += (
-            f" The {_plain(credit_units)} bonus units were credited later, within 31 days after "
+            f" The {format_units(credit_units)} bonus units were credited later, within 31 days after "
             "that sale day."
         )
     elif total_units > ZERO:
         text += (
-            f" {_plain(total_units)} bonus units from that credit were still held at the end of "
+            f" {format_units(total_units)} bonus units from that credit were still held at the end of "
             "that day."
         )
     if moved_units > ZERO:
         text += (
-            f" {_plain(moved_units)} of them left by transfer and the cost still needs checking "
+            f" {format_units(moved_units)} of them left by transfer and the cost still needs checking "
             "by hand."
         )
     return text
@@ -990,7 +942,11 @@ def apply_bonus_stripping_day(
     )
     if not day_match_indices and not has_same_day_unlinked:
         return []
-    if inst is None or not bonus_stripping_applies(inst.effective_kind, day):
+    if (
+        inst is None
+        or (inst.currency or "INR").strip().upper() != "INR"
+        or not bonus_stripping_applies(inst.effective_kind, day)
+    ):
         return []
     bonus_actions = sorted(
         [
@@ -1306,26 +1262,32 @@ def apply_bonus_stripping_day(
     from chavanni.core.ledger.engine import connected_shares
 
     credit_instruments = connected_shares(ledger, {instrument_id})
+
+    def _unlinked_credit_loss(m: ClosedLotMatch) -> Decimal | None:
+        if not bonus_stripping_applies(inst.effective_kind, m.sell_date):
+            return None
+        if m.bonus_stripping_loss_ignored > ZERO:
+            return None
+        if m.sell_event_type in ("TRANSFER_OUT", "SWITCH_OUT_MERGER") and m.sale_price_known:
+            return None
+        if not (m.cost_known and m.acquired_known and m.sale_price_known):
+            return None
+        if not _can_strip(m):
+            return None
+        outcome = match_tax_outcome(ledger, m, scheme_class_fn)
+        if outcome.gain >= ZERO or outcome.decision.term == "EXEMPT":
+            return None
+        return -outcome.gain
+
     if unlinked_credits:
         ordered_credits = sorted(
             unlinked_credits, key=lambda c: (c.credit_date, c.event_id)
         )
         for idx in day_match_indices:
             m = closed_matches[idx]
-            if not bonus_stripping_applies(inst.effective_kind, m.sell_date):
+            loss_q = _unlinked_credit_loss(m)
+            if loss_q is None:
                 continue
-            if m.bonus_stripping_loss_ignored > ZERO:
-                continue
-            if m.sell_event_type in ("TRANSFER_OUT", "SWITCH_OUT_MERGER") and m.sale_price_known:
-                continue
-            if not (m.cost_known and m.acquired_known and m.sale_price_known):
-                continue
-            if not _can_strip(m):
-                continue
-            outcome = match_tax_outcome(ledger, m, scheme_class_fn)
-            if outcome.gain >= ZERO or outcome.decision.term == "EXEMPT":
-                continue
-            loss_q = -outcome.gain
             chosen_credit = None
             for credit in ordered_credits:
                 if credit.instrument_id not in credit_instruments:
@@ -1382,20 +1344,9 @@ def apply_bonus_stripping_day(
         for idx, m in enumerate(closed_matches):
             if idx in same_day_set or m.sell_date >= day:
                 continue
-            if not bonus_stripping_applies(inst.effective_kind, m.sell_date):
+            loss_q = _unlinked_credit_loss(m)
+            if loss_q is None:
                 continue
-            if m.bonus_stripping_loss_ignored > ZERO:
-                continue
-            if m.sell_event_type in ("TRANSFER_OUT", "SWITCH_OUT_MERGER") and m.sale_price_known:
-                continue
-            if not (m.cost_known and m.acquired_known and m.sale_price_known):
-                continue
-            if not _can_strip(m):
-                continue
-            outcome = match_tax_outcome(ledger, m, scheme_class_fn)
-            if outcome.gain >= ZERO or outcome.decision.term == "EXEMPT":
-                continue
-            loss_q = -outcome.gain
             chosen_later: StatementBonusCredit | None = None
             for credit in sorted(
                 same_day_unlinked, key=lambda c: (c.credit_date, c.event_id)
@@ -1525,15 +1476,15 @@ def statement_bonus_difference_note(
     larger = max(bonus_units, statement_units)
     if statement_units > bonus_units:
         return (
-            f"{account_label}: this bonus gives {_plain(bonus_units)} {noun}, while the statement "
-            f"credits {_plain(statement_units)} {noun}. The larger number is counted "
-            f"({_plain(larger)}), never their sum; {_plain(statement_units - bonus_units)} stay as "
+            f"{account_label}: this bonus gives {format_units(bonus_units)} {noun}, while the statement "
+            f"credits {format_units(statement_units)} {noun}. The larger number is counted "
+            f"({format_units(larger)}), never their sum; {format_units(statement_units - bonus_units)} stay as "
             "an unlinked statement bonus credit and the warning still applies to them."
         )
     return (
-        f"{account_label}: the statement credits {_plain(statement_units)} {noun}, while this "
-        f"bonus gives {_plain(bonus_units)} {noun}. The larger number is counted "
-        f"({_plain(larger)}), never their sum."
+        f"{account_label}: the statement credits {format_units(statement_units)} {noun}, while this "
+        f"bonus gives {format_units(bonus_units)} {noun}. The larger number is counted "
+        f"({format_units(larger)}), never their sum."
     )
 
 
@@ -1552,17 +1503,12 @@ def statement_bonus_difference_notes(
     }
     out: list[str] = []
     noted_groups: set[tuple[int, str]] = set()
-    effect_inst_kind: dict[int, str] = {}
-    for aid, account_id in effects:
-        acc = ledger.accounts.get(account_id)
-        if acc is None:
-            continue
-        for actions in ledger.corporate_actions.values():
-            for ca in actions:
-                if ca.id == aid:
-                    inst = ledger.instruments.get(ca.instrument_id)
-                    if inst is not None:
-                        effect_inst_kind[aid] = inst.effective_kind
+    action_instruments = {
+        ca.id: ledger.instruments.get(ca.instrument_id)
+        for actions in ledger.corporate_actions.values()
+        for ca in actions
+        if action_id is None or ca.id == action_id
+    }
     for (aid, account_id), statement_units in sorted(
         totals.items(), key=lambda item: (item[0][0], item[0][1])
     ):
@@ -1571,20 +1517,18 @@ def statement_bonus_difference_notes(
         acc = ledger.accounts.get(account_id)
         if acc is None or (pan is not None and acc.owner_pan != pan):
             continue
-        inst_kind = ""
+        # A statement can credit a bonus the ledger gives no units for, so there may be no effect.
         effect = effects.get((aid, account_id))
-        # Bonuses are market-wide; get the instrument kind from the effect or the ledger action.
-        if effect is not None:
-            inst = ledger.instruments.get(effect.instrument_id)
-            inst_kind = inst.effective_kind if inst is not None else ""
-        else:
-            inst_kind = effect_inst_kind.get(aid, "")
+        inst = action_instruments.get(aid)
         bonus_units = effect.credited_units if effect is not None else ZERO
+        from chavanni.core.ledger.engine import uses_whole_units
+
+        inst_whole = inst is not None and uses_whole_units(inst)
         note = statement_bonus_difference_note(
             format_account_label(acc.institution, acc.external_id, acc.kind),
             bonus_units=bonus_units,
             statement_units=statement_units,
-            whole_units=inst_kind in ("equity", "etf"),
+            whole_units=inst_whole,
         )
         if note:
             out.append(note)
@@ -1623,15 +1567,9 @@ def statement_bonus_difference_notes(
         statement_total = statement_by_group.get(gkey, ZERO)
         if statement_total <= ZERO or bonus_total - statement_total < ONE:
             continue
-        aid = gkey[0]
         inst = ledger.instruments.get(inst_by_group.get(gkey, -1))
         inst_name = inst.name if inst is not None else "Bonus"
-        inst_kind = (
-            inst.effective_kind
-            if inst is not None
-            else effect_inst_kind.get(aid, "")
-        )
-        whole = inst_kind in ("equity", "etf")
+        whole = inst is not None and inst.effective_kind in ("equity", "etf")
         missing = bonus_total - statement_total
         noun = ("share" if bonus_total == ONE else "shares") if whole else "units"
         missing_noun = ("share" if missing == ONE else "shares") if whole else "units"
@@ -1639,9 +1577,9 @@ def statement_bonus_difference_notes(
         if labels:
             inst_name = f"{inst_name} ({labels})"
         out.append(
-            f"{inst_name}: this bonus gives {_plain(bonus_total)} {noun} across accounts, while "
-            f"the statement credits {_plain(statement_total)} {noun}. "
-            f"{_plain(missing)} {missing_noun} {'is' if missing == ONE else 'are'} missing from the "
+            f"{inst_name}: this bonus gives {format_units(bonus_total)} {noun} across accounts, while "
+            f"the statement credits {format_units(statement_total)} {noun}. "
+            f"{format_units(missing)} {missing_noun} {'is' if missing == ONE else 'are'} missing from the "
             "statement; the bonus units are counted."
         )
     return out

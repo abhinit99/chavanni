@@ -72,10 +72,17 @@ export function attentionCountLabel(count: number): string {
   return `${count} things need attention`;
 }
 
-export function unpricedHoldingsLabel(count: number): string {
-  if (count === 0) return "All holdings have a price and are included in this percentage.";
-  if (count === 1) return "1 holding has no price and is not counted in this percentage.";
-  return `${count} holdings have no price and are not counted in this percentage.`;
+export function unpricedHoldingsLabel(unpriced: number, rateMissing = 0): string {
+  if (unpriced === 0) return "All holdings have a price and are included in this percentage.";
+  return [notCounted(unpriced - rateMissing, "price"), notCounted(rateMissing, "exchange rate")]
+    .filter(Boolean)
+    .join(" ");
+}
+
+function notCounted(count: number, missing: string): string {
+  if (count === 0) return "";
+  if (count === 1) return `1 holding has no ${missing} and is not counted in this percentage.`;
+  return `${count} holdings have no ${missing} and are not counted in this percentage.`;
 }
 
 export function completeHoldingsLabel(complete: number, priced: number): string {
@@ -116,15 +123,4 @@ export function createLatestOnly<T>(onValue: (value: T) => void): LatestOnly<T> 
       newest += 1;
     },
   };
-}
-
-export function healthItemValueUnknownText(): string {
-  return "Value not known";
-}
-
-export function coveragePeriodLabel(period: { start: string | null; end: string | null }): string {
-  if (period.start && period.end) return `${period.start} – ${period.end}`;
-  if (period.end) return `Up to ${period.end}`;
-  if (period.start) return `From ${period.start}`;
-  return "Dates not stated";
 }

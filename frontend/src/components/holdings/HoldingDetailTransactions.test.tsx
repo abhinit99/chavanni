@@ -48,6 +48,9 @@ function renderTxns(kind: string, event: Record<string, unknown>) {
         employee_amount: "",
         employer_amount: "",
         taxable_corpus: "",
+        foreign_tax_withheld: "",
+        dividend_tax_date: "",
+        dividend_tax_country: "",
       }}
       setEvDraft={vi.fn()}
       editShortfall={null}
@@ -58,6 +61,8 @@ function renderTxns(kind: string, event: Record<string, unknown>) {
       setConfirmDeleteEvId={vi.fn()}
       setCostEntryEvId={vi.fn()}
       onEditEvent={vi.fn().mockResolvedValue(undefined)}
+      duplicateReason={() => undefined}
+      onDuplicateEvent={vi.fn()}
       onDeleteEvent={vi.fn().mockResolvedValue(undefined)}
     />
   );
@@ -85,5 +90,35 @@ describe("HoldingDetailTransactions quantity display (#233)", () => {
     renderTxns(kind, { event_type, quantity, price: "100.00", amount: "1000.00" });
     const row = screen.getAllByRole("row")[1];
     expect(within(row).getAllByRole("cell")[2].textContent).toBe(expected);
+  });
+});
+
+describe("HoldingDetailTransactions missing figures", () => {
+  const rate = {
+    quality: {
+      reasons: [
+        {
+          code: "fx_rate_missing",
+          link_path: "/settings?tab=system&fx_date=2019-03-01",
+          link_label: "Enter exchange rate",
+        },
+      ],
+    },
+  };
+
+  it("asks only for the rate when the cost waits on nothing else", () => {
+    renderTxns("equity", { cost_known: false, quality_reasons: ["fx_rate_missing"], ...rate });
+    expect(screen.getByRole("button", { name: "Enter exchange rate" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Enter cost/ })).toBeNull();
+  });
+
+  it("keeps the cost form beside the rate when the cost is unknown too", () => {
+    renderTxns("equity", {
+      cost_known: false,
+      quality_reasons: ["cost_unknown", "fx_rate_missing"],
+      ...rate,
+    });
+    expect(screen.getByRole("button", { name: "Enter exchange rate" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Enter cost/ })).toBeTruthy();
   });
 });

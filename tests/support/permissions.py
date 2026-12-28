@@ -9,10 +9,18 @@ from pathlib import Path
 _INHERITED_ACE = 0x10
 
 
+def is_private(path: Path) -> bool:
+    """Whether only this Windows account (and SYSTEM and Administrators) can use `path`."""
+    import win32con
+
+    from chavanni.core import windows_files
+
+    with windows_files._open(path, win32con.READ_CONTROL) as handle:
+        return windows_files._private(handle, repair=False)
+
+
 def assert_private(path: Path) -> None:
     if os.name == "nt":
-        from chavanni.core.windows_files import is_private
-
         assert is_private(path), path
     else:
         assert stat.S_IMODE(path.stat().st_mode) == (0o700 if path.is_dir() else 0o600), path

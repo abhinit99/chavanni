@@ -8,15 +8,20 @@ import { OverviewHero } from "../components/overview/OverviewHero";
 import { OverviewMarginNotes } from "../components/overview/OverviewMarginNotes";
 import { OverviewMovers } from "../components/overview/OverviewMovers";
 import { OverviewOnboarding } from "../components/overview/OverviewOnboarding";
+import { OverviewSectionEmpty } from "../components/overview/OverviewSectionEmpty";
 import { OverviewPerformanceChart } from "../components/overview/OverviewPerformanceChart";
-import { OverviewPluginCards } from "../components/overview/OverviewPluginCards";
+import { OverviewPluginCards, type PluginsRefresh } from "../components/overview/OverviewPluginCards";
 import { OverviewRecentActivity } from "../components/overview/OverviewRecentActivity";
 import { OverviewTopHoldings } from "../components/overview/OverviewTopHoldings";
+import { UpdateNotice } from "../components/overview/UpdateNotice";
 
 type OverviewResponse = components["schemas"]["OverviewResponse"];
 
 export interface OverviewPageProps {
   data: OverviewResponse;
+  bucket?: string;
+  selectedPan?: string;
+  hasAccounts?: boolean;
   privacy: boolean;
   themeKey: string;
   selectedPeriod: string;
@@ -24,6 +29,7 @@ export interface OverviewPageProps {
   onNavigate: OverviewNavigate;
   onOpenManual: () => void;
   sampleMode?: boolean;
+  pluginsRefresh?: PluginsRefresh;
   launchMode?: "start" | "web";
   onOpenBackups?: () => void;
   onEnterSample: () => Promise<void> | void;
@@ -34,6 +40,9 @@ export interface OverviewPageProps {
 
 export const OverviewPage: React.FC<OverviewPageProps> = ({
   data,
+  bucket = "all",
+  selectedPan = "",
+  hasAccounts = false,
   privacy,
   themeKey,
   selectedPeriod,
@@ -41,6 +50,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
   onNavigate,
   onOpenManual,
   sampleMode = false,
+  pluginsRefresh = null,
   launchMode = "web",
   onOpenBackups,
   onEnterSample,
@@ -49,20 +59,33 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
   syncing,
 }) => {
   if (data.holdings_count === 0 && data.recent_events.length === 0) {
+    const showSectionEmpty =
+      bucket !== "all" || sampleMode || (Boolean(selectedPan) && hasAccounts);
     return (
       <div className="space-y-5">
-        <OverviewOnboarding
-          data={data}
-          syncing={syncing}
-          launchMode={launchMode}
-          onOpenBackups={onOpenBackups}
-          onNavigate={onNavigate}
-          onOpenManual={onOpenManual}
-          onSyncAll={onSyncAll}
-          onEnterSample={onEnterSample}
-        />
+        {showSectionEmpty ? (
+          <>
+            <UpdateNotice />
+            <OverviewSectionEmpty
+              data={data}
+              bucket={bucket}
+              onNavigate={onNavigate}
+              onOpenManual={onOpenManual}
+            />
+          </>
+        ) : (
+          <OverviewOnboarding
+            data={data}
+            launchMode={launchMode}
+            onOpenBackups={onOpenBackups}
+            onNavigate={onNavigate}
+            onOpenManual={onOpenManual}
+            onEnterSample={onEnterSample}
+          />
+        )}
         <OverviewPluginCards
           cards={data.plugin_cards ?? []}
+          refresh={pluginsRefresh}
           privacy={privacy}
           onNavigate={onNavigate}
         />
@@ -72,6 +95,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
 
   return (
     <div className="space-y-5">
+      <UpdateNotice />
       <OverviewHero
         data={data}
         privacy={privacy}
@@ -101,6 +125,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
           />
           <OverviewPluginCards
             cards={data.plugin_cards ?? []}
+            refresh={pluginsRefresh}
             privacy={privacy}
             onNavigate={onNavigate}
           />

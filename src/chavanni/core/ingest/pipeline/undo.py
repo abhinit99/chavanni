@@ -37,11 +37,11 @@ from chavanni.core.ingest.pipeline.common import (
     _chunks,
     _copy_rows,
     _detail_dict,
-    _find_existing_instrument,
 )
 from chavanni.core.ingest.pipeline.preview import (
     preview_statement,
 )
+from chavanni.core.ledger.cash import CASH_LEDGER_KINDS
 from chavanni.core.ledger.isin_history import instrument_group_ids
 from chavanni.core.ledger.mutations import (
     _save_ignored_instruments,
@@ -59,6 +59,7 @@ from chavanni.core.ledger.user_actions import (
     row_values,
     saved_sets_off,
 )
+from chavanni.core.number_format import format_inr
 
 
 def _scratch_db(conn: sqlite3.Connection, scope: list[int]) -> sqlite3.Connection:
@@ -243,6 +244,7 @@ class _StoredCommit:
     account_overrides: dict[str, int] = dataclasses.field(default_factory=dict)
     mapping: dict[str, Any] | None = None
     joint_copies: frozenset[str] = frozenset()  # accounts whose rows another holder's file gives
+    skipped_problems: frozenset[int] = frozenset()  # row indices skipped as status="problem" at commit
 
 
 def _parse_states(saved: dict[str, Any]) -> dict[int, tuple[str | None, str, int | None]]:
@@ -359,6 +361,7 @@ def _load_commit(conn: sqlite3.Connection, row: sqlite3.Row) -> _StoredCommit:
                 else None
             ),
             joint_copies=frozenset(str(k) for k in content["joint_copies"]),
+            skipped_problems=frozenset(int(i) for i in (content.get("skipped_problems") or ())),
         )
     except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
         raise _damaged_commit(file_id) from None
@@ -485,8 +488,20 @@ def _conflict_decision(
 ) -> UndoDecision:
     name = parsed.instruments[event.instrument_key].name
     other = partner["filename"] or "an entry made by hand"
-    mine = f"{filename}'s {event.event_type.lower()} of {_plain(event.quantity)} on {event.trade_date}"
-    theirs = f"{other}'s {partner['event_type'].lower()} of {_plain(partner['quantity'])} on {partner['trade_date']}"
+    # A balance's quantity can be the rupee amount, so it is written as money.
+    balance = parsed.instruments[event.instrument_key].kind in CASH_LEDGER_KINDS
+
+    def figure(quantity: object, amount: object) -> str:
+        return format_inr(Decimal(str(amount)), 2) if balance else _plain(quantity)
+
+    mine = (
+        f"{filename}'s {event.event_type.lower()} of {figure(event.quantity, event.amount)} "
+        f"on {event.trade_date}"
+    )
+    theirs = (
+        f"{other}'s {partner['event_type'].lower()} of "
+        f"{figure(partner['quantity'], partner['amount'])} on {partner['trade_date']}"
+    )
     if kept_both:
         what = f"Kept both {name} rows: {mine} and {theirs}. They look like one trade; you were not asked."
         wrong = "If they are one trade, delete one of the two rows in Holdings → Ledger events."
@@ -573,7 +588,11 @@ class _Replay:
         # Storage keeps the instrument each row was filed under, even while an ISIN link makes
         # both read as one share (issue #26).
         ids = {key: int(iid) for key, iid in c.instrument_ids.items()}
-        keep = [i for i, e in enumerate(full.events) if ids[e.instrument_key] in self.scope]
+        keep = [
+            i
+            for i, e in enumerate(full.events)
+            if i not in c.skipped_problems and ids[e.instrument_key] in self.scope
+        ]
         snapshots = [s for s in full.snapshots if ids[s.instrument_key] in self.scope]
         has_account_lists = (
             full.source_kind in ("cas_cdsl", "cas_nsdl")
@@ -594,18 +613,26 @@ class _Replay:
             "SELECT sha256, filename FROM import_files WHERE id = ?", (c.import_file_id,)
         ).fetchone()
         _save_ignored_instruments(self.db, c.ignored, now=self.now)
-        # Each instrument is found again by what the statement says of it; if that is now another
-        # instrument (or none), the rows would be filed to the wrong one.
+        # Pin instruments from the saved commit so undo stays on the exact instruments the import
+        # was originally filed to (including old ticker-matched imports under #327), while still
+        # refusing if the stored instrument was overwritten to a different ISIN or ticker.
+        from chavanni.core.ingest.pipeline.common import stored_instrument_matches_parsed
+
+        undo_inst_pins: dict[str, int] = {}
         for key, inst in parsed.instruments.items():
-            if ids[key] in self.scope:
-                found = _find_existing_instrument(self.db, inst)
-                if found is None or int(found["id"]) != int(ids[key]):
+            if key in ids and ids[key] in self.scope:
+                stored = self.db.execute(
+                    "SELECT id, isin, amfi_code, ticker, currency, metadata FROM instruments WHERE id = ?",
+                    (int(ids[key]),),
+                ).fetchone()
+                if not stored_instrument_matches_parsed(stored, inst):
                     raise IngestionError(
                         f"Import #{c.import_file_id} would have to be imported again for this undo, "
                         f"and {inst.name} is no longer the same instrument it was filed to. "
                         f"Undo import #{c.import_file_id} first, then undo this one. "
                         "Nothing was changed."
                     )
+                undo_inst_pins[key] = int(ids[key])
         self._restore_accounts(c.account_states)
         active = {
             int(r[0]) for r in self.db.execute("SELECT id FROM accounts WHERE status = 'active'")
@@ -625,6 +652,8 @@ class _Replay:
                 for key, target in c.account_ids.items()
                 if key not in c.joint_copies and int(target) in active
             },
+            instrument_pins=undo_inst_pins,
+            is_reread=True,
             joint_primary_account_ids=self._joint_primary_account_ids,
         )
         resolutions: dict[int, str] = {}
@@ -667,7 +696,7 @@ class _Replay:
                 continue
             # Against another row nobody was asked.
             partner = self.db.execute(
-                "SELECT le.origin, le.event_type, le.trade_date, le.quantity, "
+                "SELECT le.origin, le.event_type, le.trade_date, le.quantity, le.amount, "
                 "f.filename FROM ledger_events le LEFT JOIN import_files f ON f.id = le.import_file_id "
                 "WHERE le.id = ?",
                 (diff.conflicting_event_id,),
@@ -773,6 +802,7 @@ class _Replay:
                     resolutions=resolutions,
                     group_answers=answers,
                     account_overrides=c.account_ids,
+                    instrument_pins=undo_inst_pins,
                     force_reparse=c.force_reparse,
                     record=False,
                     capture_live=False,
@@ -1411,7 +1441,119 @@ def reverse_import_in_transaction(
         _save_answers(conn, replay.revised)
     finally:
         replay.db.close()
+    # If this import populated an ISIN on a previously ISIN-less instrument (#327), clear that ISIN
+    # on undo unless another remaining committed import still supplies that ISIN for the instrument.
+    undone_commit = conn.execute(
+        "SELECT content FROM import_commits WHERE import_file_id = ?", (import_file_id,)
+    ).fetchone()
+    populated_to_check: dict[int, str] = {}
+    tickers_to_check: dict[int, str] = {}
+    if undone_commit is not None:
+        try:
+            ucontent = json.loads(undone_commit["content"] or "{}")
+            raw_pop = ucontent.get("populated_isins") if isinstance(ucontent, dict) else None
+            if isinstance(raw_pop, dict):
+                for raw_iid, raw_isin in raw_pop.items():
+                    if raw_isin:
+                        populated_to_check[int(raw_iid)] = str(raw_isin).strip().upper()
+            raw_tpop = ucontent.get("populated_tickers") if isinstance(ucontent, dict) else None
+            if isinstance(raw_tpop, dict):
+                for raw_iid, raw_t in raw_tpop.items():
+                    if raw_t:
+                        tickers_to_check[int(raw_iid)] = str(raw_t).strip()
+        except (TypeError, ValueError):
+            populated_to_check = {}
+            tickers_to_check = {}
     conn.execute("DELETE FROM import_commits WHERE import_file_id = ?", (import_file_id,))
+    if populated_to_check or tickers_to_check:
+        supporting_commit: dict[tuple[int, str], tuple[int, int, str, dict[str, Any]]] = {}
+        supporting_ticker_commit: dict[tuple[int, str], tuple[int, int, str, dict[str, Any]]] = {}
+        for rem in conn.execute(
+            "SELECT seq, import_file_id, instruments, content FROM import_commits ORDER BY seq ASC"
+        ).fetchall():
+            try:
+                rc = json.loads(rem["content"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(rc, dict):
+                continue
+            r_inst_ids = rc.get("instrument_ids") or {}
+            r_stmt = rc.get("statement") or {}
+            r_insts = r_stmt.get("instruments") or {}
+            for ikey, iid in r_inst_ids.items():
+                try:
+                    iid_int = int(iid)
+                except (TypeError, ValueError):
+                    continue
+                spec = r_insts.get(ikey) if isinstance(r_insts, dict) else None
+                if iid_int in populated_to_check:
+                    in_isin = (
+                        str(spec.get("isin") or "").strip().upper()
+                        if isinstance(spec, dict)
+                        else ""
+                    )
+                    if in_isin == populated_to_check[iid_int]:
+                        supporting_commit.setdefault(
+                            (iid_int, in_isin),
+                            (int(rem["seq"]), int(rem["import_file_id"]), str(rem["instruments"]), rc),
+                        )
+                if iid_int in tickers_to_check:
+                    in_t = (
+                        str(spec.get("ticker") or "").strip().upper()
+                        if isinstance(spec, dict)
+                        else ""
+                    )
+                    if in_t and in_t == tickers_to_check[iid_int].upper():
+                        supporting_ticker_commit.setdefault(
+                            (iid_int, tickers_to_check[iid_int]),
+                            (int(rem["seq"]), int(rem["import_file_id"]), str(rem["instruments"]), rc),
+                        )
+        # Hand off `populated_isins` / `populated_tickers` to the earliest remaining supporting
+        # commit so if that commit is later undone too, the field is cleared once no support remains.
+        transfers_by_seq: dict[int, tuple[int, str, dict[str, Any]]] = {}
+        for iid_int, pop_isin in populated_to_check.items():
+            sup = supporting_commit.get((iid_int, pop_isin))
+            if sup is None:
+                conn.execute(
+                    "UPDATE instruments SET isin = NULL WHERE id = ? "
+                    "AND upper(trim(coalesce(isin, ''))) = ?",
+                    (iid_int, pop_isin),
+                )
+            else:
+                seq, sup_ifid, sup_insts, sup_rc = sup
+                if seq not in transfers_by_seq:
+                    transfers_by_seq[seq] = (sup_ifid, sup_insts, sup_rc)
+                rc_ref = transfers_by_seq[seq][2]
+                pop_map = rc_ref.get("populated_isins")
+                if not isinstance(pop_map, dict):
+                    pop_map = {}
+                    rc_ref["populated_isins"] = pop_map
+                pop_map[str(iid_int)] = pop_isin
+        for iid_int, pop_ticker in tickers_to_check.items():
+            sup = supporting_ticker_commit.get((iid_int, pop_ticker))
+            if sup is None:
+                conn.execute(
+                    "UPDATE instruments SET ticker = NULL WHERE id = ? "
+                    "AND upper(trim(coalesce(ticker, ''))) = ?",
+                    (iid_int, pop_ticker.upper()),
+                )
+            else:
+                seq, sup_ifid, sup_insts, sup_rc = sup
+                if seq not in transfers_by_seq:
+                    transfers_by_seq[seq] = (sup_ifid, sup_insts, sup_rc)
+                rc_ref = transfers_by_seq[seq][2]
+                tpop_map = rc_ref.get("populated_tickers")
+                if not isinstance(tpop_map, dict):
+                    tpop_map = {}
+                    rc_ref["populated_tickers"] = tpop_map
+                tpop_map[str(iid_int)] = pop_ticker
+        for seq, (sup_ifid, sup_insts, sup_rc) in transfers_by_seq.items():
+            new_text = json.dumps(sup_rc)
+            new_sha = content_checksum(new_text)
+            conn.execute(
+                "UPDATE import_commits SET content = ?, content_sha = ?, checksum = ? WHERE seq = ?",
+                (new_text, new_sha, commit_checksum(seq, sup_ifid, sup_insts, new_sha), seq),
+            )
     conn.execute("DELETE FROM skipped_conflicts WHERE import_file_id = ?", (import_file_id,))
     conn.execute("DELETE FROM column_mappings WHERE import_file_id = ?", (import_file_id,))
     forget_saved(conn, commits_scope(import_file_id))

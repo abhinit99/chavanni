@@ -1,25 +1,17 @@
 import React, { useState } from "react";
 import { maskPan, maskPanText } from "../../lib/pan";
-import { maskInrText } from "../../lib/privacy";
+import { maskInrText, screenText } from "../../lib/privacy";
+import { hidesEventUnitsAndPrice } from "../../lib/holdingsPanel";
+import { isBalanceAsset } from "../../lib/manualAccounts";
 import { Money } from "../money/Money";
 import type { InboxImportState } from "../../hooks/useInboxImport";
 import type { BatchItem, DiffFilter } from "../../lib/inbox";
 import { UnknownFileGuidance } from "./UnknownFileGuidance";
 import { ColumnMappingPanel } from "./ColumnMappingPanel";
 import { Badge, Button, Callout, SegmentedControl, Select } from "../ui";
-import type { Tone } from "../ui";
-
-function recipeStatusLabel(status: string): string {
-  if (status === "confirmed") return "Confirmed";
-  if (status === "community") return "Community";
-  return "Unverified";
-}
-
-function recipeStatusTone(status: string): Tone {
-  if (status === "confirmed") return "gain";
-  if (status === "unverified") return "warning";
-  return "neutral";
-}
+import { recipeStatusLabel, recipeStatusTone } from "../../lib/recipeStatus";
+import { formatUnits, groupDigits } from "../../lib/units";
+import { eventTypeLabel } from "../../lib/labels";
 
 export const InboxPreviewItem: React.FC<{
   item: BatchItem;
@@ -31,6 +23,8 @@ export const InboxPreviewItem: React.FC<{
   previewWithRecipe?: InboxImportState["previewWithRecipe"];
   previewBusy?: boolean;
   commitBusy?: boolean;
+  otherFilesWait?: boolean;
+  onReadAgain?: (importId: number) => void;
 }> = ({
   item,
   privacy,
@@ -41,9 +35,16 @@ export const InboxPreviewItem: React.FC<{
   previewWithRecipe,
   previewBusy,
   commitBusy = false,
+  otherFilesWait = false,
+  onReadAgain,
 }) => {
   const [mappingOpen, setMappingOpen] = useState(false);
   const prev = item.preview;
+  /** A holding's units before or after a re-read; for EPF, PPF and FDs they are its balance. */
+  const holdingFigure = (value: string, kind: string) =>
+    isBalanceAsset(kind) ? <Money value={value} privacy={privacy} decimals={2} /> : groupDigits(value);
+  const leftOut = prev ? prev.conflict_count + (prev.skipped_before_count ?? 0) : 0;
+  const existingImportId = prev?.existing_import_id ?? null;
                   const activeDiffFilter = diffFilter[item.id] || "all";
                   const visibleDiffs = prev
                     ? prev.diff_events.filter((d) => {
@@ -174,6 +175,7 @@ export const InboxPreviewItem: React.FC<{
                             )}
                           {mappingOpen && previewWithMapping && (
                             <ColumnMappingPanel
+                              privacy={privacy}
                               file={item.file}
                               fileName={maskPanText(item.fileName ?? item.file.name)}
                               initialMapping={
@@ -210,6 +212,78 @@ export const InboxPreviewItem: React.FC<{
                           {item.commitError && (
                             <Callout tone="error">{item.commitError}</Callout>
                           )}
+                          {prev && (prev.instrument_questions?.length ?? 0) > 0 && (
+                            <div className="space-y-2">
+                              {prev.instrument_questions!.map((q) => {
+                                const selected = item.instrumentAnswers?.[q.instrument_key];
+                                const candidateList =
+                                  (q.candidates?.length ?? 0) > 0
+                                    ? q.candidates!
+                                    : q.candidate_instrument_id != null && q.candidate_name
+                                      ? [
+                                          {
+                                            instrument_id: q.candidate_instrument_id,
+                                            name: q.candidate_name,
+                                            ticker: q.ticker ?? null,
+                                            isin: q.candidate_isin ?? null,
+                                            exchange: q.candidate_exchange ?? null,
+                                            currency: "INR",
+                                          },
+                                        ]
+                                      : [];
+                                return (
+                                  <Callout
+                                    key={q.instrument_key}
+                                    tone="warning"
+                                    title={q.prompt}
+                                  >
+                                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                                      {candidateList.map((cand) => {
+                                        const useValue = `use_existing:${cand.instrument_id}`;
+                                        const label = cand.isin
+                                          ? `Use ${cand.name} (${cand.isin})`
+                                          : cand.ticker && cand.ticker !== cand.name
+                                            ? `Use ${cand.ticker} — ${cand.name}`
+                                            : `Same as ${cand.name}`;
+                                        return (
+                                          <Button
+                                            key={cand.instrument_id}
+                                            size="sm"
+                                            variant={selected === useValue ? "primary" : "secondary"}
+                                            disabled={commitBusy}
+                                            aria-pressed={selected === useValue}
+                                            onClick={() =>
+                                              setAnswers(item.id, {
+                                                instrumentAnswers: { [q.instrument_key]: useValue },
+                                              })
+                                            }
+                                          >
+                                            {label}
+                                          </Button>
+                                        );
+                                      })}
+                                      <Button
+                                        size="sm"
+                                        variant={selected === "different_share" ? "primary" : "secondary"}
+                                        disabled={commitBusy}
+                                        aria-pressed={selected === "different_share"}
+                                        onClick={() =>
+                                          setAnswers(item.id, {
+                                            instrumentAnswers: { [q.instrument_key]: "different_share" },
+                                          })
+                                        }
+                                      >
+                                        {candidateList.length === 0
+                                          ? "Save as a separate share"
+                                          : "Save as a different share"}
+                                      </Button>
+                                    </div>
+                                  </Callout>
+                                );
+                              })}
+                            </div>
+                          )}
+
                           {prev && prev.warnings.length > 0 && (
                             <Callout
                               tone="warning"
@@ -217,7 +291,7 @@ export const InboxPreviewItem: React.FC<{
                             >
                               <ul className="list-disc pl-5 space-y-0.5 text-sm">
                                 {prev.warnings.map((w, wi) => (
-                                  <li key={wi}>{w}</li>
+                                  <li key={wi}>{privacy ? maskInrText(w) : w}</li>
                                 ))}
                               </ul>
                             </Callout>
@@ -226,10 +300,29 @@ export const InboxPreviewItem: React.FC<{
                           {prev?.already_imported && (
                             <div role="note">
                               <Callout title="This file is already imported.">
+                              {leftOut > 0 && (
+                                <p className="mb-2 text-ink">
+                                  {leftOut === 1 ? "1 row was" : `${leftOut} rows were`} left out
+                                  because you may already have {leftOut === 1 ? "it" : "them"}.{" "}
+                                  {otherFilesWait
+                                    ? "Finish the other files first, then you can read this file again and choose what to add."
+                                    : "Read this file again to choose what to add."}
+                                </p>
+                              )}
+                              {existingImportId !== null && onReadAgain && !otherFilesWait && (
+                                <Button
+                                  size="sm"
+                                  className="mb-2"
+                                  disabled={previewBusy}
+                                  onClick={() => onReadAgain(existingImportId)}
+                                >
+                                  Read this file again
+                                </Button>
+                              )}
                               <p className="leading-snug">
                                 Importing it again does not bring back rows removed with Remove
                                 holding. To bring them back, undo every import that holds those rows
-                                in Inbox → Import history and import the files again, or enter the
+                                in Inbox → History and import the files again, or enter the
                                 transactions by hand. A holding entered by hand has no import to undo.
                               </p>
                               </Callout>
@@ -267,8 +360,8 @@ export const InboxPreviewItem: React.FC<{
                                               {c.person} · {c.account}
                                             </div>
                                           </td>
-                                          <td className="num">{c.units_before}</td>
-                                          <td className="num">{c.units_after}</td>
+                                          <td className="num">{holdingFigure(c.units_before, c.instrument_kind)}</td>
+                                          <td className="num">{holdingFigure(c.units_after, c.instrument_kind)}</td>
                                         </tr>
                                       ))}
                                     </tbody>
@@ -291,8 +384,8 @@ export const InboxPreviewItem: React.FC<{
                                   <ul className="list-disc pl-5 space-y-0.5">
                                     {prev.reread.undo_decisions.map((d, idx) => (
                                       <li key={`${d.import_file_id}-${idx}`}>
-                                        {maskPanText(d.what_was_done)}{" "}
-                                        <span className="text-ink-muted">{maskPanText(d.if_wrong)}</span>
+                                        {screenText(d.what_was_done, privacy)}{" "}
+                                        <span className="text-ink-muted">{screenText(d.if_wrong, privacy)}</span>
                                       </li>
                                     ))}
                                   </ul>
@@ -302,7 +395,7 @@ export const InboxPreviewItem: React.FC<{
                                 <Callout tone="warning" title="These changes you made by hand will be lost:">
                                   <ul className="list-disc pl-5 space-y-0.5">
                                     {prev.reread.lost_edits.map((edit, idx) => (
-                                      <li key={idx}>{edit.message}</li>
+                                      <li key={idx}>{screenText(edit.message, privacy)}</li>
                                     ))}
                                   </ul>
                                 </Callout>
@@ -434,10 +527,10 @@ export const InboxPreviewItem: React.FC<{
                                       <li key={r.event_id}>
                                         <span className="font-mono-code">#{r.event_id}</span>{" "}
                                         {r.event_type === "TRANSFER_IN" ? "credit" : "debit"} of{" "}
-                                        {Number(r.quantity).toFixed(4)} on {r.trade_date} ·{" "}
+                                        {formatUnits(r.quantity, 4)} on {r.trade_date} ·{" "}
                                         {r.account_label}
                                         {Number(r.remainder) > 0
-                                          ? ` · ${Number(r.remainder).toFixed(4)} units stay unsettled`
+                                          ? ` · ${formatUnits(r.remainder, 4)} units stay unsettled`
                                           : ""}
                                       </li>
                                     ))}
@@ -506,7 +599,7 @@ export const InboxPreviewItem: React.FC<{
                                           <td className="font-mono-figure text-sm whitespace-nowrap">
                                             {d.trade_date}
                                           </td>
-                                          <td>{d.event_type}</td>
+                                          <td>{eventTypeLabel(d.event_type)}</td>
                                           <td className="font-semibold">
                                             {d.instrument_name}
                                             {d.fd_reference_masked && !privacy && (
@@ -516,17 +609,62 @@ export const InboxPreviewItem: React.FC<{
                                           <td className="text-sm text-ink-muted">
                                             {d.account_label}
                                           </td>
-                                          <td className="num">{Number(d.quantity).toFixed(4)}</td>
+                                          <td className="num">
+                                            {hidesEventUnitsAndPrice(d) ? "—" : formatUnits(d.quantity, 4)}
+                                          </td>
                                           <td className="num">
                                             {alreadyCounted ? (
                                               <span className="text-ink-muted">—</span>
                                             ) : (
-                                              <Money value={d.amount} privacy={privacy} decimals={2} />
+                                              <div className="inline-flex flex-col items-end gap-0.5">
+                                                <Money
+                                                  value={d.amount}
+                                                  privacy={privacy}
+                                                  decimals={2}
+                                                  currency={d.currency}
+                                                />
+                                                {d.currency && d.currency !== "INR" && (
+                                                  <span className="text-2xs text-ink-muted whitespace-nowrap">
+                                                    {d.inr_amount !== null &&
+                                                    d.inr_amount !== undefined &&
+                                                    d.fx_rate &&
+                                                    d.fx_date ? (
+                                                      <>
+                                                        <Money
+                                                          value={d.inr_amount}
+                                                          privacy={privacy}
+                                                          decimals={2}
+                                                          currency="INR"
+                                                        />{" "}
+                                                        (@ ₹{Number(d.fx_rate).toFixed(2)}, {d.fx_date})
+                                                      </>
+                                                    ) : d.fx_not_fetched ? (
+                                                      "Rate not fetched yet"
+                                                    ) : d.fx_missing_date ? (
+                                                      `No rate for ${d.fx_missing_date}`
+                                                    ) : null}
+                                                  </span>
+                                                )}
+                                                {d.foreign_tax_withheld && (
+                                                  <span className="text-2xs text-ink-muted whitespace-nowrap">
+                                                    Tax withheld:{" "}
+                                                    <Money
+                                                      value={d.foreign_tax_withheld}
+                                                      privacy={privacy}
+                                                      decimals={2}
+                                                      currency={d.currency}
+                                                    />
+                                                    {d.dividend_tax_country
+                                                      ? ` (${d.dividend_tax_country})`
+                                                      : ""}
+                                                  </span>
+                                                )}
+                                              </div>
                                             )}
                                           </td>
                                           <td className="text-sm text-ink-muted">
                                             <div>{privacy ? maskInrText(d.reason) : d.reason}</div>
-                                            {d.status === "conflict" && (
+                                            {d.status === "conflict" && !prev.already_imported && (
                                               <div className="mt-1">
                                                 <Select
                                                   label={`Conflict resolution for row ${rowIdx}`}

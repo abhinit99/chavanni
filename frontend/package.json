@@ -1,15 +1,16 @@
 {
   "name": "chavanni-frontend",
   "private": true,
-  "version": "0.5.0",
+  "version": "0.7.0",
   "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "build": "vite build",
+    "build": "node scripts/build.mjs",
+    "unused": "knip",
     "test": "vitest run",
-    "test:e2e": "vite build && playwright test",
+    "test:e2e": "node scripts/build.mjs && playwright test",
     "test:e2e:install": "playwright install chromium",
     "size:check": "node ../scripts/check_frontend_size.mjs"
   },
@@ -47,6 +48,7 @@
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.3.4",
     "jsdom": "^31.3.0",
+    "knip": "^6.58.0",
     "openapi-typescript": "^7.6.1",
     "tailwindcss": "^4.0.0",
     "typescript": "^5.7.3",

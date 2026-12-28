@@ -5,7 +5,6 @@ All PANs, accounts, instruments and statements here are made up.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import sqlite3
 from datetime import UTC, date, datetime
@@ -19,14 +18,13 @@ from fastapi.testclient import TestClient
 from chavanni.core import clock
 from chavanni.core.analytics.returns import returns_left_out, twr_and_series
 from chavanni.core.config import Config
-from chavanni.core.db.connect import connect_rw, write_tx
-from chavanni.core.db.migrate import migrate
+from chavanni.core.db.connect import write_tx
 from chavanni.core.ledger.engine import latest_price, load_ledger, price_on, replay_lots
 from chavanni.core.pans import pan_ids
 from chavanni.core.settings import create_mcp_token, set_app_settings
-from chavanni.mcp.server import create_mcp_server
-from chavanni.web.app import create_app
-from chavanni.web.auth import create_session, session_cookie_name
+from tests.support.app import client_for as _client
+from tests.support.app import fresh_db as _setup
+from tests.support.app import mcp_call as _mcp
 
 PAN_A = "QQQQQ1111Q"
 PAN_B = "WWWWW1234W"
@@ -40,27 +38,6 @@ ACCEPT = {"Accept": "application/json, text/event-stream"}
 def _pinned_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     fixed = datetime.combine(TODAY, datetime.min.time(), tzinfo=UTC).replace(hour=6)
     monkeypatch.setattr(clock, "now_utc", lambda: fixed)
-
-
-def _setup(tmp_path: Path) -> tuple[Config, sqlite3.Connection]:
-    cfg = Config.load(data_dir=tmp_path / "data", config_dir=tmp_path / "cfg")
-    cfg.ensure_dirs()
-    migrate(cfg.db_path)
-    return cfg, connect_rw(cfg.db_path)
-
-
-def _client(cfg: Config, conn: sqlite3.Connection) -> TestClient:
-    sess = create_session(conn, scope="full")
-    client = TestClient(create_app(cfg), base_url="https://localhost")
-    client.cookies.set(session_cookie_name(cfg), sess.session_id)
-    return client
-
-
-def _mcp(cfg: Config, tool: str, args: dict[str, Any]) -> Any:
-    res = asyncio.run(create_mcp_server(cfg).call_tool(tool, args))
-    sc = getattr(res, "structured_content", None)
-    assert isinstance(sc, dict)
-    return sc.get("result", sc)
 
 
 def _rpc(client: TestClient, token: str, method: str, params: dict | None = None):
@@ -300,6 +277,274 @@ def test_twr_price_buy_at_new_trade_price_is_100_percent(tmp_path: Path) -> None
     assert res.twr_pct == Decimal("100.0")
 
 
+def test_twr_puts_a_days_loss_on_all_the_money_in_that_day(tmp_path: Path) -> None:
+    """₹1,000 held, ₹99,000 bought at 100, and the day closes 0.5% down: -0.5%, not -50%."""
+    cfg, conn = _setup(tmp_path)
+    _pan(conn, PAN_A, primary=True)
+    acc = _account(conn, PAN_A)
+    inst = _inst(conn)
+    _event(conn, acc, inst, "BUY", "2026-03-02", "10", "100", "1000.00")
+    _event(conn, acc, inst, "BUY", "2026-06-01", "990", "100", "99000.00")
+    _price(conn, inst, "2026-03-02", "100")
+    _price(conn, inst, "2026-05-31", "100")
+    _price(conn, inst, "2026-06-01", "99.5")
+    _price(conn, inst, "2026-12-09", "99.5")
+    ledger = load_ledger(conn)
+    res = twr_and_series(ledger, date(2026, 3, 2), date(2026, 12, 9), replay=replay_lots(ledger))
+    conn.close()
+    assert res.twr_pct == Decimal("-0.5")
+
+
+def test_twr_gain_before_new_money_belongs_to_what_was_held(tmp_path: Path) -> None:
+    """₹1,000 grows 20% by 19 May; ₹99,000 arrives the next day at the same price: +20%."""
+    cfg, conn = _setup(tmp_path)
+    _pan(conn, PAN_A, primary=True)
+    acc = _account(conn, PAN_A)
+    inst = _inst(conn)
+    _event(conn, acc, inst, "BUY", "2026-03-02", "10", "100", "1000.00")
+    _event(conn, acc, inst, "BUY", "2026-05-20", "825", "120", "99000.00")
+    _price(conn, inst, "2026-03-02", "100")
+    _price(conn, inst, "2026-04-30", "100")
+    _price(conn, inst, "2026-05-19", "120")
+    _price(conn, inst, "2026-12-09", "120")
+    ledger = load_ledger(conn)
+    res = twr_and_series(ledger, date(2026, 3, 2), date(2026, 12, 9), replay=replay_lots(ledger))
+    conn.close()
+    assert res.twr_pct == Decimal("20.0")
+
+
+@pytest.mark.parametrize(
+    ("bought", "expected"),
+    [
+        # All ₹11,000 goes into B: only the 10% A earned.
+        ([("B", "110")], "10.0"),
+        # ₹5,000 of new money too: 16,000 / (10,000 + 5,000).
+        ([("B", "160")], "6.7"),
+        # Half goes into B and the rest is taken out.
+        ([("B", "55")], "10.0"),
+        # The same share bought back in another account is a switch as well.
+        ([("A elsewhere", "100")], "10.0"),
+        # B is also day-traded for ₹20,000: that money was at work, 31,000 / 30,000.
+        ([("B", "110"), ("B day trade", "200")], "3.3"),
+    ],
+)
+def test_twr_money_switched_between_holdings_the_same_day_is_not_new_money(
+    tmp_path: Path, bought: list[tuple[str, str]], expected: str
+) -> None:
+    """₹10,000 of A grows to ₹11,000 and is sold; the money buys something else that day."""
+    cfg, conn = _setup(tmp_path)
+    _pan(conn, PAN_A, primary=True)
+    acc = _account(conn, PAN_A)
+    other_acc = _account(conn, PAN_A, "ACC-2")
+    a = _inst(conn, isin="INE000A01001", ticker="A", name="Share A")
+    b = _inst(conn, isin="INE000A01002", ticker="B", name="Share B")
+    _event(conn, acc, a, "BUY", "2026-03-02", "100", "100", "10000.00")
+    _event(conn, acc, a, "SELL", "2026-03-12", "100", "110", "11000.00")
+    for name, units in bought:
+        price = "110" if name == "A elsewhere" else "100"
+        amount = str(Decimal(units) * Decimal(price))
+        where = (other_acc, a) if name == "A elsewhere" else (acc, b)
+        _event(conn, *where, "BUY", "2026-03-12", units, price, amount)
+        if name == "B day trade":
+            _event(conn, *where, "SELL", "2026-03-12", units, price, amount)
+    for inst, day, price in (
+        (a, "2026-03-02", "100"),
+        (a, "2026-03-12", "110"),
+        (a, "2026-12-09", "110"),
+        (b, "2026-03-12", "100"),
+        (b, "2026-12-09", "100"),
+    ):
+        _price(conn, inst, day, price)
+    ledger = load_ledger(conn)
+    res = twr_and_series(ledger, date(2026, 3, 2), date(2026, 12, 9), replay=replay_lots(ledger))
+    conn.close()
+    assert res.twr_pct == Decimal(expected)
+
+
+def test_twr_day_trade_profit_and_loss_are_not_a_switch(tmp_path: Path) -> None:
+    """₹10,000 held; two ₹1,00,000 day trades make ₹20,000 and lose ₹10,000: 220,000 / 210,000."""
+    cfg, conn = _setup(tmp_path)
+    _pan(conn, PAN_A, primary=True)
+    acc = _account(conn, PAN_A)
+    held = _inst(conn, isin="INE000A01001", ticker="H", name="Held")
+    _event(conn, acc, held, "BUY", "2026-03-02", "100", "100", "10000.00")
+    for day in ("2026-03-02", "2026-03-12", "2026-12-09"):
+        _price(conn, held, day, "100")
+    for isin, sold_at in (("INE000A01002", "1200"), ("INE000A01003", "900")):
+        traded = _inst(conn, isin=isin, ticker=isin[-3:], name=f"Traded {isin}")
+        _event(conn, acc, traded, "BUY", "2026-03-12", "100", "1000", "100000.00")
+        _event(conn, acc, traded, "SELL", "2026-03-12", "100", sold_at, f"{sold_at}00.00")
+        _price(conn, traded, "2026-03-12", sold_at)
+    ledger = load_ledger(conn)
+    res = twr_and_series(ledger, date(2026, 3, 2), date(2026, 12, 9), replay=replay_lots(ledger))
+    conn.close()
+    assert res.twr_pct == Decimal("4.8")
+
+
+def test_twr_switch_after_a_day_trade_keeps_each_purchase_at_its_own_price(tmp_path: Path) -> None:
+    """A is worth ₹12,000. B is bought for ₹10,000, sold for ₹11,000, then rebought with A's money.
+
+    Only A's ₹12,000 moved: (12,000 + 11,000) / (10,000 + 10,000).
+    """
+    cfg, conn = _setup(tmp_path)
+    _pan(conn, PAN_A, primary=True)
+    acc = _account(conn, PAN_A)
+    a = _inst(conn, isin="INE000A01001", ticker="A", name="Share A")
+    b = _inst(conn, isin="INE000A01002", ticker="B", name="Share B")
+    _event(conn, acc, a, "BUY", "2026-03-02", "100", "100", "10000.00")
+    # Entered out of order: the trade time decides which purchase was the day trade.
+    for event_type, price, at in (
+        ("BUY", "120", "2026-03-12T14:00:00"),
+        ("BUY", "100", "2026-03-12T10:00:00"),
+        ("SELL", "110", "2026-03-12T11:00:00"),
+    ):
+        _event(conn, acc, b, event_type, "2026-03-12", "100", price, f"{price}00.00",
+               detail={"order_execution_time": at})
+    _event(conn, acc, a, "SELL", "2026-03-12", "100", "120", "12000.00")
+    _price(conn, a, "2026-03-02", "100")
+    _price(conn, a, "2026-03-12", "120")
+    for day in ("2026-03-12", "2026-12-09"):
+        _price(conn, b, day, "120")
+    ledger = load_ledger(conn)
+    res = twr_and_series(ledger, date(2026, 3, 2), date(2026, 12, 9), replay=replay_lots(ledger))
+    conn.close()
+    assert res.twr_pct == Decimal("15.0")
+
+
+def test_twr_fund_redeemed_and_bought_back_the_same_day_is_not_new_money(tmp_path: Path) -> None:
+    """₹10,000 in a fund is worth ₹11,000, then rises 1% on the day it is redeemed and bought back."""
+    cfg, conn = _setup(tmp_path)
+    _pan(conn, PAN_A, primary=True)
+    acc = _account(conn, PAN_A)
+    fund = _inst(conn, kind="mutual_fund", isin="INF000A01001", ticker=None, name="Sample Fund")
+    _event(conn, acc, fund, "BUY", "2025-06-02", "100", "100", "10000.00")
+    _event(conn, acc, fund, "REDEMPTION", "2026-06-10", "100", "111.10", "11110.00")
+    _event(conn, acc, fund, "BUY", "2026-06-10", "100", "111.10", "11110.00")
+    for day, price in (("2025-06-02", "100"), ("2026-06-09", "110"), ("2026-06-10", "111.10")):
+        _price(conn, fund, day, price, source="amfi_nav")
+    ledger = load_ledger(conn)
+    res = twr_and_series(ledger, date(2025, 6, 2), date(2026, 6, 10), replay=replay_lots(ledger))
+    conn.close()
+    # 11.1% over 373 days
+    assert (res.twr_pct, res.annualised) == (Decimal("10.8"), True)
+
+
+def test_twr_sell_to_cover_proceeds_do_not_pay_for_a_purchase(tmp_path: Path) -> None:
+    """₹3,000 of a vest covers its tax while ₹3,000 of new money buys B, which falls 10%."""
+    cfg, conn = _setup(tmp_path)
+    _pan(conn, PAN_A, primary=True)
+    acc = _account(conn, PAN_A)
+    a = _inst(conn, isin="INE000A01001", ticker="A", name="Share A")
+    b = _inst(conn, isin="INE000A01002", ticker="B", name="Share B")
+    _event(conn, acc, a, "RSU_VEST", "2026-03-02", "100", "100", "10000.00",
+           detail={"rsu_vest_key": "rsu:vest-1"})
+    _event(conn, acc, a, "SELL", "2026-03-12", "30", "100", "3000.00",
+           detail={"linked_vest_key": "rsu:vest-1"})
+    _event(conn, acc, b, "BUY", "2026-03-12", "30", "100", "3000.00")
+    for day in ("2026-03-02", "2026-03-12", "2026-12-09"):
+        _price(conn, a, day, "100")
+    for day in ("2026-03-12", "2026-12-09"):
+        _price(conn, b, day, "90")
+    ledger = load_ledger(conn)
+    res = twr_and_series(ledger, date(2026, 3, 2), date(2026, 12, 9), replay=replay_lots(ledger))
+    conn.close()
+    # (7,000 + 2,700 + 3,000) / (10,000 + 3,000)
+    assert res.twr_pct == Decimal("-2.3")
+
+
+def test_twr_units_transferred_out_do_not_pay_for_a_purchase(tmp_path: Path) -> None:
+    """₹10,000 of A is between own accounts while ₹10,000 of new money buys B, which falls 10%."""
+    cfg, conn = _setup(tmp_path)
+    _pan(conn, PAN_A, primary=True)
+    acc = _account(conn, PAN_A)
+    other_acc = _account(conn, PAN_A, "ACC-2")
+    a = _inst(conn, isin="INE000A01001", ticker="A", name="Share A")
+    b = _inst(conn, isin="INE000A01002", ticker="B", name="Share B")
+    _event(conn, acc, a, "BUY", "2026-03-02", "100", "100", "10000.00")
+    _event(conn, acc, a, "TRANSFER_OUT", "2026-03-12", "100", "100", "10000.00")
+    _event(conn, other_acc, a, "TRANSFER_IN", "2026-03-13", "100", "100", "10000.00")
+    _event(conn, acc, b, "BUY", "2026-03-12", "100", "100", "10000.00")
+    for day in ("2026-03-02", "2026-03-12", "2026-03-13", "2026-12-09"):
+        _price(conn, a, day, "100")
+    for day in ("2026-03-12", "2026-03-13", "2026-12-09"):
+        _price(conn, b, day, "90")
+    ledger = load_ledger(conn)
+    res = twr_and_series(ledger, date(2026, 3, 2), date(2026, 12, 9), replay=replay_lots(ledger))
+    conn.close()
+    # (9,000 + 10,000) / (10,000 + 10,000)
+    assert res.twr_pct == Decimal("-5.0")
+
+
+def test_twr_keeps_the_interest_of_a_deposit_renewed_the_same_day(tmp_path: Path) -> None:
+    """₹1,00,000 earns ₹7,000 in a year; all of it goes into a new deposit that day: +7%."""
+    cfg, conn = _setup(tmp_path)
+    _pan(conn, PAN_A, primary=True)
+    fds = []
+    for number in ("FD-1", "FD-2"):
+        acc = _account(conn, PAN_A, number, kind="fixed_income", institution="Sample Bank")
+        fds.append((acc, _inst(conn, kind="fixed_deposit", isin=None, name=number, ticker=None)))
+    old, renewed = fds
+    _event(conn, *old, "CONTRIBUTION", "2025-06-02", "1", "1", "100000.00")
+    _event(conn, *old, "INTEREST", "2026-06-02", "1", "1", "7000.00")
+    _event(conn, *old, "WITHDRAWAL", "2026-06-02", "1", "1", "107000.00")
+    _event(conn, *renewed, "CONTRIBUTION", "2026-06-02", "1", "1", "107000.00")
+    ledger = load_ledger(conn)
+    res = twr_and_series(ledger, date(2025, 6, 2), date(2026, 6, 2), replay=replay_lots(ledger))
+    conn.close()
+    assert res.twr_pct == Decimal("7.0")
+
+
+def test_twr_keeps_ppf_interest_when_a_deposit_lands_on_31_march(tmp_path: Path) -> None:
+    """₹1,00,000 earns ₹7,100 on 31 March, the day another ₹1,50,000 goes in: +7.1%."""
+    cfg, conn = _setup(tmp_path)
+    _pan(conn, PAN_A, primary=True)
+    acc = _account(conn, PAN_A, "PPF-1", kind="fixed_income", institution="Sample Bank")
+    inst = _inst(conn, kind="ppf", isin=None, name="PPF", ticker=None)
+    _event(conn, acc, inst, "CONTRIBUTION", "2025-04-01", "1", "1", "100000.00")
+    _event(conn, acc, inst, "INTEREST", "2026-03-31", "1", "1", "7100.00")
+    _event(conn, acc, inst, "CONTRIBUTION", "2026-03-31", "1", "1", "150000.00")
+    ledger = load_ledger(conn)
+    res = twr_and_series(ledger, date(2025, 4, 1), date(2026, 4, 1), replay=replay_lots(ledger))
+    conn.close()
+    assert res.twr_pct == Decimal("7.1")
+
+
+def test_twr_first_day_interest_is_not_earned_by_other_holdings(tmp_path: Path) -> None:
+    """A PPF first recorded with ₹71,000 interest that day must not add 71% to a ₹1,00,000 FD."""
+    cfg, conn = _setup(tmp_path)
+    _pan(conn, PAN_A, primary=True)
+    fd_acc = _account(conn, PAN_A, "FD-1", kind="fixed_income", institution="Sample Bank")
+    fd = _inst(conn, kind="fixed_deposit", isin=None, name="FD-1", ticker=None)
+    ppf_acc = _account(conn, PAN_A, "PPF-1", kind="fixed_income", institution="Sample Bank")
+    ppf = _inst(conn, kind="ppf", isin=None, name="PPF", ticker=None)
+    _event(conn, fd_acc, fd, "CONTRIBUTION", "2026-01-05", "1", "1", "100000.00")
+    _event(conn, ppf_acc, ppf, "OPENING_LOT", "2026-03-31", "1", "1", "1000000.00")
+    _event(conn, ppf_acc, ppf, "INTEREST", "2026-03-31", "1", "1", "71000.00")
+    ledger = load_ledger(conn)
+    res = twr_and_series(ledger, date(2026, 1, 5), date(2026, 6, 1), replay=replay_lots(ledger))
+    conn.close()
+    # 1,171,000 / (100,000 + 1,000,000)
+    assert res.twr_pct == Decimal("6.5")
+
+
+def test_twr_old_price_is_reported_when_money_arrives_two_days_running(tmp_path: Path) -> None:
+    """The next day's price may stand in for an old one, but the figure is still an estimate."""
+    cfg, conn = _setup(tmp_path)
+    _pan(conn, PAN_A, primary=True)
+    acc = _account(conn, PAN_A)
+    old = _inst(conn)
+    other = _inst(conn, isin="INE000A01002", name="Other Share", ticker="OTHR")
+    _event(conn, acc, old, "BUY", "2026-01-05", "10", "100", "1000.00")
+    _event(conn, acc, other, "BUY", "2026-06-01", "10", "50", "500.00")
+    _event(conn, acc, old, "BUY", "2026-06-02", "10", "120", "1200.00")
+    _price(conn, old, "2026-06-10", "120")
+    _price(conn, other, "2026-06-10", "50")
+    ledger = load_ledger(conn)
+    res = twr_and_series(ledger, date(2026, 1, 5), date(2026, 6, 10), replay=replay_lots(ledger))
+    conn.close()
+    assert res.old_price_ids == {old}
+
+
 def test_twr_split_price_is_adjusted_and_chart_has_no_jump(tmp_path: Path) -> None:
     """Last price 100 on 1 Mar; 1:10 split 1 Jun; buy 100 at 10 on 3 Aug; price 10 in December."""
     cfg, conn = _setup(tmp_path)
@@ -391,7 +636,7 @@ def test_lot_and_harvest_show_missing_and_old_price_and_sgb_holding_period(tmp_p
         cands = harvest["gain_suggestions"] + harvest["loss_suggestions"]
         assert cands, harvest
         assert "price_stale" in _reason_codes(cands[0]["quality"])
-        mcp_lots = _mcp(cfg, "get_lots", {"pan": PAN_A})
+        mcp_lots = _mcp(cfg, "get_lots", {"pan": PAN_A})["rows"]
         mcp_eq_lot = next(lot for lot in mcp_lots if lot["instrument_name"] == "Equity Share")
         assert mcp_eq_lot["quality"] == eq_lot["quality"]
         mcp_harvest = _mcp(cfg, "get_tax_harvesting", {"pan": PAN_A, "fy": FY})
@@ -401,7 +646,7 @@ def test_lot_and_harvest_show_missing_and_old_price_and_sgb_holding_period(tmp_p
         set_app_settings(conn, {"staleness_bhavcopy_days": "90"})
         hs = {h["ticker"]: h for h in client.get(f"/api/holdings?pan_id={_pid(conn)}").json()}
         assert "price_stale" not in _reason_codes(hs["EQ"]["quality"])
-        mcp_h = {h["isin"]: h for h in _mcp(cfg, "get_holdings", {"pan": PAN_A})}
+        mcp_h = {h["isin"]: h for h in _mcp(cfg, "get_holdings", {"pan": PAN_A})["rows"]}
         assert "price_stale" not in _reason_codes(mcp_h["INE000A01003"]["quality"])
     conn.close()
 
@@ -849,7 +1094,8 @@ def test_fix_links_only_where_the_app_can_fix_and_split_gets_no_2018_reason(tmp_
         assert "fmv_2018_missing" not in _reason_codes(hs["SPL"]["quality"])
         assert "holding_period_unverified" in _reason_codes(hs["SPL"]["quality"])
         cost = _reason(hs["UK"]["quality"], "cost_unknown")
-        assert cost["link_path"] == "/holdings"
+        uk = hs["UK"]["instrument_id"]
+        assert cost["link_path"] == f"/holdings?instrument={uk}&fix=cost"
         assert cost["link_label"]
         # Tax row / tax total have the model's sentences for what to do.
         rows = client.get(f"/api/gains?fy={FY}&pan_id={_pid(conn)}").json()
@@ -1028,7 +1274,7 @@ def test_random_portfolios_agree_web_mcp_and_keep_affected_values_bounded(tmp_pa
                     ov[key], ov["net_worth"], f"seed {seed} {key}"
                 )
             api_h = {h["instrument_id"]: h for h in client.get("/api/holdings").json()}
-            mcp_h = {h["instrument_id"]: h for h in _mcp(cfg, "get_holdings", {})}
+            mcp_h = {h["instrument_id"]: h for h in _mcp(cfg, "get_holdings", {})["rows"]}
             assert set(api_h) == set(mcp_h)
             for iid, h in api_h.items():
                 assert mcp_h[iid]["quality"] == h["quality"], (seed, iid)
@@ -1036,7 +1282,7 @@ def test_random_portfolios_agree_web_mcp_and_keep_affected_values_bounded(tmp_pa
                     h["quality"], h["market_value"], f"seed {seed} holding {iid}"
                 )
             api_lots = client.get("/api/lots").json()
-            mcp_lots = _mcp(cfg, "get_lots", {})
+            mcp_lots = _mcp(cfg, "get_lots", {})["rows"]
             assert len(api_lots) == len(mcp_lots)
             for a, m in zip(api_lots, mcp_lots, strict=True):
                 assert m["quality"] == a["quality"], (seed, a.get("lot_id"))
@@ -1338,8 +1584,8 @@ def test_returns_say_when_a_value_entered_by_hand_is_not_near_the_dates(
         got = client.get(f"/api/overview?period={period}").json()
     for quality, codes in ((got["twr_quality"], twr), (got["xirr_quality"], xirr)):
         assert (quality["state"], sorted(_reason_codes(quality))) == ("estimated" if codes else "exact", codes)
-        # A price sync can't fill in a flat's value, so there is no link to it.
-        assert quality["link_path"] is None
+        # A price sync can't fill in a flat's value, so the link must not lead there.
+        assert "/inbox" not in (quality["link_path"] or "")
     conn.close()
 
 
@@ -1380,7 +1626,7 @@ def test_lot_costs_add_up_to_the_cost_of_the_holding(tmp_path: Path) -> None:
     with _client(cfg, conn) as client:
         (holding,) = client.get("/api/holdings").json()
         web = client.get("/api/lots").json()
-    for lots in (web, _mcp(cfg, "get_lots", {"pan": PAN_A})):
+    for lots in (web, _mcp(cfg, "get_lots", {"pan": PAN_A})["rows"]):
         assert sorted(lot["cost_with_fees"] for lot in lots) == ["2402.50", "2502.50"]
         assert sum(Decimal(lot["paid_cost_with_fees"]) for lot in lots) == Decimal(holding["cost_basis"])
     conn.close()

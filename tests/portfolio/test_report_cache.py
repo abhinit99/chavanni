@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -267,7 +268,9 @@ def test_derived_skips_late_result_and_evicts_with_ledger(tmp_path: Path) -> Non
         assert cache.derived(ledger, ("race",), lambda: calls.append(1) or 8) == 8
         assert calls == [1]
 
-        for day in (2, 3, 4, 5):
+        from chavanni.core.ledger.cache import _MAX_ENTRIES
+
+        for day in range(2, _MAX_ENTRIES + 2):
             cache.get(date(2026, 12, day))
         # The first ledger was evicted; its derived result is gone and misses do not store again.
         assert cache.derived(ledger, ("k",), lambda: 2) == 2
@@ -478,6 +481,51 @@ def test_replay_lots_runs_once_per_ledger_snapshot_across_holdings_routes(
         conn.close()
         assert client.get("/api/holdings").status_code == 200
         assert len(calls) == 2
+
+
+def test_settings_summary_uses_the_loaded_ledger_and_still_sees_new_shares(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Inbox and Settings wait for this request, and a large ledger takes seconds to load (#279)."""
+    from chavanni.core.feeds import bse_bhavcopy
+    from chavanni.core.ledger import cache as ledger_cache_module
+
+    cfg, client = _setup(tmp_path)
+    loads: list[str] = []
+    for module in (bse_bhavcopy, ledger_cache_module):
+        original = module.load_ledger
+
+        def counted(*args, _original=original, **kwargs):
+            loads.append("load")
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(module, "load_ledger", counted)
+
+    def held() -> int:
+        body = client.get("/api/settings/summary").json()
+        return body["corporate_action_coverage"]["held_equity_count"]
+
+    with client:
+        assert client.get("/api/holdings").status_code == 200
+        assert (held(), held()) == (1, 1)
+        assert client.get("/api/corporate-action-feed").json()["coverage"]["held_equity_count"] == 1
+        assert len(loads) == 1
+
+        conn = connect_rw(cfg.db_path)
+        with write_tx(conn):
+            share = conn.execute(
+                "INSERT INTO instruments (kind, isin, ticker, name) "
+                "VALUES ('equity', 'INE000A01010', 'TSTX', 'Test X Ltd')"
+            ).lastrowid
+            conn.execute(
+                "INSERT INTO ledger_events (event_type, account_id, instrument_id, trade_date, "
+                "quantity, price, amount, source_kind, dedup_key, created_at) SELECT 'BUY', "
+                "account_id, ?, trade_date, '5', '10', '50', 'manual', 'k2', created_at "
+                "FROM ledger_events WHERE dedup_key = 'k'",
+                (share,),
+            )
+        conn.close()
+        assert held() == 2
 
 
 def test_ledger_version_changes_only_when_ledger_inputs_change(tmp_path: Path) -> None:
@@ -717,3 +765,107 @@ def test_unmatched_sales_reuses_the_cached_replay(tmp_path: Path, monkeypatch) -
         assert client.get("/api/unmatched-sales").status_code == 200
         assert len(replays) == 1
         assert replays[0] is not None
+
+
+def test_event_count_matches_the_events_list(tmp_path: Path) -> None:
+    cfg, client = _setup(tmp_path)
+    conn = connect_rw(cfg.db_path)
+    now = "2026-12-20T00:00:00+00:00"
+    with write_tx(conn):
+        acc, inst = conn.execute("SELECT account_id, instrument_id FROM ledger_events").fetchone()
+        conn.executemany(
+            "INSERT INTO ledger_events (event_type, account_id, instrument_id, trade_date, quantity, "
+            "price, amount, fees, currency, source_kind, dedup_key, occurrence_index, detail, created_at) "
+            "VALUES ('BUY', ?, ?, '2026-01-12', '1', '100', '100', '0', 'INR', 'manual', ?, 0, '{}', ?)",
+            [(acc, inst, f"more-{i}", now) for i in range(1100)],
+        )
+    conn.close()
+    with client:
+        for bucket, expected in (("all", 1101), ("equity", 1101), ("mutual_funds", 0)):
+            summary = client.get(f"/api/holdings/summary?bucket={bucket}").json()
+            assert summary["ledger_event_count"] == expected
+            query = f"/api/events?bucket={bucket}&limit={max(expected, 1)}"
+            assert len(client.get(query).json()) == expected
+
+
+def test_new_expense_ratios_for_a_held_fund_rebuild_the_ledger(tmp_path: Path) -> None:
+    cfg, _client = _setup(tmp_path)
+    conn = connect_rw(cfg.db_path)
+    with write_tx(conn):
+        fund = conn.execute(
+            "INSERT INTO instruments (kind, isin, name) "
+            "VALUES ('mutual_fund', 'INF000A02011', 'Sample Fund')"
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO ledger_events (event_type, account_id, instrument_id, trade_date, quantity, "
+            "price, amount, fees, currency, source_kind, dedup_key, occurrence_index, detail, created_at) "
+            "VALUES ('BUY', 1, ?, '2026-01-10', '10', '100', '1000', '0', 'INR', 'manual', 'f', 0, '{}', "
+            "'2026-12-20')",
+            (fund,),
+        )
+
+    def _publish(code: str, isin: str, regular: str, fetched: str) -> None:
+        with write_tx(conn):
+            conn.execute(
+                "INSERT OR REPLACE INTO fund_expense_ratios (scheme_code, isin, ter_regular, "
+                "ter_direct, ter_date, fetched_at) VALUES (?, ?, ?, '0.6', '2026-12-10', ?)",
+                (code, isin, regular, fetched),
+            )
+
+    cache = LedgerCache(cfg.db_path)
+    try:
+        _publish("1", "INF000A02011", "1.2", "first")
+        ledger = cache.get()
+        assert ledger.fund_expense_ratios[fund].regular == Decimal("1.2")
+        # A download that changes nothing for the ledger's funds keeps the snapshot.
+        _publish("1", "INF000A02011", "1.2", "second")
+        _publish("2", "INF000A09999", "2.0", "second")
+        assert cache.get() is ledger
+        _publish("1", "INF000A02011", "1.3", "third")
+        assert cache.get().fund_expense_ratios[fund].regular == Decimal("1.3")
+    finally:
+        cache.close()
+        conn.close()
+
+
+def test_new_exit_load_terms_rebuild_the_ledger(tmp_path: Path) -> None:
+    cfg, _client = _setup(tmp_path)
+    conn = connect_rw(cfg.db_path)
+    with write_tx(conn):
+        fund = conn.execute(
+            "INSERT INTO instruments (kind, isin, name) "
+            "VALUES ('mutual_fund', 'INF000A02011', 'Sample Fund')"
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO ledger_events (event_type, account_id, instrument_id, trade_date, quantity, "
+            "price, amount, fees, currency, source_kind, dedup_key, occurrence_index, detail, created_at) "
+            "VALUES ('BUY', 1, ?, '2026-01-10', '10', '100', '1000', '0', 'INR', 'manual', 'f', 0, '{}', "
+            "'2026-12-20')",
+            (fund,),
+        )
+
+    def _publish(isin: str, text: str) -> None:
+        with write_tx(conn):
+            conn.execute(
+                "INSERT OR REPLACE INTO fund_expense_ratios (scheme_code, isin, is_active, "
+                "exit_load, exit_load_withheld, document_date, fetched_at) "
+                "VALUES (?, ?, 1, ?, 0, '2026-12-01', 'now')",
+                (isin, isin, text),
+            )
+
+    cache = LedgerCache(cfg.db_path)
+    try:
+        assert cache.get().fund_exit_loads == {}
+        # Another fund's terms still tell this one apart from "not downloaded".
+        _publish("INF000A09999", "Nil")
+        assert cache.get().fund_exit_loads[fund].problem == "not_published"
+        _publish("INF000A02011", "1%")
+        ledger = cache.get()
+        assert ledger.fund_exit_loads[fund].text == "1%"
+        _publish("INF000A02011", "1%")
+        assert cache.get() is ledger
+        _publish("INF000A02011", "2%")
+        assert cache.get().fund_exit_loads[fund].text == "2%"
+    finally:
+        cache.close()
+        conn.close()
